@@ -318,18 +318,20 @@ impl<S: Sink, G: Grants> Writer<S, G> {
     /// whether a frame was sealed.
     pub fn timer_flush(&mut self) -> bool {
         self.poll();
-        if self.stopped.is_some() || self.pending.is_empty() {
-            return false;
+        let mut sealed = false;
+        if self.stopped.is_none() && !self.pending.is_empty() {
+            let tip = self.tip();
+            if tip.data_frames + 2 <= frame_count_bound(tip.pt_len + self.pending.len() as u64) {
+                let n = self.pending.len();
+                let p = self.take(n);
+                self.seal_data(&p);
+                sealed = true;
+            }
         }
-        let tip = self.tip();
-        if tip.data_frames + 2 > frame_count_bound(tip.pt_len + self.pending.len() as u64) {
-            return false;
-        }
-        let n = self.pending.len();
-        let p = self.take(n);
-        self.seal_data(&p);
+        // What is committed so far goes to disk even when nothing new was sealed: the
+        // sink makes durable whatever it has not yet.
         self.sink.make_durable();
-        true
+        sealed
     }
 
     /// `capture_failed()` of spec 9.5: seals what was already captured, then stops.

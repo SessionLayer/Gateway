@@ -362,6 +362,8 @@ impl Default for ReevalConfig {
 pub struct RecorderConfig {
     pub strict: bool,
     pub spool_dir: Option<PathBuf>,
+    /// A recording moves from memory to its spool file once it holds this many bytes,
+    /// or at its first timer flush, whichever is first.
     pub spool_memory_threshold_bytes: usize,
     /// The per-recording object budget `B` (SLREC2 spec 9.1).
     pub max_object_bytes: u64,
@@ -373,6 +375,10 @@ pub struct RecorderConfig {
     pub spool_identity_cap_bytes: u64,
     /// `G_min`: the share every recording reserves when its session is admitted.
     pub spool_guaranteed_bytes: u64,
+    /// Spool files a crashed process left are kept in `<spool_dir>/quarantine/` for an
+    /// operator to recover. They are outside the caps above, but while they hold more
+    /// than this, no recorded session is admitted.
+    pub spool_quarantine_bytes: u64,
     /// Buffered output is sealed at most this often while a session produces it, so a
     /// crash loses at most one interval. 0 seals only full frames.
     pub flush_interval_ms: u64,
@@ -443,13 +449,14 @@ impl Default for RecorderConfig {
         Self {
             strict: true,
             spool_dir: None,
-            spool_memory_threshold_bytes: 8 * 1024 * 1024,
+            spool_memory_threshold_bytes: 64 * 1024,
             max_object_bytes: 4 * 1024 * 1024 * 1024,
             frame_plaintext_bytes: 16 * 1024,
             // P = B, so one session can use its whole budget, and S = 4P (spec 9.7).
             spool_capacity_bytes: 16 * 1024 * 1024 * 1024,
             spool_identity_cap_bytes: 4 * 1024 * 1024 * 1024,
             spool_guaranteed_bytes: 1024 * 1024,
+            spool_quarantine_bytes: 4 * 1024 * 1024 * 1024,
             flush_interval_ms: 1000,
             upload_timeout_secs: 30,
             upload_max_attempts: 4,

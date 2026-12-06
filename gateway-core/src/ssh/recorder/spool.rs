@@ -1,33 +1,34 @@
 //! The recording spool (spec 9.7): capacity accounting with a per-identity cap and an
-//! aggregate cap, a small shared pool of writer threads fed through bounded queues,
-//! the spool file itself, and the start-up sweep of files a previous process left.
+//! aggregate cap, a small shared pool of writer threads draining per-recording queues,
+//! the spool file itself, and the start-up quarantine of files a previous process left.
 //!
-//! A recording starts in memory and moves to its spool file once it passes
-//! `spool_memory_threshold_bytes`. The file is created before the session starts, so
-//! nothing on the byte path ever opens a file, and its writes happen on a spool
-//! thread, so nothing on the byte path waits for the disk unless that thread's queue
-//! is full (back-pressure instead of unbounded memory).
+//! A recording starts in a small memory buffer and moves to its spool file once the
+//! buffer passes `spool_memory_threshold_bytes` or at its first timer flush, whichever
+//! comes first. The file is created before the session starts, so nothing on the byte
+//! path ever opens a file. Its writes happen on a spool thread, so nothing on the byte
+//! path waits for the disk: a recording whose queue outruns the disk makes only its
+//! own data path wait ([`Capacity`]), instead of growing memory or blocking a runtime
+//! worker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use sha2::{Digest, Sha256};
 
 use super::writer::{GrantRefusal, Grants, Progress, Sink};
 
-/// Spool file names: `slrec2-<32 hex>.spool`. The sweep removes only names of this
-/// form.
+/// Spool file names: `slrec2-<32 hex>.spool`, with a `.meta` sidecar naming the
+/// recording. The start-up quarantine moves only names of this form.
 const SPOOL_PREFIX: &str = "slrec2-";
 const SPOOL_SUFFIX: &str = ".spool";
+const META_SUFFIX: &str = ".meta";
 
-/// Spool writer threads per Gateway, and queued jobs per thread.
+/// Spool writer threads per Gateway.
 pub const SPOOL_THREADS: usize = 2;
-pub const SPOOL_QUEUE_JOBS: usize = 256;
 
 /// The capacity limits of spec 9.7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,9 @@ pub enum AdmitRefusal {
     /// The spool volume itself lacks the room for the new session's share and one more
     /// kept free.
     Volume,
+    /// Spool files a previous process left hold more than the quarantine allows; an
+    /// operator has to recover and clear them first.
+    Quarantine,
 }
 
 /// Bytes an unprivileged writer can still use on the volume that holds `dir`, or
@@ -94,7 +98,7 @@ pub fn caps_for_volume(caps: SpoolCaps, free: Option<u64>) -> Result<SpoolCaps, 
     })
 }
 
-type FreeSpace = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+pub type FreeSpace = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 #[derive(Default)]
 struct PoolState {
@@ -107,6 +111,27 @@ pub struct SpoolPool {
     caps: SpoolCaps,
     state: Mutex<PoolState>,
     free_space: Option<FreeSpace>,
+    quarantine: Option<QuarantineLimit>,
+}
+
+/// The quarantine's bound: its bytes are outside the caps, but while they exceed the
+/// bound no session is admitted (fail closed).
+struct QuarantineLimit {
+    dir: PathBuf,
+    limit: u64,
+    bytes: AtomicU64,
+}
+
+impl QuarantineLimit {
+    fn full(&self) -> bool {
+        if self.bytes.load(Ordering::SeqCst) <= self.limit {
+            return false;
+        }
+        // Over the bound: look again, an operator may have cleared it since.
+        let now = quarantine_bytes(&self.dir);
+        self.bytes.store(now, Ordering::SeqCst);
+        now > self.limit
+    }
 }
 
 impl SpoolPool {
@@ -115,6 +140,7 @@ impl SpoolPool {
             caps,
             state: Mutex::new(PoolState::default()),
             free_space: None,
+            quarantine: None,
         })
     }
 
@@ -125,10 +151,25 @@ impl SpoolPool {
         caps: SpoolCaps,
         free_space: impl Fn() -> Option<u64> + Send + Sync + 'static,
     ) -> Arc<Self> {
+        Self::with_limits(caps, Some(Box::new(free_space) as FreeSpace), None)
+    }
+
+    /// As `with_free_space`, and admission is also refused while the quarantine under
+    /// `spool_dir` holds more than `quarantine_limit` bytes (`quarantine_now` now).
+    pub fn with_limits(
+        caps: SpoolCaps,
+        free_space: Option<FreeSpace>,
+        quarantine: Option<(PathBuf, u64, u64)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             caps,
             state: Mutex::new(PoolState::default()),
-            free_space: Some(Box::new(free_space)),
+            free_space,
+            quarantine: quarantine.map(|(spool_dir, limit, now)| QuarantineLimit {
+                dir: spool_dir,
+                limit,
+                bytes: AtomicU64::new(now),
+            }),
         })
     }
 
@@ -145,6 +186,9 @@ impl SpoolPool {
     /// Reserves the guaranteed share for a new recording of `identity`, or refuses.
     pub fn admit(self: &Arc<Self>, identity: &str) -> Result<Reservation, AdmitRefusal> {
         let g = self.caps.guaranteed;
+        if self.quarantine.as_ref().is_some_and(QuarantineLimit::full) {
+            return Err(AdmitRefusal::Quarantine);
+        }
         if let Some(free) = self.free_space.as_ref().and_then(|f| f()) {
             if free < g.saturating_mul(2) {
                 return Err(AdmitRefusal::Volume);
@@ -225,13 +269,54 @@ impl Drop for Reservation {
     }
 }
 
-/// A spool file and what its writer thread has done with it.
+/// Bytes a recording may have queued for the spool threads before its data path waits
+/// for them ([`Capacity`]); it waits until the queue is back down to
+/// `QUEUE_LOW_BYTES`. This bounds a recording's memory, not its disk.
+pub const QUEUE_HIGH_BYTES: u64 = 256 * 1024;
+pub const QUEUE_LOW_BYTES: u64 = 64 * 1024;
+/// Jobs a spool thread runs for one recording before it turns to the next, so one
+/// recording's backlog delays another's writes by at most this many.
+const TURN_JOBS: usize = 4;
+
+enum Job {
+    Append(JobBytes),
+    Sync,
+}
+
+impl Job {
+    fn len(&self) -> u64 {
+        match self {
+            Job::Append(b) => b.as_slice().len() as u64,
+            Job::Sync => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    /// Bytes of the queued appends, including one a thread is running.
+    bytes: u64,
+    /// The file is on the ready list or a thread is running its jobs.
+    scheduled: bool,
+    /// A thread is running one of its jobs now.
+    busy: bool,
+    sync_queued: bool,
+}
+
+/// A spool file, its queue of writes, and what the spool threads have done with it.
 struct SpoolFile {
     file: Mutex<File>,
     path: PathBuf,
+    meta: PathBuf,
     /// Bytes written in full, from offset 0.
     written: AtomicU64,
     failed: AtomicBool,
+    queue: Mutex<Queue>,
+    /// Signalled after every job.
+    changed: Condvar,
+    /// Woken when the queue drains to `QUEUE_LOW_BYTES`, or the file fails.
+    drained: tokio::sync::Notify,
     #[cfg(any(test, feature = "fault-injection"))]
     appends: AtomicUsize,
 }
@@ -245,12 +330,15 @@ impl SpoolFile {
         let at = self.written.load(Ordering::SeqCst);
         let r = (|| {
             #[cfg(any(test, feature = "fault-injection"))]
-            if let Some(mode) = fault::on_append(&self.path, &self.appends) {
-                f.seek(SeekFrom::Start(at))?;
-                if mode != fault::Mode::Refused {
-                    f.write_all(&bytes[..bytes.len() / 2])?;
+            {
+                fault::delay(&self.path);
+                if let Some(mode) = fault::on_append(&self.path, &self.appends) {
+                    f.seek(SeekFrom::Start(at))?;
+                    if mode != fault::Mode::Refused {
+                        f.write_all(&bytes[..bytes.len() / 2])?;
+                    }
+                    return Err(io::Error::other("injected spool write failure"));
                 }
-                return Err(io::Error::other("injected spool write failure"));
             }
             f.seek(SeekFrom::Start(at))?;
             f.write_all(bytes)
@@ -277,6 +365,41 @@ impl SpoolFile {
             self.failed.store(true, Ordering::SeqCst);
         }
     }
+
+    fn queued_bytes(&self) -> u64 {
+        self.queue.lock().expect("spool queue lock").bytes
+    }
+
+    fn below_low(&self) -> bool {
+        self.failed.load(Ordering::SeqCst) || self.queued_bytes() <= QUEUE_LOW_BYTES
+    }
+}
+
+/// Lets a recording's data path wait for its own spool queue, never a runtime worker
+/// or another recording.
+pub struct Capacity(Arc<SpoolFile>);
+
+impl Capacity {
+    /// Resolves once the queue has drained to `QUEUE_LOW_BYTES`, or the spool failed.
+    pub async fn wait(self) {
+        loop {
+            let notified = self.0.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.0.below_low() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// As `wait`, for a thread outside the runtime.
+    pub fn wait_blocking(&self) {
+        let mut q = self.0.queue.lock().expect("spool queue lock");
+        while q.bytes > QUEUE_LOW_BYTES && !self.0.failed.load(Ordering::SeqCst) {
+            q = self.0.changed.wait(q).expect("spool queue lock");
+        }
+    }
 }
 
 enum JobBytes {
@@ -293,70 +416,155 @@ impl JobBytes {
     }
 }
 
-enum Job {
-    Append {
-        file: Arc<SpoolFile>,
-        bytes: JobBytes,
-    },
-    Sync {
-        file: Arc<SpoolFile>,
-    },
-    Barrier {
-        reply: SyncSender<()>,
-    },
+#[derive(Default)]
+struct Ready {
+    files: Mutex<VecDeque<Arc<SpoolFile>>>,
+    wake: Condvar,
+    closed: AtomicBool,
 }
 
-/// The spool writer threads. A recording is pinned to one of them when it spills, so
-/// its appends stay in order; each thread's queue is bounded, so a recording that
-/// produces faster than the disk takes them waits instead of growing memory.
+impl Ready {
+    fn push(&self, file: Arc<SpoolFile>) {
+        self.files.lock().expect("spool ready lock").push_back(file);
+        self.wake.notify_one();
+    }
+
+    fn pop(&self) -> Option<Arc<SpoolFile>> {
+        let mut files = self.files.lock().expect("spool ready lock");
+        loop {
+            if let Some(f) = files.pop_front() {
+                return Some(f);
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            files = self.wake.wait(files).expect("spool ready lock");
+        }
+    }
+}
+
+/// The spool writer threads. Every recording has its own queue; a thread takes a
+/// recording that has work, runs up to `TURN_JOBS` of its jobs, and puts it back at
+/// the end of the line if more remain. A recording that writes faster than the disk
+/// therefore fills only its own queue, and its data path waits on that queue
+/// ([`Capacity`]); nothing here blocks the producer.
 pub struct SpoolWriters {
-    senders: Vec<SyncSender<Job>>,
-    next: AtomicUsize,
+    ready: Arc<Ready>,
 }
 
 impl SpoolWriters {
-    pub fn start(threads: usize, queue_jobs: usize) -> io::Result<Arc<Self>> {
-        let mut senders = Vec::with_capacity(threads.max(1));
+    pub fn start(threads: usize) -> io::Result<Arc<Self>> {
+        let ready = Arc::new(Ready::default());
         for i in 0..threads.max(1) {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(queue_jobs.max(1));
+            let ready = ready.clone();
             std::thread::Builder::new()
                 .name(format!("slrec-spool-{i}"))
-                .spawn(move || run_writer(rx))?;
-            senders.push(tx);
+                .spawn(move || run_writer(&ready))?;
         }
-        Ok(Arc::new(Self {
-            senders,
-            next: AtomicUsize::new(0),
-        }))
+        Ok(Arc::new(Self { ready }))
     }
 
-    fn assign(&self) -> SyncSender<Job> {
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
-        self.senders[i].clone()
+    fn enqueue(&self, file: &Arc<SpoolFile>, job: Job) {
+        let schedule = {
+            let mut q = file.queue.lock().expect("spool queue lock");
+            if matches!(job, Job::Sync) {
+                if q.sync_queued {
+                    return;
+                }
+                q.sync_queued = true;
+            }
+            q.bytes += job.len();
+            q.jobs.push_back(job);
+            !std::mem::replace(&mut q.scheduled, true)
+        };
+        if schedule {
+            self.ready.push(file.clone());
+        }
     }
 }
 
-fn run_writer(rx: Receiver<Job>) {
-    while let Ok(job) = rx.recv() {
-        match job {
-            Job::Append { file, bytes } => file.append_at_end(bytes.as_slice()),
-            Job::Sync { file } => file.sync(),
-            Job::Barrier { reply } => {
-                let _ = reply.send(());
+impl Drop for SpoolWriters {
+    fn drop(&mut self) {
+        self.ready.closed.store(true, Ordering::SeqCst);
+        self.ready.wake.notify_all();
+    }
+}
+
+fn run_writer(ready: &Ready) {
+    while let Some(file) = ready.pop() {
+        for _ in 0..TURN_JOBS {
+            let job = {
+                let mut q = file.queue.lock().expect("spool queue lock");
+                let Some(job) = q.jobs.pop_front() else { break };
+                q.busy = true;
+                job
+            };
+            let len = job.len();
+            let sync = matches!(job, Job::Sync);
+            match job {
+                Job::Append(bytes) => file.append_at_end(bytes.as_slice()),
+                Job::Sync => file.sync(),
+            }
+            let mut q = file.queue.lock().expect("spool queue lock");
+            q.busy = false;
+            q.bytes -= len;
+            if sync {
+                q.sync_queued = false;
+            }
+            let low = q.bytes <= QUEUE_LOW_BYTES || file.failed.load(Ordering::SeqCst);
+            drop(q);
+            file.changed.notify_all();
+            if low {
+                file.drained.notify_waiters();
             }
         }
+        let more = {
+            let mut q = file.queue.lock().expect("spool queue lock");
+            if q.jobs.is_empty() {
+                q.scheduled = false;
+            }
+            q.scheduled
+        };
+        if more {
+            ready.push(file);
+        } else {
+            file.changed.notify_all();
+            file.drained.notify_waiters();
+        }
     }
 }
 
-/// Creates a recording's spool file, before the session starts.
-pub fn create_spool_file(spool_dir: Option<PathBuf>) -> io::Result<(File, PathBuf)> {
+/// What a recording's spool file is for, in its `.meta` sidecar, so a file that
+/// outlives its process names the recording it holds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SpoolMeta {
+    recording_id: String,
+    session_id: String,
+}
+
+/// Creates a recording's spool file and its sidecar, before the session starts.
+pub fn create_spool_file(
+    spool_dir: Option<PathBuf>,
+    recording_id: &str,
+    session_id: &str,
+) -> io::Result<(File, PathBuf)> {
     let dir = spool_dir.unwrap_or_else(std::env::temp_dir);
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).map_err(|e| io::Error::other(format!("CSPRNG: {e}")))?;
-    let path = dir.join(format!(
-        "{SPOOL_PREFIX}{}{SPOOL_SUFFIX}",
-        super::slrec2::hex_lower(&b)
-    ));
+    let stem = format!("{SPOOL_PREFIX}{}", super::slrec2::hex_lower(&b));
+    let path = dir.join(format!("{stem}{SPOOL_SUFFIX}"));
+    let meta = serde_json::to_vec(&SpoolMeta {
+        recording_id: recording_id.to_owned(),
+        session_id: session_id.to_owned(),
+    })
+    .map_err(io::Error::other)?;
+    let mut sidecar = owner_only_new(&dir.join(format!("{stem}{META_SUFFIX}")))?;
+    sidecar.write_all(&meta)?;
+    let file = owner_only_new(&path)?;
+    Ok((file, path))
+}
+
+fn owner_only_new(path: &Path) -> io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create_new(true).read(true).write(true);
     #[cfg(unix)]
@@ -364,44 +572,100 @@ pub fn create_spool_file(spool_dir: Option<PathBuf>) -> io::Result<(File, PathBu
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(&path)?;
-    Ok((file, path))
+    opts.open(path)
 }
 
-/// Removes spool files a previous process left behind. Their recordings can no longer
-/// be finished (the data key died with that process), and their bytes would otherwise
-/// sit outside the accounting of this one. Only regular files named like spool files
-/// are touched.
-pub fn sweep(dir: &Path) -> usize {
+fn meta_path(spool: &Path) -> PathBuf {
+    spool.with_extension(META_SUFFIX.trim_start_matches('.'))
+}
+
+fn is_spool_name(name: &str) -> bool {
+    name.strip_prefix(SPOOL_PREFIX)
+        .and_then(|r| r.strip_suffix(SPOOL_SUFFIX))
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The quarantine directory of a spool directory.
+pub fn quarantine_dir(spool_dir: &Path) -> PathBuf {
+    spool_dir.join("quarantine")
+}
+
+/// A spool file a previous process left behind, now in quarantine.
+pub struct Quarantined {
+    pub recording_id: Option<String>,
+    pub session_id: Option<String>,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+/// Moves the spool files a previous process left behind into `<dir>/quarantine/`,
+/// with their sidecars. Each is a readable INCOMPLETE SLREC2 object (the data key is
+/// sealed in its own header) holding what that recording committed, so it is kept for
+/// an operator to recover with the customer key, never deleted. Only regular files
+/// named like spool files are moved.
+pub fn quarantine(dir: &Path) -> Vec<Quarantined> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
-            tracing::warn!(dir = %dir.display(), error = %e, "recording spool sweep could not read the spool directory");
-            return 0;
+            tracing::warn!(dir = %dir.display(), error = %e, "the recording spool directory could not be read for leftover spool files");
+            return Vec::new();
         }
     };
-    let mut removed = 0;
+    let qdir = quarantine_dir(dir);
+    let mut moved = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let is_spool = name
-            .strip_prefix(SPOOL_PREFIX)
-            .and_then(|r| r.strip_suffix(SPOOL_SUFFIX))
-            .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !is_spool || !entry.file_type().is_ok_and(|t| t.is_file()) {
+        if !is_spool_name(name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        match std::fs::remove_file(entry.path()) {
-            Ok(()) => {
-                removed += 1;
-                tracing::warn!(file = %entry.path().display(), "removed a recording spool file left by a previous process; that recording was not finalized");
+        let made = {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
             }
-            Err(e) => {
-                tracing::warn!(file = %entry.path().display(), error = %e, "could not remove a leftover recording spool file");
-            }
+            b.create(&qdir)
+        };
+        if let Err(e) = made {
+            tracing::error!(dir = %qdir.display(), error = %e, alert = "recording_spool_quarantine_failed", "could not create the recording spool quarantine; leftover spool files stay where they are");
+            return moved;
         }
+        let src = entry.path();
+        let meta: Option<SpoolMeta> = std::fs::read(meta_path(&src))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let dst = qdir.join(name);
+        if let Err(e) = std::fs::rename(&src, &dst) {
+            tracing::error!(file = %src.display(), error = %e, alert = "recording_spool_quarantine_failed", "could not move a leftover recording spool file into quarantine");
+            continue;
+        }
+        let _ = std::fs::rename(meta_path(&src), meta_path(&dst));
+        let bytes = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        moved.push(Quarantined {
+            recording_id: meta.as_ref().map(|m| m.recording_id.clone()),
+            session_id: meta.map(|m| m.session_id),
+            path: dst,
+            bytes,
+        });
     }
-    removed
+    moved
+}
+
+/// Bytes held in the quarantine directory.
+pub fn quarantine_bytes(spool_dir: &Path) -> u64 {
+    std::fs::read_dir(quarantine_dir(spool_dir))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.metadata().ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 /// The committed bytes of an object, for the upload.
@@ -445,14 +709,16 @@ impl SpoolBody {
 enum Mode {
     Mem(Vec<u8>),
     Spilled {
-        worker: SyncSender<Job>,
         /// The in-memory bytes handed to the file at the spill, kept until the file
         /// confirms them, so a failed spill can still be salvaged from memory.
         retained: Option<Arc<Vec<u8>>>,
     },
 }
 
-/// A recording's spool: memory first, then its file (the [`Sink`] the writer uses).
+/// A recording's spool: a small buffer in memory, then its file (the [`Sink`] the
+/// writer uses). It moves to the file once the buffer passes the threshold or at the
+/// first timer flush, whichever is first, so a recording's bytes live in the capped,
+/// durable spool rather than in memory.
 pub struct SpoolSink {
     file: Arc<SpoolFile>,
     threshold: usize,
@@ -460,8 +726,8 @@ pub struct SpoolSink {
     mode: Mode,
     /// Bytes handed to the sink so far.
     submitted: u64,
-    /// Set when a job could not be queued because the writer thread is gone.
-    lost: bool,
+    /// Bytes submitted since the spool was last made durable.
+    dirty: bool,
 }
 
 impl SpoolSink {
@@ -469,9 +735,13 @@ impl SpoolSink {
         Self {
             file: Arc::new(SpoolFile {
                 file: Mutex::new(file),
+                meta: meta_path(&path),
                 path,
                 written: AtomicU64::new(0),
                 failed: AtomicBool::new(false),
+                queue: Mutex::new(Queue::default()),
+                changed: Condvar::new(),
+                drained: tokio::sync::Notify::new(),
                 #[cfg(any(test, feature = "fault-injection"))]
                 appends: AtomicUsize::new(0),
             }),
@@ -479,7 +749,7 @@ impl SpoolSink {
             writers,
             mode: Mode::Mem(Vec::new()),
             submitted: 0,
-            lost: false,
+            dirty: false,
         }
     }
 
@@ -491,12 +761,24 @@ impl SpoolSink {
         matches!(self.mode, Mode::Spilled { .. })
     }
 
-    fn send(&mut self, job: Job) {
-        if let Mode::Spilled { worker, .. } = &self.mode {
-            if worker.send(job).is_err() {
-                self.lost = true;
+    /// Bytes this recording holds in memory: its buffer, a spilled buffer not yet
+    /// confirmed on disk, and its queued writes.
+    pub fn memory_bytes(&self) -> u64 {
+        match &self.mode {
+            Mode::Mem(buf) => buf.len() as u64,
+            Mode::Spilled { retained } => {
+                retained.as_ref().map_or(0, |r| r.len() as u64) + self.file.queued_bytes()
             }
         }
+    }
+
+    /// `Some` while this recording's queue is above `QUEUE_HIGH_BYTES`: its data path
+    /// should wait on it before taking more input.
+    pub fn capacity(&self) -> Option<Capacity> {
+        (self.is_spilled()
+            && !self.file.failed.load(Ordering::SeqCst)
+            && self.file.queued_bytes() > QUEUE_HIGH_BYTES)
+            .then(|| Capacity(self.file.clone()))
     }
 
     fn spill(&mut self) {
@@ -505,14 +787,10 @@ impl SpoolSink {
         };
         let buf = Arc::new(std::mem::take(buf));
         self.mode = Mode::Spilled {
-            worker: self.writers.assign(),
             retained: Some(buf.clone()),
         };
-        let file = self.file.clone();
-        self.send(Job::Append {
-            file,
-            bytes: JobBytes::Shared(buf),
-        });
+        self.writers
+            .enqueue(&self.file, Job::Append(JobBytes::Shared(buf)));
     }
 }
 
@@ -521,6 +799,7 @@ impl Sink for SpoolSink {
 
     fn submit(&mut self, frame: Vec<u8>) {
         self.submitted += frame.len() as u64;
+        self.dirty = true;
         match &mut self.mode {
             Mode::Mem(buf) => {
                 buf.extend_from_slice(&frame);
@@ -529,11 +808,8 @@ impl Sink for SpoolSink {
                 }
             }
             Mode::Spilled { .. } => {
-                let file = self.file.clone();
-                self.send(Job::Append {
-                    file,
-                    bytes: JobBytes::Owned(frame),
-                });
+                self.writers
+                    .enqueue(&self.file, Job::Append(JobBytes::Owned(frame)));
             }
         }
     }
@@ -544,24 +820,24 @@ impl Sink for SpoolSink {
                 confirmed: self.submitted,
                 failed: false,
             },
-            Mode::Spilled { retained, .. } => {
+            Mode::Spilled { retained } => {
                 let written = self.file.written.load(Ordering::SeqCst);
                 if retained.as_ref().is_some_and(|r| written >= r.len() as u64) {
                     *retained = None;
                 }
                 Progress {
                     confirmed: written,
-                    failed: self.lost || self.file.failed.load(Ordering::SeqCst),
+                    failed: self.file.failed.load(Ordering::SeqCst),
                 }
             }
         }
     }
 
     fn settle(&mut self) -> Progress {
-        if let Mode::Spilled { worker, .. } = &self.mode {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            if worker.send(Job::Barrier { reply: tx }).is_err() || rx.recv().is_err() {
-                self.lost = true;
+        {
+            let mut q = self.file.queue.lock().expect("spool queue lock");
+            while q.scheduled || q.busy || !q.jobs.is_empty() {
+                q = self.file.changed.wait(q).expect("spool queue lock");
             }
         }
         self.progress()
@@ -657,21 +933,26 @@ impl Sink for SpoolSink {
     }
 
     fn make_durable(&mut self) {
-        if self.is_spilled() {
-            let file = self.file.clone();
-            self.send(Job::Sync { file });
+        if !self.dirty {
+            return;
         }
+        self.dirty = false;
+        // The first flush moves the recording to its file, so what it has captured
+        // survives a crash of this process (W13).
+        self.spill();
+        self.writers.enqueue(&self.file, Job::Sync);
     }
 }
 
 impl Drop for SpoolSink {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.file.path);
+        let _ = std::fs::remove_file(&self.file.meta);
     }
 }
 
-/// Spool write failures injected by directory, for the recorder's integration tests.
-/// Compiled only with the `fault-injection` feature.
+/// Spool write failures and slow writes injected by directory, for the recorder's
+/// tests. Compiled only for tests and with the `fault-injection` feature.
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod fault {
     use std::path::{Path, PathBuf};
@@ -697,6 +978,24 @@ pub mod fault {
     }
 
     static PLANS: Mutex<Vec<Plan>> = Mutex::new(Vec::new());
+    static SLOW: Mutex<Vec<(PathBuf, std::time::Duration)>> = Mutex::new(Vec::new());
+
+    /// Makes every write to a spool under `dir` take `delay` first, like a slow disk.
+    pub fn slow(dir: &Path, delay: std::time::Duration) {
+        SLOW.lock().unwrap().push((dir.to_path_buf(), delay));
+    }
+
+    pub(super) fn delay(path: &Path) {
+        let d = SLOW
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(dir, _)| path.starts_with(dir))
+            .map(|(_, d)| *d);
+        if let Some(d) = d {
+            std::thread::sleep(d);
+        }
+    }
 
     /// Makes the `append`-th file write (1-based) of every spool under `dir` fail.
     pub fn arm(dir: &Path, append: usize, mode: Mode) {
@@ -832,6 +1131,30 @@ mod tests {
         drop(held);
     }
 
+    #[test]
+    fn a_full_quarantine_refuses_admission_until_it_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let qdir = quarantine_dir(dir.path());
+        std::fs::create_dir(&qdir).unwrap();
+        std::fs::write(qdir.join("left.spool"), vec![0u8; 4096]).unwrap();
+        let caps = SpoolCaps {
+            aggregate: 64 * MIB,
+            per_identity: 32 * MIB,
+            guaranteed: MIB,
+        };
+        let pool = SpoolPool::with_limits(
+            caps,
+            None,
+            Some((dir.path().to_path_buf(), 1024, quarantine_bytes(dir.path()))),
+        );
+        assert_eq!(pool.admit("alice").err(), Some(AdmitRefusal::Quarantine));
+        std::fs::remove_file(qdir.join("left.spool")).unwrap();
+        assert!(
+            pool.admit("alice").is_ok(),
+            "clearing it re-opens admission"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_free_space_of_a_real_volume_is_read() {
@@ -841,17 +1164,246 @@ mod tests {
     }
 
     #[test]
-    fn the_sweep_removes_only_spool_files() {
+    fn leftover_spools_are_quarantined_with_their_recording_id_not_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let (f1, p1) = create_spool_file(Some(dir.path().to_path_buf())).unwrap();
+        let (mut f1, p1) =
+            create_spool_file(Some(dir.path().to_path_buf()), "rec-42", "s-1").unwrap();
+        f1.write_all(b"spooled").unwrap();
         drop(f1);
         std::fs::write(dir.path().join("slrec2-not-hex.spool"), b"x").unwrap();
         std::fs::write(dir.path().join("recording-hedge.key"), b"x").unwrap();
         std::fs::create_dir(dir.path().join(format!("slrec2-{}.spool", "a".repeat(32)))).unwrap();
-        assert_eq!(sweep(dir.path()), 1);
-        assert!(!p1.exists());
+
+        let q = quarantine(dir.path());
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].recording_id.as_deref(), Some("rec-42"));
+        assert_eq!(q[0].session_id.as_deref(), Some("s-1"));
+        assert_eq!(q[0].bytes, 7);
+        assert!(!p1.exists(), "moved out of the live spool directory");
+        assert_eq!(
+            std::fs::read(&q[0].path).unwrap(),
+            b"spooled",
+            "kept, not deleted"
+        );
+        assert!(
+            meta_path(&q[0].path).exists(),
+            "the sidecar travels with it"
+        );
+        assert!(quarantine_bytes(dir.path()) >= 7);
         assert!(dir.path().join("slrec2-not-hex.spool").exists());
         assert!(dir.path().join("recording-hedge.key").exists());
+        assert!(
+            quarantine(dir.path()).is_empty(),
+            "the quarantine is not re-quarantined"
+        );
+    }
+
+    /// A crash of the Gateway costs at most one flush interval: the first timer flush
+    /// moves the recording to its file and makes it durable, and the leftover file is
+    /// quarantined at the next start as a readable INCOMPLETE object.
+    #[test]
+    fn a_crashed_recording_survives_its_first_flush_and_reads_incomplete_from_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let writers = SpoolWriters::start(1).unwrap();
+        let key = p256::SecretKey::generate();
+        let (file, path) =
+            create_spool_file(Some(dir.path().to_path_buf()), "r-crash", "s").unwrap();
+        // The default threshold: without the flush nothing would reach the disk.
+        let sink = SpoolSink::new(file, path, 64 * 1024, writers.clone());
+        let mut w = Writer::open(
+            &key.public_key(),
+            "r-crash",
+            Params {
+                frame_pt_max: 4096,
+                budget: 1 << 30,
+            },
+            &HedgeSecret::from_bytes([1; 32]),
+            Randomness::Os,
+            0,
+            sink,
+            super::super::writer::Unlimited,
+            false,
+        )
+        .unwrap();
+        let typed = b"{\"version\":2}\n[0.1,\"i\",\"secret command\\r\"]\n".to_vec();
+        w.push(&typed);
+        w.timer_flush();
+        w.sink_mut().settle();
+        // The process dies here: no FINAL frame, no cleanup.
+        std::mem::forget(w);
+
+        let q = quarantine(dir.path());
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].recording_id.as_deref(), Some("r-crash"));
+        let object = std::fs::read(&q[0].path).unwrap();
+        let mut ring = Keyring::new();
+        ring.insert(key);
+        let out = reader::read(&object, &ring, None);
+        assert_eq!(
+            out.structure,
+            Structure::Incomplete(reader::IncompleteReason::MissingFinal)
+        );
+        assert_eq!(
+            &out.payload[..],
+            &typed[..],
+            "what was flushed is recoverable"
+        );
+    }
+
+    /// Recording bytes live in the capped spool, not in memory: many recordings of one
+    /// identity, each pushing megabytes and pacing on its own queue as the data path
+    /// does, hold a small, bounded amount of memory each.
+    #[test]
+    fn memory_stays_bounded_under_many_recordings_of_one_identity() {
+        const RECORDINGS: usize = 40;
+        const CHUNK: usize = 32 * 1024;
+        const PER_RECORDING: usize = 2 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let writers = SpoolWriters::start(SPOOL_THREADS).unwrap();
+        let pool = SpoolPool::new(SpoolCaps {
+            aggregate: 16 << 30,
+            per_identity: 4 << 30,
+            guaranteed: MIB,
+        });
+        let key = p256::SecretKey::generate();
+        let rss_before = rss_bytes();
+        let mut writers_open = Vec::new();
+        for i in 0..RECORDINGS {
+            let rid = format!("r-{i}");
+            let (file, path) =
+                create_spool_file(Some(dir.path().to_path_buf()), &rid, "s").unwrap();
+            let sink = SpoolSink::new(file, path, 64 * 1024, writers.clone());
+            let w = Writer::open(
+                &key.public_key(),
+                &rid,
+                Params {
+                    frame_pt_max: 16 * 1024,
+                    budget: 1 << 30,
+                },
+                &HedgeSecret::from_bytes([1; 32]),
+                Randomness::Os,
+                0,
+                sink,
+                pool.admit("mallory").unwrap(),
+                false,
+            )
+            .unwrap();
+            writers_open.push(w);
+        }
+        let chunk = vec![b'y'; CHUNK];
+        let mut peak = 0u64;
+        for _ in 0..PER_RECORDING / CHUNK {
+            for w in writers_open.iter_mut() {
+                w.push(&chunk);
+                peak = peak.max(w.sink().memory_bytes());
+                if let Some(c) = w.sink().capacity() {
+                    c.wait_blocking();
+                }
+            }
+        }
+        // A recording holds at most its buffer, or its queue up to the high mark plus
+        // what one push adds.
+        assert!(
+            peak <= QUEUE_HIGH_BYTES + 2 * CHUNK as u64 + 64 * 1024,
+            "peak per-recording memory {peak}"
+        );
+        assert!(
+            pool.usage("mallory").1 > 40 * MIB,
+            "the bytes are on the capped spool"
+        );
+        // RSS is per process; only under nextest does this test have one to itself.
+        let own_process = std::env::var_os("NEXTEST_RUN_ID").is_some();
+        if let (true, Some(before), Some(after)) = (own_process, rss_before, rss_bytes()) {
+            let grown = after.saturating_sub(before);
+            assert!(
+                grown < 48 * MIB,
+                "{RECORDINGS} recordings x {} MiB grew RSS by {} MiB",
+                PER_RECORDING >> 20,
+                grown >> 20
+            );
+        }
+        for w in writers_open {
+            let (finished, _, _) = w.finish();
+            assert!(matches!(finished, Finished::Object(_)));
+        }
+    }
+
+    fn rss_bytes() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kb: u64 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()?;
+        Some(kb * 1024)
+    }
+
+    /// One recording writing faster than its disk slows only itself: its own data
+    /// path waits on its queue, and the spool threads keep taking turns, so another
+    /// recording's writes go through.
+    #[test]
+    fn a_slow_recording_does_not_hold_up_another() {
+        let writers = SpoolWriters::start(1).unwrap();
+        let slow_dir = tempfile::tempdir().unwrap();
+        let fast_dir = tempfile::tempdir().unwrap();
+        fault::slow(slow_dir.path(), std::time::Duration::from_millis(40));
+        let open = |dir: &Path, rid: &str| {
+            let (file, path) = create_spool_file(Some(dir.to_path_buf()), rid, "s").unwrap();
+            let sink = SpoolSink::new(file, path, 0, writers.clone());
+            Writer::open(
+                &p256::SecretKey::generate().public_key(),
+                rid,
+                Params {
+                    frame_pt_max: 16 * 1024,
+                    budget: 1 << 30,
+                },
+                &HedgeSecret::from_bytes([1; 32]),
+                Randomness::Os,
+                0,
+                sink,
+                super::super::writer::Unlimited,
+                false,
+            )
+            .unwrap()
+        };
+        let mut slow = open(slow_dir.path(), "r-slow");
+        let hog = std::thread::spawn(move || {
+            // About 200 writes of 40 ms each: eight seconds of disk time.
+            let chunk = vec![b'h'; 16 * 1024];
+            let mut peak = 0;
+            for _ in 0..200 {
+                slow.push(&chunk);
+                peak = peak.max(slow.sink().memory_bytes());
+                if let Some(c) = slow.sink().capacity() {
+                    c.wait_blocking();
+                }
+            }
+            (slow, peak)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let started = std::time::Instant::now();
+        let mut fast = open(fast_dir.path(), "r-fast");
+        for _ in 0..8 {
+            fast.push(&[b'f'; 8 * 1024]);
+        }
+        let (finished, _, _) = fast.finish();
+        let took = started.elapsed();
+        assert!(matches!(finished, Finished::Object(_)));
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "the other recording waited {took:?} behind the slow one"
+        );
+
+        let (slow, peak) = hog.join().unwrap();
+        assert!(
+            peak <= QUEUE_HIGH_BYTES + 2 * 16 * 1024 + 1024,
+            "the slow recording's queue stayed bounded: {peak}"
+        );
+        drop(slow);
     }
 
     struct Rec {
@@ -872,7 +1424,7 @@ mod tests {
         lines: usize,
     ) -> Rec {
         let key = p256::SecretKey::generate();
-        let (file, path) = create_spool_file(Some(dir.to_path_buf())).unwrap();
+        let (file, path) = create_spool_file(Some(dir.to_path_buf()), "r1", "s1").unwrap();
         let sink = SpoolSink::new(file, path.clone(), threshold, writers.clone());
         let mut w = Writer::open(
             &key.public_key(),
@@ -933,8 +1485,10 @@ mod tests {
             },
         };
         assert!(path.exists(), "the spool lives until the sink is dropped");
+        assert!(meta_path(&path).exists());
         drop(sink);
         assert!(!path.exists(), "dropping the sink deletes the spool");
+        assert!(!meta_path(&path).exists(), "and its sidecar");
         rec
     }
 
@@ -947,9 +1501,7 @@ mod tests {
     #[test]
     fn a_spilled_recording_is_written_by_the_spool_threads_and_reads_back_complete() {
         let dir = tempfile::tempdir().unwrap();
-        // One thread with a two-job queue: the recording waits for the disk instead of
-        // queueing without bound.
-        let writers = SpoolWriters::start(1, 2).unwrap();
+        let writers = SpoolWriters::start(1).unwrap();
         for threshold in [0, 4096, 1 << 20] {
             let r = record_through_spool(dir.path(), threshold, &writers, 2000);
             let out = read(&r);
@@ -961,7 +1513,7 @@ mod tests {
 
     #[test]
     fn a_spool_write_failure_truncates_to_an_anchored_prefix() {
-        let writers = SpoolWriters::start(1, 4).unwrap();
+        let writers = SpoolWriters::start(1).unwrap();
         for (mode, append) in [
             (fault::Mode::Refused, 5),
             (fault::Mode::Partial, 9),
@@ -986,7 +1538,7 @@ mod tests {
 
     #[test]
     fn an_unrestorable_spool_is_salvaged_and_an_unreadable_one_fails() {
-        let writers = SpoolWriters::start(1, 4).unwrap();
+        let writers = SpoolWriters::start(1).unwrap();
         let dir = tempfile::tempdir().unwrap();
         fault::arm(dir.path(), 6, fault::Mode::Unrestorable);
         let r = record_through_spool(dir.path(), 0, &writers, 200);

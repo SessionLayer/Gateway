@@ -195,7 +195,7 @@ fn the_hedge_secret_is_derived_from_the_tag1_signature() {
         .unwrap();
     let kp = ssh_key::private::Ed25519Keypair::from_seed(&seed);
     let gid = d["gateway_id"].as_str().unwrap();
-    assert_eq!(hex(&slrec2::hedge_tag1(gid)), d["tag1_hex"]);
+    assert_eq!(hex(&slrec2::hedge_tag1(gid).unwrap()), d["tag1_hex"]);
     assert_eq!(
         hex(&hedge::tag1_signature(&kp, gid).unwrap()),
         d["signature_hex"]

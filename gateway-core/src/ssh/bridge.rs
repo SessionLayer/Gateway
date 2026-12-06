@@ -30,6 +30,13 @@ pub trait RecorderTap: Send + Sync {
     fn should_abort(&self) -> bool {
         false
     }
+
+    /// Resolves once the recorder can take more data. The data path awaits it after
+    /// each tap, so a recording whose spool falls behind slows its own channel, never a
+    /// runtime worker or another session.
+    fn ready(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -200,6 +207,7 @@ pub(crate) async fn pump_inner_to_outer(
         match msg {
             ChannelMsg::Data { data } => {
                 tap.tap(outer, TapDirection::Output, None, &data);
+                tap.ready().await;
                 if should_stop(&abort, tap.as_ref()) || outer_write.data_bytes(data).await.is_err()
                 {
                     break;
@@ -207,6 +215,7 @@ pub(crate) async fn pump_inner_to_outer(
             }
             ChannelMsg::ExtendedData { data, ext } => {
                 tap.tap(outer, TapDirection::Output, Some(ext), &data);
+                tap.ready().await;
                 if should_stop(&abort, tap.as_ref())
                     || outer_write.extended_data_bytes(ext, data).await.is_err()
                 {

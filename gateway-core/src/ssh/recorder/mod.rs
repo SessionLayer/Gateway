@@ -427,23 +427,54 @@ fn tunnel_marker_close(
     .expect("tunnel marker serializes")
 }
 
-/// Raises the operator alert of spec 9.7: the aggregate spool cap is exhausted, which
-/// takes the combined use of several identities.
+/// Counts one occurrence of an operator alert on its own counter.
+fn count_alert(
+    cell: &'static std::sync::OnceLock<opentelemetry::metrics::Counter<u64>>,
+    name: &'static str,
+    description: &'static str,
+    what: &'static str,
+) {
+    cell.get_or_init(|| {
+        opentelemetry::global::meter(crate::telemetry::DEFAULT_SERVICE_NAME)
+            .u64_counter(name)
+            .with_description(description)
+            .build()
+    })
+    .add(1, &[opentelemetry::KeyValue::new("what", what)]);
+}
+
+/// Raises the operator alert of spec 9.7: the spool is exhausted, by the aggregate cap
+/// (which takes the combined use of several identities), the volume, or a quarantine
+/// over its bound.
 fn spool_exhausted_alert(session_id: &str, what: &'static str) {
     static ALERTS: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
         std::sync::OnceLock::new();
-    ALERTS
-        .get_or_init(|| {
-            opentelemetry::global::meter(crate::telemetry::DEFAULT_SERVICE_NAME)
-                .u64_counter("sessionlayer.gateway.recording_spool_exhausted")
-                .with_description(
-                    "Recordings refused or truncated because the aggregate recording spool cap was exhausted.",
-                )
-                .build()
-        })
-        .add(1, &[opentelemetry::KeyValue::new("what", what)]);
-    tracing::error!(session_id = %session_id, alert = "recording_spool_exhausted", what, "the recording spool is exhausted (the aggregate cap, reached by several identities together, or the spool volume itself); add spool space and raise ssh.recorder.spool_capacity_bytes");
+    count_alert(
+        &ALERTS,
+        "sessionlayer.gateway.recording_spool_exhausted",
+        "Recordings refused or truncated because the recording spool is exhausted.",
+        what,
+    );
+    tracing::error!(session_id = %session_id, alert = "recording_spool_exhausted", what, "the recording spool is exhausted (the aggregate cap, reached by several identities together; the spool volume; or a quarantine over ssh.recorder.spool_quarantine_bytes); recover and clear the quarantine, add spool space, or raise ssh.recorder.spool_capacity_bytes");
 }
+
+/// Raises the operator alert for a recording that could not be set up. In non-strict
+/// mode the session then runs unrecorded, so this is the record that it did.
+fn setup_failed_alert(session_id: &str, recording_id: Option<&str>, what: &'static str) {
+    static ALERTS: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
+        std::sync::OnceLock::new();
+    count_alert(
+        &ALERTS,
+        "sessionlayer.gateway.recording_setup_failed",
+        "Recorded sessions whose recording could not be set up.",
+        what,
+    );
+    tracing::error!(session_id = %session_id, recording_id = ?recording_id, alert = "recording_setup_failed", what, "the session's recording could not be set up: strict mode refuses the session, non-strict mode lets it run unrecorded");
+}
+
+/// The longest recording ID accepted from the Control Plane. The format puts its length
+/// in a `u16` (spec 6.2); IDs are far shorter in practice.
+const MAX_RECORDING_ID_LEN: usize = 256;
 
 pub struct Recorder {
     cap: Mutex<Capture<ChannelId>>,
@@ -602,6 +633,17 @@ impl Recorder {
 impl RecorderTap for Recorder {
     fn tap(&self, channel: ChannelId, direction: TapDirection, ext: Option<u32>, data: &[u8]) {
         self.with_capture(|cap| cap.tap(channel, direction, ext, data));
+    }
+
+    fn ready(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let capacity = {
+            let cap = self.cap.lock().unwrap();
+            cap.writer.as_ref().and_then(|w| w.sink().capacity())
+        };
+        match capacity {
+            Some(c) => Box::pin(c.wait()),
+            None => Box::pin(std::future::ready(())),
+        }
     }
 
     fn should_abort(&self) -> bool {
@@ -811,24 +853,60 @@ impl RecorderFactoryImpl {
             config.require_https,
             tls,
         ));
-        // Only a configured spool directory is swept: the fallback is the shared
-        // temporary directory, where other processes' files may live.
+        // Spool files a previous process left are kept, in quarantine: each is a
+        // readable INCOMPLETE recording. Only a configured spool directory is looked at:
+        // the fallback is the shared temporary directory, where other processes' files
+        // may live.
+        let spool_dir = config.spool_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let mut quarantine_now = 0;
         if let Some(dir) = &config.spool_dir {
-            spool::sweep(dir);
+            static QUARANTINED: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
+                std::sync::OnceLock::new();
+            for q in spool::quarantine(dir) {
+                count_alert(
+                    &QUARANTINED,
+                    "sessionlayer.gateway.recording_spool_quarantined",
+                    "Recording spool files left by a previous process and kept in quarantine.",
+                    "quarantined",
+                );
+                tracing::error!(
+                    alert = "recording_spool_quarantined",
+                    recording_id = ?q.recording_id,
+                    session_id = ?q.session_id,
+                    file = %q.path.display(),
+                    bytes = q.bytes,
+                    "a recording the previous process did not finish is kept in quarantine: the customer key reads it as an INCOMPLETE recording (decrypt_recording); recover it, then delete it"
+                );
+            }
+            quarantine_now = spool::quarantine_bytes(dir);
         }
         // The caps also have to fit the volume the spool is on: a cap above its free
         // space would let recordings fill the disk (and whatever else lives on it, such
         // as the Gateway's identity) before any cap is reached (spec 9.7).
-        let spool_dir = config.spool_dir.clone().unwrap_or_else(std::env::temp_dir);
         let configured = SpoolCaps {
             aggregate: config.spool_capacity_bytes,
             per_identity: config.spool_identity_cap_bytes,
             guaranteed: config.spool_guaranteed_bytes,
         };
-        let caps =
-            spool::caps_for_volume(configured, spool::free_bytes(&spool_dir)).map_err(|e| {
-                io::Error::other(format!("ssh.recorder spool {}: {e}", spool_dir.display()))
-            })?;
+        let free = spool::free_bytes(&spool_dir);
+        let volume_err = |e: String| {
+            io::Error::other(format!("ssh.recorder spool {}: {e}", spool_dir.display()))
+        };
+        let (caps, quarantine_limit) = match spool::caps_for_volume(configured, free) {
+            Ok(caps) => (caps, config.spool_quarantine_bytes),
+            Err(e) if quarantine_now > 0 => {
+                // The quarantine is what leaves the volume short: admit nothing until it
+                // is cleared, then run with the caps the cleared volume allows.
+                let caps = spool::caps_for_volume(configured, free.map(|f| f + quarantine_now))
+                    .map_err(volume_err)?;
+                tracing::error!(alert = "recording_spool_exhausted", what = "quarantine_fills_volume", quarantine_bytes = quarantine_now, "{e}: the spool quarantine fills the volume, so no recorded session is admitted until it is recovered and cleared");
+                (caps, 0)
+            }
+            Err(e) => return Err(volume_err(e)),
+        };
+        if quarantine_now > quarantine_limit {
+            tracing::error!(alert = "recording_spool_exhausted", what = "quarantine_full", quarantine_bytes = quarantine_now, limit = quarantine_limit, "the spool quarantine is over its bound: no recorded session is admitted until it is recovered and cleared");
+        }
         if caps != configured {
             tracing::warn!(
                 spool_dir = %spool_dir.display(),
@@ -837,8 +915,16 @@ impl RecorderFactoryImpl {
                 "the recording spool caps are lowered to fit the free space of the spool volume; give the spool a larger volume to raise them"
             );
         }
-        let pool = SpoolPool::with_free_space(caps, move || spool::free_bytes(&spool_dir));
-        let writers = SpoolWriters::start(spool::SPOOL_THREADS, spool::SPOOL_QUEUE_JOBS)?;
+        let free_dir = spool_dir.clone();
+        let pool = SpoolPool::with_limits(
+            caps,
+            Some(Box::new(move || spool::free_bytes(&free_dir)) as spool::FreeSpace),
+            config
+                .spool_dir
+                .clone()
+                .map(|dir| (dir, quarantine_limit, quarantine_now)),
+        );
+        let writers = SpoolWriters::start(spool::SPOOL_THREADS)?;
         // Without a hedge key the hedge secret comes from the CSPRNG at start-up, the
         // weaker form spec 6.2 allows; the Gateway binary installs a hedge key.
         let hedge = HedgeSecret::random()
@@ -864,6 +950,90 @@ impl RecorderFactoryImpl {
     pub fn spool_pool(&self) -> &Arc<SpoolPool> {
         &self.pool
     }
+
+    /// Opens the recording's writer after `BeginRecording`: checks the customer key,
+    /// creates the spool file and hands it the header.
+    async fn open_writer(
+        &self,
+        resp: &crate::pb::BeginRecordingResponse,
+        params: &RecordingParams,
+        reservation: Reservation,
+    ) -> Result<RecordingWriter, (RecorderError, &'static str)> {
+        let customer_key = resp
+            .customer_key
+            .as_ref()
+            .filter(|k| !k.public_key.is_empty())
+            .ok_or((RecorderError::NoCustomerKey, "customer_key"))?;
+        if !matches!(
+            KeySealAlgorithm::try_from(customer_key.algorithm),
+            Ok(KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm)
+        ) {
+            return Err((RecorderError::Setup, "customer_key"));
+        }
+        let customer_pk = slrec2::decode_customer_key(&customer_key.public_key)
+            .map_err(|_| (RecorderError::Setup, "customer_key"))?;
+        let kid = slrec2::hex_lower(&slrec2::kid(&customer_pk));
+
+        let object = writer::Params {
+            frame_pt_max: u32::try_from(self.config.frame_plaintext_bytes)
+                .map_err(|_| (RecorderError::Setup, "config"))?,
+            budget: self.config.max_object_bytes,
+        };
+        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
+        let spool_dir = self.config.spool_dir.clone();
+        let threshold = self.config.spool_memory_threshold_bytes;
+        let writers = self.writers.clone();
+        let hedge = self.hedge.clone();
+        let recording_id = resp.recording_id.clone();
+        let session_id = params.session_id.clone();
+        // Creating the spool file and handing it the header touch the disk, so they
+        // run off the executor, before the session starts.
+        let writer = tokio::task::spawn_blocking(move || -> io::Result<RecordingWriter> {
+            let (file, path) = spool::create_spool_file(spool_dir, &recording_id, &session_id)?;
+            let sink = SpoolSink::new(file, path, threshold, writers);
+            Writer::open(
+                &customer_pk,
+                &recording_id,
+                object,
+                &hedge,
+                Randomness::Os,
+                counter,
+                sink,
+                reservation,
+                false,
+            )
+            .map_err(io::Error::other)
+        })
+        .await
+        .map_err(|_| (RecorderError::Setup, "spool"))?
+        .map_err(|e| {
+            tracing::warn!(session_id = %params.session_id, error = %e, "recording setup failed");
+            (RecorderError::Setup, "spool")
+        })?;
+        tracing::info!(session_id = %params.session_id, recording_id = %resp.recording_id, kid = %kid, "recording sealed to the customer key");
+        Ok(writer)
+    }
+
+    /// Tells the Control Plane at once that a recording it began will have no object,
+    /// so the audit trail says so (FAILED with empty values, spec 9.6) instead of the
+    /// row waiting for the reaper.
+    async fn finalize_unrecorded(&self, recording_id: &str, session_id: &str) {
+        let req = FinalizeRecordingRequest {
+            recording_id: recording_id.to_owned(),
+            status: RecordingStatus::Failed as i32,
+            hash_chain_head: String::new(),
+            content_digest: String::new(),
+            byte_len: 0,
+            sftp_audit: Vec::new(),
+            tunnel_audit: Vec::new(),
+            object_version_id: String::new(),
+            sftp_audit_omitted: 0,
+            tunnel_audit_omitted: 0,
+        };
+        if let Err(e) = self.cpauth.finalize_recording(req).await {
+            tracing::warn!(session_id = %session_id, recording_id = %recording_id, error = %e, "FinalizeRecording(FAILED) for a recording that could not be set up failed; the Control Plane's reaper fails it later");
+        }
+    }
 }
 
 impl RecorderFactory for RecorderFactoryImpl {
@@ -876,74 +1046,38 @@ impl RecorderFactory for RecorderFactoryImpl {
                     AdmitRefusal::IdentityCap => tracing::warn!(session_id = %params.session_id, outcome = "recording_unavailable", reason = "spool_identity_cap", "refusing the session: its identity's recordings already hold their share of the spool"),
                     AdmitRefusal::AggregateCap => spool_exhausted_alert(&params.session_id, "refused"),
                     AdmitRefusal::Volume => spool_exhausted_alert(&params.session_id, "volume_full"),
+                    AdmitRefusal::Quarantine => spool_exhausted_alert(&params.session_id, "quarantine_full"),
                 }
                 RecorderError::SpoolAdmission
             })?;
 
             let request = BeginRecordingRequest {
-                recording_token: params.recording_token,
+                recording_token: params.recording_token.clone(),
                 context: Some(RecordingContext {
                     session_id: params.session_id.clone(),
-                    node_id: params.node_id,
-                    principal: params.principal,
+                    node_id: params.node_id.clone(),
+                    principal: params.principal.clone(),
                 }),
             };
-            let resp = self
-                .cpauth
-                .begin_recording(request)
-                .await
-                .map_err(|_| RecorderError::Begin)?;
-
-            let customer_key = resp.customer_key.ok_or(RecorderError::NoCustomerKey)?;
-            if customer_key.public_key.is_empty() {
-                return Err(RecorderError::NoCustomerKey);
-            }
-            if !matches!(
-                KeySealAlgorithm::try_from(customer_key.algorithm),
-                Ok(KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm)
-            ) {
+            let resp = self.cpauth.begin_recording(request).await.map_err(|_| {
+                setup_failed_alert(&params.session_id, None, "begin_recording");
+                RecorderError::Begin
+            })?;
+            if resp.recording_id.is_empty() || resp.recording_id.len() > MAX_RECORDING_ID_LEN {
+                // No FinalizeRecording for an ID this Gateway will not use; the Control
+                // Plane's reaper fails the row.
+                setup_failed_alert(&params.session_id, None, "recording_id");
                 return Err(RecorderError::Setup);
             }
-            let customer_pk = slrec2::decode_customer_key(&customer_key.public_key)
-                .map_err(|_| RecorderError::Setup)?;
-            let kid = slrec2::hex_lower(&slrec2::kid(&customer_pk));
-
-            let object = writer::Params {
-                frame_pt_max: u32::try_from(self.config.frame_plaintext_bytes)
-                    .map_err(|_| RecorderError::Setup)?,
-                budget: self.config.max_object_bytes,
+            let writer = match self.open_writer(&resp, &params, reservation).await {
+                Ok(w) => w,
+                Err((e, what)) => {
+                    setup_failed_alert(&params.session_id, Some(&resp.recording_id), what);
+                    self.finalize_unrecorded(&resp.recording_id, &params.session_id)
+                        .await;
+                    return Err(e);
+                }
             };
-            let counter = self.counter.fetch_add(1, Ordering::Relaxed);
-            let spool_dir = self.config.spool_dir.clone();
-            let threshold = self.config.spool_memory_threshold_bytes;
-            let writers = self.writers.clone();
-            let hedge = self.hedge.clone();
-            let recording_id = resp.recording_id.clone();
-            // Creating the spool file and handing it the header touch the disk, so they
-            // run off the executor, before the session starts.
-            let writer = tokio::task::spawn_blocking(move || -> io::Result<RecordingWriter> {
-                let (file, path) = spool::create_spool_file(spool_dir)?;
-                let sink = SpoolSink::new(file, path, threshold, writers);
-                Writer::open(
-                    &customer_pk,
-                    &recording_id,
-                    object,
-                    &hedge,
-                    Randomness::Os,
-                    counter,
-                    sink,
-                    reservation,
-                    false,
-                )
-                .map_err(io::Error::other)
-            })
-            .await
-            .map_err(|_| RecorderError::Setup)?
-            .map_err(|e| {
-                tracing::warn!(session_id = %params.session_id, error = %e, "recording setup failed");
-                RecorderError::Setup
-            })?;
-            tracing::info!(session_id = %params.session_id, recording_id = %resp.recording_id, kid = %kid, "recording sealed to the customer key");
 
             let recorder = Arc::new(Recorder {
                 cap: Mutex::new(Capture::new(writer, &resp.recording_id, &params.session_id)),
@@ -1000,7 +1134,7 @@ mod tests {
     }
 
     fn test_writers() -> Arc<SpoolWriters> {
-        SpoolWriters::start(1, 8).unwrap()
+        SpoolWriters::start(1).unwrap()
     }
 
     fn capture_with<K: Eq + std::hash::Hash + Copy>(
@@ -1010,7 +1144,8 @@ mod tests {
         identity: &str,
     ) -> Capture<K> {
         let pk = slrec2::decode_customer_key(pub_der).unwrap();
-        let (file, path) = spool::create_spool_file(config.spool_dir.clone()).unwrap();
+        let (file, path) =
+            spool::create_spool_file(config.spool_dir.clone(), "rec-1", "sess-1").unwrap();
         let sink = SpoolSink::new(
             file,
             path,
@@ -1280,9 +1415,11 @@ mod tests {
 
     #[test]
     fn an_unusable_spool_dir_fails_before_the_session_starts() {
-        let err = match spool::create_spool_file(Some(std::path::PathBuf::from(
-            "/nonexistent/sessionlayer-spill",
-        ))) {
+        let err = match spool::create_spool_file(
+            Some(std::path::PathBuf::from("/nonexistent/sessionlayer-spill")),
+            "r",
+            "s",
+        ) {
             Ok(_) => panic!("an unwritable spool dir must refuse setup"),
             Err(e) => e,
         };
@@ -1535,9 +1672,10 @@ mod tests {
     }
 
     #[test]
-    fn the_start_sweeps_spool_files_a_previous_process_left() {
+    fn the_start_quarantines_spool_files_a_previous_process_left() {
         let dir = tempfile::tempdir().unwrap();
-        let (f, left) = spool::create_spool_file(Some(dir.path().to_path_buf())).unwrap();
+        let (f, left) =
+            spool::create_spool_file(Some(dir.path().to_path_buf()), "rec-left", "s").unwrap();
         drop(f);
         factory(RecorderConfig {
             require_https: false,
@@ -1545,7 +1683,31 @@ mod tests {
             ..RecorderConfig::default()
         })
         .unwrap();
-        assert!(!left.exists());
+        assert!(!left.exists(), "moved out of the live spool");
+        let kept = spool::quarantine_dir(dir.path()).join(left.file_name().unwrap());
+        assert!(kept.exists(), "kept in quarantine, not deleted");
+    }
+
+    #[test]
+    fn a_quarantine_over_its_bound_refuses_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut f, _) =
+            spool::create_spool_file(Some(dir.path().to_path_buf()), "rec-left", "s").unwrap();
+        std::io::Write::write_all(&mut f, &[0u8; 8192]).unwrap();
+        drop(f);
+        let f = factory(RecorderConfig {
+            require_https: false,
+            spool_dir: Some(dir.path().to_path_buf()),
+            spool_quarantine_bytes: 4096,
+            ..RecorderConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            f.spool_pool().admit("alice").err(),
+            Some(AdmitRefusal::Quarantine)
+        );
+        std::fs::remove_dir_all(spool::quarantine_dir(dir.path())).unwrap();
+        assert!(f.spool_pool().admit("alice").is_ok());
     }
 
     #[test]

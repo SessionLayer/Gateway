@@ -654,7 +654,7 @@ fn search_rng(label: &str, pick: impl Fn(&p256::SecretKey) -> bool) -> [u8; 32] 
     let hs = slrec2::HedgeSecret::from_bytes(HEDGE);
     for i in 0u32.. {
         let g: [u8; 32] = Sha256::digest(format!("{label}/{i}")).into();
-        let (_, ikm_e) = hs.derive(&g, RID, 0);
+        let (_, ikm_e) = hs.derive(&g, RID, 0).unwrap();
         let sk = hpke::derive_key_pair(&ikm_e[..]).unwrap();
         if pick(&sk) {
             return g;
@@ -1793,7 +1793,7 @@ fn main() -> anyhow::Result<()> {
     let sig = hedge::tag1_signature(&kp, "gw-test")?;
     let hs = hedge::hedge_secret(&kp, "gw-test")?;
     g.other("writer-hedge-tag1", "writer", "hedge-tag1", "tag1 for gateway_id = gw-test, and hedge_secret = SHA-256(Ed25519(sk_hedge, tag1)) with sk_hedge from the given 32-byte seed (RFC 8032).",
-        json!({"gateway_id": "gw-test", "sk_hedge_seed_hex": hex(&sk_seed), "tag1_hex": hex(&slrec2::hedge_tag1("gw-test")),
+        json!({"gateway_id": "gw-test", "sk_hedge_seed_hex": hex(&sk_seed), "tag1_hex": hex(&slrec2::hedge_tag1("gw-test")?),
             "signature_hex": hex(&sig), "hedge_secret_hex": hex(hs.as_bytes())}));
 
     // ---- encoding

@@ -1714,6 +1714,7 @@ impl Handler for SshHandler {
                 return Ok(());
             }
             rec.tap(channel, TapDirection::Input, None, data);
+            rec.ready().await;
         }
         if let Some(w) = self.writers.get(&channel) {
             // Only genuinely-FORWARDED client input counts as activity: bytes aimed at a
@@ -2234,6 +2235,10 @@ impl RecorderTap for ActivityTap {
 
     fn should_abort(&self) -> bool {
         self.tap.should_abort()
+    }
+
+    fn ready(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.tap.ready()
     }
 }
 

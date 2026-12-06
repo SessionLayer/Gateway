@@ -70,6 +70,8 @@ pub enum Slrec2Error {
     Hpke(#[from] hpke::HpkeError),
     #[error("HPKE returned an enc that differs from the header bytes")]
     EncMismatch,
+    #[error("a recording or gateway id is 64 KiB or longer")]
+    IdTooLong,
 }
 
 /// `CANONICAL_SPKI(Q)` (spec 4.2).
@@ -197,14 +199,15 @@ impl HedgeSecret {
 
     /// `okm = HKDF-Expand(HKDF-Extract(salt = hedge_secret, ikm = G), tag2, 64)`, split
     /// into `data_key` and `ikm_e` (spec 6.2).
+    #[allow(clippy::type_complexity)]
     pub fn derive(
         &self,
         g: &[u8; 32],
         recording_id: &str,
         counter: u64,
-    ) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    ) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), Slrec2Error> {
         let rid = recording_id.as_bytes();
-        let rid_len = u16::try_from(rid.len()).expect("a recording id is shorter than 64 KiB");
+        let rid_len = u16::try_from(rid.len()).map_err(|_| Slrec2Error::IdTooLong)?;
         let hk = Hkdf::<Sha256>::new(Some(&self.0[..]), g);
         let mut okm = Zeroizing::new([0u8; 64]);
         hk.expand_multi_info(
@@ -221,19 +224,19 @@ impl HedgeSecret {
         let mut ikm_e = Zeroizing::new([0u8; 32]);
         data_key.copy_from_slice(&okm[..32]);
         ikm_e.copy_from_slice(&okm[32..]);
-        (data_key, ikm_e)
+        Ok((data_key, ikm_e))
     }
 }
 
 /// `tag1 = "SessionLayer/recording/SLREC2/hedge-tag1" || u16(|gateway_id|) || gateway_id`.
-pub fn hedge_tag1(gateway_id: &str) -> Vec<u8> {
+pub fn hedge_tag1(gateway_id: &str) -> Result<Vec<u8>, Slrec2Error> {
     let id = gateway_id.as_bytes();
-    let len = u16::try_from(id.len()).expect("a gateway id is shorter than 64 KiB");
+    let len = u16::try_from(id.len()).map_err(|_| Slrec2Error::IdTooLong)?;
     let mut t = Vec::with_capacity(HEDGE_TAG1_LABEL.len() + 2 + id.len());
     t.extend_from_slice(HEDGE_TAG1_LABEL);
     t.extend_from_slice(&len.to_be_bytes());
     t.extend_from_slice(id);
-    t
+    Ok(t)
 }
 
 /// The debugging intermediates of spec 16.2, for the test vectors.
@@ -324,7 +327,7 @@ pub fn open_object(
     if !(FRAME_PT_MAX_MIN..=FRAME_PT_MAX_MAX).contains(&frame_pt_max) {
         return Err(Slrec2Error::FramePtMax);
     }
-    let (data_key, ikm_e) = hedge.derive(g, recording_id, counter);
+    let (data_key, ikm_e) = hedge.derive(g, recording_id, counter)?;
     let sk_e = hpke::derive_key_pair(&ikm_e[..])?;
     let enc = hpke::serialize_public_key(&sk_e.public_key());
     let kid = kid(customer_key);
@@ -400,12 +403,24 @@ mod tests {
     }
 
     #[test]
+    fn oversized_ids_are_refused_not_panicked_on() {
+        let h = HedgeSecret::from_bytes([0x5a; 32]);
+        let long = "x".repeat(65_536);
+        assert_eq!(
+            h.derive(&[0; 32], &long, 0).err(),
+            Some(Slrec2Error::IdTooLong)
+        );
+        assert_eq!(hedge_tag1(&long).err(), Some(Slrec2Error::IdTooLong));
+        assert!(h.derive(&[0; 32], &long[..65_535], 0).is_ok());
+    }
+
+    #[test]
     fn hedge_separates_counter_and_recording_id() {
         let h = HedgeSecret::from_bytes([0x5a; 32]);
         let g = [1u8; 32];
-        let a = h.derive(&g, "r-1", 0);
-        let b = h.derive(&g, "r-1", 1);
-        let c = h.derive(&g, "r-2", 0);
+        let a = h.derive(&g, "r-1", 0).unwrap();
+        let b = h.derive(&g, "r-1", 1).unwrap();
+        let c = h.derive(&g, "r-2", 0).unwrap();
         assert_ne!(a.0[..], b.0[..]);
         assert_ne!(a.0[..], c.0[..]);
         assert_ne!(a.1[..], b.1[..]);

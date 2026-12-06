@@ -281,6 +281,15 @@ mod tests {
     const PT0: &str = "4265617574792069732074727574682c20747275746820626561757479";
     const CT0: &str = "58c61a45059d0c5704560e9d88b564a8b63f1364b8d1fcb3c4c6ddc1d291742465e902cd216f8908da49f8f96f";
 
+    /// The PRKs held in `Hkdf` are erased on drop: its HMAC is made of SHA-256 cores
+    /// (and a block buffer), which zeroize themselves with `sha2`'s `zeroize`.
+    #[test]
+    fn hkdf_states_are_zeroized_on_drop() {
+        fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroized_on_drop::<sha2::Sha256>();
+        zeroized_on_drop::<<sha2::Sha256 as sha2::digest::block_api::CoreProxy>::Core>();
+    }
+
     #[test]
     fn rfc9180_derive_key_pair_reproduces_both_key_pairs() {
         let sk_e = derive_key_pair(&unhex(IKM_E)).unwrap();

@@ -20,7 +20,8 @@ fn sign(key: &Ed25519Keypair, msg: &[u8]) -> Result<ssh_key::Signature, io::Erro
 
 /// `Sig(sk_hedge, tag1)` for `gateway_id`: the 64-byte Ed25519 signature.
 pub fn tag1_signature(keypair: &Ed25519Keypair, gateway_id: &str) -> io::Result<Vec<u8>> {
-    Ok(sign(keypair, &hedge_tag1(gateway_id))?.as_bytes().to_vec())
+    let tag1 = hedge_tag1(gateway_id).map_err(io::Error::other)?;
+    Ok(sign(keypair, &tag1)?.as_bytes().to_vec())
 }
 
 /// `hedge_secret` for `gateway_id` under `keypair`.
@@ -33,7 +34,7 @@ pub fn hedge_secret(keypair: &Ed25519Keypair, gateway_id: &str) -> io::Result<He
 /// Loads the hedge key from `path`, creating it (mode 0600) on first start, and derives
 /// the hedge secret for `gateway_id`.
 pub fn load_or_create(path: &Path, gateway_id: &str) -> io::Result<HedgeSecret> {
-    let keypair = match std::fs::read_to_string(path) {
+    let keypair = match read_key(path) {
         Ok(pem) => parse(path, &pem)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => create(path)?,
         Err(e) => {
@@ -44,6 +45,32 @@ pub fn load_or_create(path: &Path, gateway_id: &str) -> io::Result<HedgeSecret> 
         }
     };
     hedge_secret(&keypair, gateway_id)
+}
+
+/// Reads the key file into a buffer that is zeroized when dropped, refusing one that
+/// anyone but its owner can read.
+fn read_key(path: &Path) -> io::Result<zeroize::Zeroizing<String>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let meta = f.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the recording hedge key {} has mode {:o}; it must be readable by its owner only (chmod 600)",
+                    path.display(),
+                    mode & 0o777
+                ),
+            ));
+        }
+    }
+    let mut pem = zeroize::Zeroizing::new(String::with_capacity(meta.len() as usize + 1));
+    f.read_to_string(&mut pem)?;
+    Ok(pem)
 }
 
 fn parse(path: &Path, pem: &str) -> io::Result<Ed25519Keypair> {
@@ -84,9 +111,7 @@ fn create(path: &Path) -> io::Result<Ed25519Keypair> {
             Ok(keypair)
         }
         // Another process created it first: use that one.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            parse(path, &std::fs::read_to_string(path)?)
-        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => parse(path, &read_key(path)?),
         Err(e) => Err(io::Error::new(
             e.kind(),
             format!("creating the recording hedge key {}: {e}", path.display()),
@@ -119,12 +144,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_hedge_key_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording-hedge.key");
+        load_or_create(&path, "gw-1").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let err = load_or_create(&path, "gw-1")
+            .err()
+            .expect("a group-readable key is refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
     #[test]
     fn hedge_secret_is_sha256_of_the_ed25519_signature_over_tag1() {
         // The `writer-hedge-tag1` construction: an Ed25519 key from a fixed seed.
         let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
         let kp = Ed25519Keypair::from_seed(&seed);
-        let tag1 = hedge_tag1("gw-test");
+        let tag1 = hedge_tag1("gw-test").unwrap();
         let mut want = b"SessionLayer/recording/SLREC2/hedge-tag1".to_vec();
         want.extend_from_slice(&7u16.to_be_bytes());
         want.extend_from_slice(b"gw-test");

@@ -537,6 +537,42 @@ async fn a_long_sftp_session_finalizes_with_bounded_audit_lists() -> anyhow::Res
     Ok(())
 }
 
+/// Non-strict mode lets a session run when its recording cannot be set up, but never
+/// silently: the Gateway tells the Control Plane at once (FAILED, empty values), which
+/// audits it, and raises its own alert.
+#[tokio::test]
+async fn a_non_strict_setup_failure_is_finalized_failed_and_the_session_runs() -> anyhow::Result<()>
+{
+    let rig = spool_rig(&["alice"]).await?;
+    let (cust_pub_der, _) = customer_keypair();
+    // A key the recorder cannot seal to: setup fails after BeginRecording.
+    rig.cp
+        .set_customer_key("ck-rsa", cust_pub_der, KeySealAlgorithm::RsaOaepSha256);
+    let recorder = RecorderConfig {
+        strict: false,
+        ..RecorderConfig::default()
+    };
+    let (gw_port, _sd) = start_gateway(&rig.cp, Arc::new(gw_config(recorder))).await;
+    let client = client_container(&rig.pins[0]).await;
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        ssh_cmd(gw_port, &[], "deploy%node-e2e", "echo RAN_UNRECORDED"),
+    )
+    .await;
+    assert_eq!(
+        code,
+        Some(0),
+        "non-strict: the session runs; stderr={stderr}"
+    );
+    assert!(stdout.contains("RAN_UNRECORDED"));
+
+    let fin = await_finalized(&rig.cp).await;
+    assert_eq!(fin.status, RecordingStatus::Failed as i32);
+    assert!(fin.content_digest.is_empty() && fin.hash_chain_head.is_empty());
+    assert_eq!(fin.byte_len, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn strict_mode_refuses_when_no_customer_key() -> anyhow::Result<()> {
     build_images().await?;

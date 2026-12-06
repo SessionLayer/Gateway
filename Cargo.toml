@@ -64,7 +64,10 @@ pem = "3"
 # ECDSA-P256/SHA-256 decision-context signature (decisionctx.rs).
 p256 = { version = "=0.14.0-rc.15", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
 hkdf = "0.13"
-sha2 = "0.11"
+# `zeroize`: SHA-256 states, and with them the HMAC inside every HKDF (the HPKE and
+# hedge PRKs; an HMAC is two SHA-256 cores and a block buffer), are erased when
+# dropped.
+sha2 = { version = "0.11", features = ["zeroize"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 
 x509-parser = { version = "0.18", features = ["verify"] }
