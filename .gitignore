@@ -11,3 +11,7 @@ target
 **/*.cdx.json
 *.sigstore.json
 SHA256SUMS
+
+# Python bytecode from the full-stack harness helpers
+__pycache__/
+*.pyc
