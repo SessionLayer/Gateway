@@ -3,12 +3,19 @@ name: ci
 on:
   push:
   pull_request:
+  # Nightly on the default branch, so main is re-checked without a commit - in
+  # particular `cargo audit` / `cargo deny` against the advisory database as it is
+  # that day, and the pinned test images still pulling.
+  schedule:
+    - cron: "0 5 * * *"
 
 permissions:
   contents: read
 
+# The nightly run gets its own group so it never cancels, or is cancelled by, a push
+# run on main.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'nightly-' || '' }}${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
