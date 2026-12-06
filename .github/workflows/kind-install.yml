@@ -1,0 +1,183 @@
+name: kind-install
+
+# Installs the four charts on a kind cluster the way an operator does, then runs
+# SSH sessions through them and restarts the Gateway and the Agent. Nightly, on
+# dispatch, and on PRs that touch the charts, the images or this harness. The
+# harness is tests/kind/run.sh; see tests/kind/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      cp_ref:
+        description: ControlPlane ref to build and install
+        default: main
+      agent_ref:
+        description: Agent ref to build and install
+        default: main
+      dashboard_ref:
+        description: Dashboard ref to build and install
+        default: main
+  pull_request:
+    paths:
+      - "deploy/Dockerfile"
+      - "deploy/helm/**"
+      - "tests/kind/**"
+      - "tests/fixtures/sshd/**"
+      - ".github/workflows/kind-install.yml"
+  schedule:
+    - cron: "30 6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kind-install-${{ github.event_name == 'schedule' && 'nightly-' || '' }}${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  KUBECTL_VERSION: v1.37.0
+  KUBECTL_SHA256: 6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f
+  HELM_VERSION: 3.19.0
+  HELM_SHA256: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+  # The default node image of kind v0.33.0.
+  KIND_NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+
+jobs:
+  # Each image is built from its own repo's deploy/Dockerfile, in parallel, and
+  # handed to the install job as a tarball. Nothing is pushed anywhere.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - component: controlplane
+            repository: SessionLayer/ControlPlane
+            ref: ${{ github.event.inputs.cp_ref || 'main' }}
+          - component: gateway
+            repository: ${{ github.repository }}
+            ref: ""
+          - component: agent
+            repository: SessionLayer/Agent
+            ref: ${{ github.event.inputs.agent_ref || 'main' }}
+          - component: dashboard
+            repository: SessionLayer/Dashboard
+            ref: ${{ github.event.inputs.dashboard_ref || 'main' }}
+    steps:
+      - name: Checkout ${{ matrix.repository }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Build the ${{ matrix.component }} image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          provenance: false
+          sbom: false
+          tags: localhost/sessionlayer/${{ matrix.component }}:kind
+          outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.component }}.tar
+
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.component }}
+          path: ${{ runner.temp }}/${{ matrix.component }}.tar
+          retention-days: 1
+          compression-level: 1
+
+  install:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Gateway (the harness and the Gateway chart)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: Gateway
+
+      - name: Checkout the ControlPlane chart
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SessionLayer/ControlPlane
+          ref: ${{ github.event.inputs.cp_ref || 'main' }}
+          path: ControlPlane
+          sparse-checkout: deploy/helm
+
+      - name: Checkout the Agent chart
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SessionLayer/Agent
+          ref: ${{ github.event.inputs.agent_ref || 'main' }}
+          path: Agent
+          sparse-checkout: deploy/helm
+
+      - name: Checkout the Dashboard chart
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SessionLayer/Dashboard
+          ref: ${{ github.event.inputs.dashboard_ref || 'main' }}
+          path: Dashboard
+          sparse-checkout: deploy/helm
+
+      # keytool builds the Control Plane's truststore; java runs the bcrypt helper.
+      - name: Set up JDK 25
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: corretto
+          java-version: "25"
+
+      - name: Install kind, kubectl and helm (pinned by checksum)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSLo kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  kind" | sha256sum -c -
+          curl -fsSLo kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          echo "${KUBECTL_SHA256}  kubectl" | sha256sum -c -
+          curl -fsSLo helm.tgz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  helm.tgz" | sha256sum -c -
+          tar -xzf helm.tgz linux-amd64/helm
+          install -m 0755 kind kubectl linux-amd64/helm "$bin/"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Download the images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - name: Load the images
+        run: |
+          set -euo pipefail
+          for tar in "$RUNNER_TEMP"/images/*.tar; do docker load -i "$tar"; done
+
+      - name: Install the charts on kind and run the sessions
+        working-directory: Gateway
+        env:
+          CP_CHART: ${{ github.workspace }}/ControlPlane/deploy/helm/sessionlayer-controlplane
+          AGENT_CHART: ${{ github.workspace }}/Agent/deploy/helm/sessionlayer-agent
+          DASHBOARD_CHART: ${{ github.workspace }}/Dashboard/deploy/helm/sessionlayer-dashboard
+          SL_KIND_WORKDIR: ${{ runner.temp }}/sl-kind
+          SL_KIND_EVIDENCE_DIR: ${{ runner.temp }}/sl-kind-evidence
+        run: bash tests/kind/run.sh
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kind-install-evidence
+          path: ${{ runner.temp }}/sl-kind-evidence
+          retention-days: 14
+          if-no-files-found: ignore

@@ -1,0 +1,18 @@
+# Agent values for the kind install. run.sh adds the image per run.
+image:
+  pullPolicy: Never
+
+trustAnchor:
+  existingConfigMap: sl-cp-trust-anchor
+
+# A single-use join token minted over REST, scoped to the kind node's name.
+join:
+  method: token
+  existingSecret: sl-agent-join
+
+# The Gateway's own default advertise URL, and the name it enrolled under.
+gateways:
+  - endpoint: wss://sessionlayer-gateway.sessionlayer.svc:9444
+    serverName: gw-kind
+
+hostNetwork: true

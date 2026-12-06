@@ -1,0 +1,84 @@
+# The WORM recording store: SeaweedFS (weed 4.56) serving S3, with object lock,
+# over HTTPS on 443. 443 rather than weed's 8333 because both charts' WORM egress
+# rules (networkPolicy.wormCidrs) open port 443 only, which is where a production
+# S3 endpoint listens, and a policy port matches the pod's own port, not the
+# Service's. The certificate chains to a CA run.sh makes per run: the Gateway gets
+# it through ssh.recorder.uploadCa and the Control Plane through a JVM truststore.
+apiVersion: v1
+kind: Service
+metadata:
+  name: seaweedfs
+  namespace: sessionlayer
+  labels:
+    app.kubernetes.io/name: seaweedfs
+spec:
+  selector:
+    app.kubernetes.io/name: seaweedfs
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seaweedfs
+  namespace: sessionlayer
+  labels:
+    app.kubernetes.io/name: seaweedfs
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: seaweedfs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: seaweedfs
+    spec:
+      containers:
+        - name: seaweedfs
+          image: chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+          args:
+            - server
+            - -dir=/data
+            - -s3
+            - -s3.config=/etc/seaweedfs/s3.json
+            - -s3.port.https=443
+            - -s3.cert.file=/etc/seaweedfs/tls/tls.crt
+            - -s3.key.file=/etc/seaweedfs/tls/tls.key
+            - -master.volumeSizeLimitMB=64
+            - -volume.max=20
+          ports:
+            - name: https
+              containerPort: 443
+          # No unauthenticated health endpoint on the S3 port: an anonymous GET is
+          # refused with 403 once the gateway is serving with its identities loaded.
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/ | grep -qx 403
+            periodSeconds: 3
+            failureThreshold: 40
+          volumeMounts:
+            - name: config
+              mountPath: /etc/seaweedfs
+              readOnly: true
+            - name: tls
+              mountPath: /etc/seaweedfs/tls
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: config
+          secret:
+            secretName: sl-seaweedfs-config
+        - name: tls
+          secret:
+            secretName: sl-seaweedfs-tls
+        - name: data
+          emptyDir: {}

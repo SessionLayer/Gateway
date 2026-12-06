@@ -1,0 +1,38 @@
+# Control Plane values for the kind install. run.sh adds the per-run parts in a
+# second values file: the image, and the CIDRs the NetworkPolicy has to name.
+image:
+  pullPolicy: Never
+
+# Created by run.sh. It carries the chart's documented keys plus the Basic
+# escape hatch, which is how the first platform admin is claimed without an
+# identity provider.
+secrets:
+  existingSecret: sl-controlplane-secrets
+
+recording:
+  worm:
+    endpoint: https://seaweedfs.sessionlayer.svc
+    # The bucket is a path segment: bucket.seaweedfs.sessionlayer.svc does not
+    # resolve in the cluster.
+    pathStyleAccess: true
+
+oidc:
+  enabled: false
+
+# The store's certificate chains to a private CA. The Control Plane talks to the
+# store through the JVM's default trust, so it gets a truststore holding that CA.
+java:
+  toolOptions: >-
+    -XX:MaxRAMPercentage=75.0
+    -Djavax.net.ssl.trustStore=/etc/sessionlayer/worm-trust/truststore.p12
+    -Djavax.net.ssl.trustStoreType=PKCS12
+    -Djavax.net.ssl.trustStorePassword=changeit
+
+extraVolumes:
+  - name: worm-trust
+    secret:
+      secretName: sl-worm-truststore
+extraVolumeMounts:
+  - name: worm-trust
+    mountPath: /etc/sessionlayer/worm-trust
+    readOnly: true
