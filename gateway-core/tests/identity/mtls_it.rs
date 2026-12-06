@@ -53,13 +53,152 @@ async fn valid_mtls_channel_after_enroll_negotiates() {
 }
 
 #[tokio::test]
-async fn n_minus_one_negotiates_1_0() {
+async fn a_control_plane_that_only_speaks_the_retired_1_0_is_refused() {
     let cp = MockCp::builder().server_range((1, 0), (1, 0)).start().await;
     let channel = mtls::connect_bootstrap(&cp.channel_params(CT, RT), &cp.bootstrap_anchors())
         .await
         .unwrap();
-    let negotiated = handshake::negotiate_over_channel(channel).await.unwrap();
-    assert_eq!(negotiated.version_string(), "1.0");
+    let err = handshake::negotiate_over_channel(channel)
+        .await
+        .expect_err("1.0 shares no version with the 1.1 baseline");
+    assert!(
+        matches!(err, handshake::HandshakeError::Rpc(ref s) if s.code() == tonic::Code::FailedPrecondition),
+        "expected FAILED_PRECONDITION, got {err:?}"
+    );
+}
+
+/// A session-path client for `cp`, on a freshly enrolled identity.
+async fn session_client(cp: &MockCp, name: &str) -> CpAuthClient {
+    let dir = tempfile::tempdir().unwrap();
+    let store = identity::IdentityStore::open(dir.path()).unwrap();
+    let params = cp.channel_params(CT, RT);
+    let cred = identity::enroll(
+        &store,
+        &params,
+        &cp.bootstrap_anchors(),
+        &cp.mint_enrollment_token(),
+        name,
+    )
+    .await
+    .expect("enroll");
+    let factory = Arc::new(CpChannelFactory::fixed(
+        params,
+        cred.identity.clone(),
+        cred.ca_chain_der.clone(),
+    ));
+    CpAuthClient::new(factory, RT)
+}
+
+#[tokio::test]
+async fn a_new_session_channel_negotiates_before_its_first_rpc() {
+    let cp = MockCp::start().await;
+    cp.register_pin("SHA256:negotiated-pin", "alice", &["deploy"]);
+    let client = session_client(&cp, "gw-negotiates").await;
+    assert_eq!(
+        cp.negotiation_count(),
+        1,
+        "enrolment negotiates on its own channel"
+    );
+
+    for _ in 0..2 {
+        let resolved = client
+            .resolve_pin("SHA256:negotiated-pin", "198.51.100.7")
+            .await
+            .expect("a compatible CP answers");
+        assert!(resolved.resolved);
+    }
+    assert_eq!(
+        cp.negotiation_count(),
+        2,
+        "the session channel negotiated once, before its first RPC, and was then reused"
+    );
+}
+
+#[tokio::test]
+async fn an_incompatible_control_plane_gets_no_session_rpc() {
+    // The CP came back as one with no version in common: the new channel's negotiation fails,
+    // and the RPC the Gateway wanted to make is never sent.
+    let cp = MockCp::start().await;
+    cp.register_pin("SHA256:never-asked", "alice", &["deploy"]);
+    let client = session_client(&cp, "gw-incompatible").await;
+    cp.set_server_range((2, 0), (2, 0));
+    let before = cp.negotiation_count();
+
+    let err = client
+        .resolve_pin("SHA256:never-asked", "198.51.100.7")
+        .await
+        .expect_err("no common version must fail closed");
+    assert!(
+        matches!(
+            err,
+            CpError::Unreachable(gateway_core::cpauth::ChannelError::Negotiation(_))
+        ),
+        "expected a negotiation failure, got {err:?}"
+    );
+    assert!(
+        err.is_cp_down(),
+        "an incompatible CP is as unusable as a down one"
+    );
+    assert_eq!(cp.negotiation_count(), before + 1);
+    assert_eq!(
+        cp.auth_rpc_counts().0,
+        0,
+        "ResolvePin must never reach the CP"
+    );
+}
+
+#[tokio::test]
+async fn enrolment_and_renewal_negotiate_before_they_change_anything() {
+    let cp = MockCp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = identity::IdentityStore::open(dir.path()).unwrap();
+    let params = cp.channel_params(CT, RT);
+    let cred = identity::enroll(
+        &store,
+        &params,
+        &cp.bootstrap_anchors(),
+        &cp.mint_enrollment_token(),
+        "gw-renews",
+    )
+    .await
+    .expect("enroll");
+
+    cp.set_server_range((2, 0), (2, 0));
+    let err = identity::renew(&store, &params, &cred)
+        .await
+        .expect_err("no common version: the renewal is never sent");
+    assert!(
+        matches!(err, identity::IdentityError::Negotiation(_)),
+        "expected a negotiation failure, got {err:?}"
+    );
+    assert_eq!(
+        store.load().unwrap().unwrap().generation,
+        cred.generation,
+        "nothing was renewed"
+    );
+
+    let token = cp.mint_enrollment_token();
+    let err = identity::enroll(
+        &identity::IdentityStore::open(tempfile::tempdir().unwrap().path()).unwrap(),
+        &params,
+        &cp.bootstrap_anchors(),
+        &token,
+        "gw-late",
+    )
+    .await
+    .expect_err("no common version: the enrolment is never sent");
+    assert!(matches!(err, identity::IdentityError::Negotiation(_)));
+
+    cp.set_server_range((1, 1), (1, 1));
+    identity::enroll(
+        &identity::IdentityStore::open(tempfile::tempdir().unwrap().path()).unwrap(),
+        &params,
+        &cp.bootstrap_anchors(),
+        &token,
+        "gw-late",
+    )
+    .await
+    .expect("the single-use token was not consumed by the refused attempt");
 }
 
 #[tokio::test]

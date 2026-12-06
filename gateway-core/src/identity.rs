@@ -28,6 +28,11 @@ pub enum IdentityError {
     #[error(transparent)]
     Mtls(#[from] mtls::MtlsError),
 
+    /// `Handshake.Negotiate` failed on the channel, so the identity RPC was never sent. Transient
+    /// to the renew-ahead loop: no state changed, and the held credential is still valid.
+    #[error("Control Plane protocol negotiation failed: {0}")]
+    Negotiation(#[from] crate::handshake::HandshakeError),
+
     #[error("keypair/CSR generation failed: {0}")]
     Csr(#[from] rcgen::Error),
 
@@ -262,6 +267,7 @@ pub async fn enroll(
     let kc = generate_keypair_and_csr(gateway_name)?;
 
     let channel = mtls::connect_bootstrap(params, bootstrap_trust_anchors_der).await?;
+    crate::handshake::negotiate_over_channel(channel.clone()).await?;
     let mut client = GatewayIdentityClient::new(channel);
 
     let resp = client
@@ -301,6 +307,7 @@ pub async fn renew(
     let kc = generate_keypair_and_csr(&current.gateway_name)?;
 
     let channel = mtls::connect_mtls(params, &current.ca_chain_der, &current.identity).await?;
+    crate::handshake::negotiate_over_channel(channel.clone()).await?;
     let mut client = GatewayIdentityClient::new(channel);
 
     let resp = client

@@ -27,7 +27,7 @@ use crate::cpauth::CpAuthClient;
 use crate::ha::relay_token::{now_epoch_ms, PendingRelays, RelaySigner, RelayTokenError};
 use crate::identity;
 use crate::pb::ComponentInfo;
-use crate::pbagent::{GatewayHelloAck, Ping, StreamOpen, VersionReject, WireErrorCode};
+use crate::pbagent::{GatewayHelloAck, Ping, VersionReject, WireErrorCode};
 use crate::pbgw::{RelayAccept, RelayReject};
 use crate::ssh::locks::{LockBindings, LockSet};
 use crate::version;
@@ -565,12 +565,11 @@ fn wire_reject_ver() -> u8 {
     crate::agent::WIRE_PROTOCOL_MAX.0 as u8
 }
 
-fn negotiate(client: &ComponentInfo) -> Option<(u32, u32)> {
-    let min = client.protocol_min.as_ref().map(|v| (v.major, v.minor))?;
-    let max = client.protocol_max.as_ref().map(|v| (v.major, v.minor))?;
-    if min.0 != max.0 {
-        return None;
-    }
+/// The wire version this Gateway answers a `HELLO` with: the highest common version of the
+/// Agent's advertised range and ours, or `None` (send `VERSION_REJECT`). An unset, inverted or
+/// major-spanning range has none.
+pub fn negotiate(client: &ComponentInfo) -> Option<(u32, u32)> {
+    let (min, max) = version::advertised_range(client);
     version::resolve_common_version(
         crate::agent::WIRE_PROTOCOL_MIN,
         crate::agent::WIRE_PROTOCOL_MAX,
@@ -680,7 +679,10 @@ where
                 };
                 match frame.msg_type {
                     MsgType::Pong => {
-                        let acked = wire::as_pong(&frame)?.nonce;
+                        let acked = match wire::as_pong(&frame) {
+                            Ok(pong) => pong.nonce,
+                            Err(e) => break protocol_error(&mut ws, ver, e.into()).await,
+                        };
                         if outstanding.contains(&acked) {
                             while outstanding.front().is_some_and(|&n| n <= acked) {
                                 outstanding.pop_front();
@@ -688,7 +690,10 @@ where
                         }
                     }
                     MsgType::DialBackResult => {
-                        let result = wire::as_dial_back_result(&frame)?;
+                        let result = match wire::as_dial_back_result(&frame) {
+                            Ok(result) => result,
+                            Err(e) => break protocol_error(&mut ws, ver, e.into()).await,
+                        };
                         if !result.accepted {
                             // Fast-fail: drop the pending entry now rather than making the
                             // session wait out the dial-back deadline. Scoped to THIS peer's
@@ -707,7 +712,10 @@ where
                         }
                     }
                     MsgType::Ping => {
-                        let nonce = wire::as_ping(&frame)?.nonce;
+                        let nonce = match wire::as_ping(&frame) {
+                            Ok(ping) => ping.nonce,
+                            Err(e) => break protocol_error(&mut ws, ver, e.into()).await,
+                        };
                         let pong = wire::encode_msg(ver, MsgType::Pong, &crate::pbagent::Pong { nonce });
                         if ws.send(Message::Binary(WsBytes::from(pong))).await.is_err() {
                             break Ok(());
@@ -715,9 +723,12 @@ where
                     }
                     MsgType::Error => {
                         // Peer-supplied text is untrusted: log it escaped, never
-                        // interpolate it into an error chain.
-                        let err = wire::as_wire_error(&frame)?;
-                        tracing::info!(agent_id = %sanitize(&peer.agent_id), code = err.code, message = %sanitize(&err.message), "agent reported a wire error");
+                        // interpolate it into an error chain. A received ERROR is never
+                        // answered, not even an undecodable one: the channel just closes.
+                        match wire::as_wire_error(&frame) {
+                            Ok(err) => tracing::info!(agent_id = %sanitize(&peer.agent_id), code = err.code, message = %sanitize(&err.message), "agent reported a wire error"),
+                            Err(_) => tracing::info!(agent_id = %sanitize(&peer.agent_id), "agent sent an undecodable wire error"),
+                        }
                         break Ok(());
                     }
                     _ => {
@@ -766,18 +777,23 @@ where
         }
     };
 
-    let frame = tokio::time::timeout(
+    let frame = match tokio::time::timeout(
         inner.handshake_timeout,
         next_frame(&mut ws, inner.max_frame_bytes, ver),
     )
     .await
-    .unwrap_or(Err(ConnError::HandshakeTimeout))?;
+    .unwrap_or(Err(ConnError::HandshakeTimeout))
+    {
+        Ok(frame) => frame,
+        Err(e @ ConnError::Frame(_)) => return protocol_error(&mut ws, ver, e).await,
+        Err(e) => return Err(e),
+    };
     if frame.msg_type != MsgType::StreamOpen {
-        let e = ConnError::Frame(FrameError::UnknownType);
-        let _ = send_error(&mut ws, ver, &e).await;
-        return Err(e);
+        return protocol_error(&mut ws, ver, FrameError::UnknownType.into()).await;
     }
-    let _: StreamOpen = wire::as_stream_open(&frame)?;
+    if let Err(e) = wire::as_stream_open(&frame) {
+        return protocol_error(&mut ws, ver, e.into()).await;
+    }
 
     let stream = WsByteStream::new(ws, ver, inner.max_frame_bytes);
     if ready.send(Box::new(stream)).is_err() {
@@ -982,6 +998,20 @@ where
             Message::Frame(_) => return Err(ConnError::Frame(FrameError::UnknownType)),
         }
     }
+}
+
+/// A protocol error is fatal to the connection: the peer gets `ERROR` (best effort), then the
+/// caller closes (`agent-gateway-v1.md` §2.2).
+async fn protocol_error<S>(
+    ws: &mut WebSocketStream<S>,
+    ver: u8,
+    err: ConnError,
+) -> Result<(), ConnError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let _ = send_error(ws, ver, &err).await;
+    Err(err)
 }
 
 async fn send_error<S>(

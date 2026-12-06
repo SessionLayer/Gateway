@@ -313,7 +313,7 @@ struct MockState {
     ca: TestCa,
     session_ca_pem: String,
     session_ca_public_line: String,
-    server_range: ((u32, u32), (u32, u32)),
+    server_range: Mutex<((u32, u32), (u32, u32))>,
     cert_ttl: Duration,
     enrollment_tokens: Mutex<HashSet<String>>,
     gateways: Mutex<HashMap<String, GatewayRecord>>,
@@ -328,6 +328,7 @@ struct MockState {
     // otherwise latency alone discloses that fact.
     resolve_pin_calls: std::sync::atomic::AtomicUsize,
     resolve_breakglass_key_calls: std::sync::atomic::AtomicUsize,
+    negotiate_calls: std::sync::atomic::AtomicUsize,
     pins: Mutex<HashMap<String, ResolvedRecord>>,
     otps: Mutex<HashMap<String, ResolvedRecord>>,
     device_flow_template: Mutex<Option<DeviceFlowTemplate>>,
@@ -489,17 +490,20 @@ impl Handshake for MockSvc {
         &self,
         request: Request<ClientHello>,
     ) -> Result<Response<ServerHello>, Status> {
+        self.negotiate_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let client = request.into_inner().client.unwrap_or_default();
         let cmin = client.protocol_min.unwrap_or_default();
         let cmax = client.protocol_max.unwrap_or_default();
+        let server_range = *self.server_range.lock().unwrap();
         match version::resolve_common_version(
             (cmin.major, cmin.minor),
             (cmax.major, cmax.minor),
-            self.server_range.0,
-            self.server_range.1,
+            server_range.0,
+            server_range.1,
         ) {
             Some((major, minor)) => Ok(Response::new(ServerHello {
-                server: Some(server_info(self.server_range)),
+                server: Some(server_info(server_range)),
                 selected: Some(ProtocolVersion { major, minor }),
             })),
             None => Err(Status::failed_precondition("no common version")),
@@ -1791,7 +1795,7 @@ pub struct MockCpBuilder {
 impl Default for MockCpBuilder {
     fn default() -> Self {
         Self {
-            server_range: ((1, 0), (1, 1)),
+            server_range: ((1, 1), (1, 1)),
             cert_ttl: Duration::from_secs(3600),
             server_san: "cp.internal".to_string(),
             presence_staleness: Duration::from_secs(30),
@@ -1880,7 +1884,7 @@ impl MockCpBuilder {
             ca,
             session_ca_pem,
             session_ca_public_line: session_ca_public_line.clone(),
-            server_range: self.server_range,
+            server_range: Mutex::new(self.server_range),
             cert_ttl: self.cert_ttl,
             enrollment_tokens: Mutex::new(HashSet::new()),
             gateways: Mutex::new(HashMap::new()),
@@ -1891,6 +1895,7 @@ impl MockCpBuilder {
             user_ca_pem,
             resolve_pin_calls: std::sync::atomic::AtomicUsize::new(0),
             resolve_breakglass_key_calls: std::sync::atomic::AtomicUsize::new(0),
+            negotiate_calls: std::sync::atomic::AtomicUsize::new(0),
             pins: Mutex::new(HashMap::new()),
             otps: Mutex::new(HashMap::new()),
             device_flow_template: Mutex::new(None),
@@ -2515,6 +2520,17 @@ impl MockCp {
 
     pub fn set_lock_feed_down(&self, on: bool) {
         *self.state.lock_feed_down.lock().unwrap() = on;
+    }
+
+    /// Replace the range the mock CP negotiates with, as a CP replaced in place would.
+    pub fn set_server_range(&self, min: (u32, u32), max: (u32, u32)) {
+        *self.state.server_range.lock().unwrap() = (min, max);
+    }
+
+    pub fn negotiation_count(&self) -> usize {
+        self.state
+            .negotiate_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn auth_rpc_counts(&self) -> (usize, usize) {

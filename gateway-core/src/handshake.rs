@@ -1,6 +1,7 @@
-//! CP ↔ Gateway version-negotiation client (Handshake.Negotiate); the ONLY RPC per frozen handshake.proto.
-//! Runs on the production boot path over the mTLS channel `main.rs` builds with
-//! `mtls::connect_bootstrap`; no secrets in the messages either way.
+//! CP ↔ Gateway version-negotiation client (Handshake.Negotiate). The Gateway negotiates at
+//! startup over the bootstrap channel `main.rs` builds with `mtls::connect_bootstrap`, and again
+//! on every mTLS channel `CpChannelFactory` builds, before any other RPC on it. No secrets in the
+//! messages either way.
 
 use crate::pb::handshake_client::HandshakeClient;
 use crate::pb::{ClientHello, ProtocolVersion, ServerHello};
@@ -101,13 +102,27 @@ pub async fn negotiate_over_channel(channel: Channel) -> Result<Negotiated, Hand
     interpret(hello)
 }
 
+/// The client's check of `ServerHello.selected` (handshake.proto): it must be a version inside
+/// our own advertised range. A missing selection reads as 0.0 and fails the same way.
+pub fn selection_is_acceptable(
+    own_min: (u32, u32),
+    own_max: (u32, u32),
+    selected: Option<&ProtocolVersion>,
+) -> bool {
+    let sel = selected.map_or((0, 0), |v| (v.major, v.minor));
+    own_min <= sel && sel <= own_max
+}
+
 fn interpret(hello: ServerHello) -> Result<Negotiated, HandshakeError> {
     let selected = hello
         .selected
         .ok_or(HandshakeError::MissingSelectedVersion)?;
 
-    let sel = (selected.major, selected.minor);
-    if sel < version::PROTOCOL_MIN || sel > version::PROTOCOL_MAX {
+    if !selection_is_acceptable(
+        version::PROTOCOL_MIN,
+        version::PROTOCOL_MAX,
+        Some(&selected),
+    ) {
         return Err(HandshakeError::OutOfRange {
             selected: version::format_version(&selected),
             range: version::protocol_range(),
@@ -184,7 +199,7 @@ mod tests {
     #[tokio::test]
     async fn resolves_highest_common_version_against_mock_cp() {
         let (endpoint, _srv) = spawn_mock(MockCp {
-            server_min: (1, 0),
+            server_min: (1, 1),
             server_max: (1, 2),
         })
         .await;
@@ -196,15 +211,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn negotiates_n_minus_one_with_an_older_cp() {
+    async fn a_pre_ga_1_0_control_plane_fails_closed() {
+        // 1.0 is retired: a CP that only speaks it has no version in common with the GA
+        // baseline, so the Gateway never gets as far as another RPC.
         let (endpoint, _srv) = spawn_mock(MockCp {
             server_min: (1, 0),
             server_max: (1, 0),
         })
         .await;
 
-        let negotiated = negotiate(&endpoint).await.expect("negotiation succeeds");
-        assert_eq!(negotiated.version_string(), "1.0");
+        let err = negotiate(&endpoint)
+            .await
+            .expect_err("a 1.0-only CP must be refused");
+        assert!(
+            matches!(err, HandshakeError::Rpc(status) if status.code() == tonic::Code::FailedPrecondition),
+            "expected FAILED_PRECONDITION"
+        );
     }
 
     #[tokio::test]
@@ -226,14 +248,17 @@ mod tests {
 
     #[test]
     fn interpret_rejects_out_of_range_selection() {
-        let hello = ServerHello {
-            server: Some(ComponentInfo::default()),
-            selected: Some(ProtocolVersion { major: 2, minor: 0 }),
-        };
-        assert!(matches!(
-            interpret(hello),
-            Err(HandshakeError::OutOfRange { .. })
-        ));
+        // Above, below (the retired 1.0), and another major.
+        for (major, minor) in [(2, 0), (1, 0), (1, 2)] {
+            let hello = ServerHello {
+                server: Some(ComponentInfo::default()),
+                selected: Some(ProtocolVersion { major, minor }),
+            };
+            assert!(
+                matches!(interpret(hello), Err(HandshakeError::OutOfRange { .. })),
+                "selected {major}.{minor} must be refused"
+            );
+        }
     }
 
     #[test]
@@ -256,7 +281,7 @@ mod tests {
                 semver: "1.0\u{7f}\u{9b}".to_string(),
                 ..Default::default()
             }),
-            selected: Some(ProtocolVersion { major: 1, minor: 0 }),
+            selected: Some(ProtocolVersion { major: 1, minor: 1 }),
         };
         let negotiated = interpret(hello).expect("selection is in range");
         assert!(!negotiated.server_name.chars().any(|c| c.is_control()));

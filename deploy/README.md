@@ -48,7 +48,7 @@ Strip the escapes first:
 
 ```console
 $ docker logs sessionlayer-gateway 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep 'semver='
-2026-08-04T11:44:42.380809Z  INFO SessionLayer Gateway starting component=SessionLayer Gateway semver=0.0.2 protocol_range=1.0-1.1 io_backend=Epoll cp_mtls_endpoint=https://127.0.0.1:9443
+2026-08-04T11:44:42.380809Z  INFO SessionLayer Gateway starting component=SessionLayer Gateway semver=0.0.2 protocol_range=1.1-1.1 io_backend=Epoll cp_mtls_endpoint=https://127.0.0.1:9443
 ```
 
 ### Running the published image
