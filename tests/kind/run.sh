@@ -369,6 +369,10 @@ for role in json.load(sys.stdin).get("items") or []:
         break' platform-admin)"
   [[ -n "$role_id" ]] || die "no platform-admin role: $roles"
   api_ok POST /v1/role-bindings "$(json roleId "$role_id" subjectKind user subject "$ADMIN_ID")" >/dev/null
+  # A service account's principal is sa:<name>, never its bare name. The bare-name
+  # binding serves a Control Plane built before that namespace existed (cp_ref), and
+  # names no principal on one built after it.
+  api_ok POST /v1/role-bindings "$(json roleId "$role_id" subjectKind user subject "sa:$ADMIN_ID")" >/dev/null
   resp="$(curl -s "$CP_REST/v1/oauth2/token" -u "$ADMIN_ID:$ADMIN_SECRET" --data-urlencode grant_type=client_credentials)"
   ADMIN_TOKEN="$(json_get "$resp" access_token)"
   [[ -n "$ADMIN_TOKEN" ]] || die "could not mint the admin machine token: $resp"
