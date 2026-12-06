@@ -40,16 +40,18 @@ grpc-protocol:  1.0 - 1.1  (sessionlayer.controlplane.v1)
 wire-protocol:  1.0 - 1.0  (contracts/wire/agent-gateway-v1.md)
 ```
 
-Log output carries ANSI colour escapes whether or not stderr is a terminal, and
-`docker compose logs --no-color` strips only Compose's own service prefix. An
-escape sits between every field name and its `=`, so a grep for `semver=` over a
-raw `docker logs` matches nothing and reads as if the event never happened.
-Strip the escapes first:
+The log goes to stdout, and is coloured only when stdout is a terminal. Under
+`docker logs`, Kubernetes, journald or a log shipper it is plain text, so field
+names grep as written:
 
 ```console
-$ docker logs sessionlayer-gateway 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep 'semver='
+$ docker logs sessionlayer-gateway 2>&1 | grep 'semver='
 2026-08-04T11:44:42.380809Z  INFO SessionLayer Gateway starting component=SessionLayer Gateway semver=0.0.2 protocol_range=1.1-1.1 io_backend=Epoll cp_mtls_endpoint=https://127.0.0.1:9443
 ```
+
+`CLICOLOR_FORCE=1` forces colour without a terminal, for a pager or viewer that
+renders it, and `NO_COLOR=1` turns it off at a terminal. `CLICOLOR_FORCE` wins
+when both are set.
 
 ### Running the published image
 
