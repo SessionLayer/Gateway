@@ -12,6 +12,11 @@ FS_PG_PORT="${FS_PG_PORT:-55432}"
 FS_S3_PORT="${FS_S3_PORT:-59000}"
 FS_CP_MTLS_PORT="${FS_CP_MTLS_PORT:-19443}"
 FS_CP_REST_PORT="${FS_CP_REST_PORT:-18080}"
+# The second Control Plane replica (same database) and the load balancer in front of both
+# replicas' mTLS ports, for the lock, quarantine and replica legs.
+FS_CP_B_MTLS_PORT="${FS_CP_B_MTLS_PORT:-29443}"
+FS_CP_B_REST_PORT="${FS_CP_B_REST_PORT:-28080}"
+FS_CP_LB_PORT="${FS_CP_LB_PORT:-19444}"
 FS_GW_SSH_PORT="${FS_GW_SSH_PORT:-12201}"
 # PID-suffixed by default: a FIXED shared workdir (the same class of hazard as the
 # /etc/hosts mapping below) means one run's preflight (rm -rf "$WORKDIR") silently
@@ -97,6 +102,10 @@ S3_SECRET_KEY="sessionlayer-dev-secret"
 # address, so a `localhost` that resolved to ::1 would be judged against a rule the
 # operator did not think they were writing.
 CP_REST="http://127.0.0.1:${FS_CP_REST_PORT}"
+CP_REST_B="http://127.0.0.1:${FS_CP_B_REST_PORT}"
+CP_B_PID=""
+HA_LOCK_TEARDOWN_SECS=""
+HA_QUARANTINE_TEARDOWN_SECS=""
 ADMIN_ID="e2e-admin"
 ADMIN_SECRET=""
 ADMIN_TOKEN=""
@@ -709,6 +718,49 @@ cp_key_service_flags() {
     "--sessionlayer.ca.aws.allow-insecure-endpoint=true"
 }
 
+# Starts one Control Plane process against the shared database. Every replica gets the same
+# configuration; only the ports and the log differ.
+launch_cp() {
+  local mtls_port="$1" rest_port="$2" log_file="$3"
+  local ca_flags=() jvm_flags=()
+  mapfile -t ca_flags < <(cp_key_service_flags)
+  [[ -n "${KEYVAULT_TRUSTSTORE:-}" ]] && jvm_flags=(
+    "-Djavax.net.ssl.trustStore=$KEYVAULT_TRUSTSTORE"
+    -Djavax.net.ssl.trustStorePassword=changeit
+  )
+  SESSIONLAYER_CA_LOCAL_ALLOW_DEV_KEK=true \
+  SESSIONLAYER_MTLS_SERVER_PORT="$mtls_port" \
+  SERVER_PORT="$rest_port" \
+  SESSIONLAYER_RECORDING_WORM_ENDPOINT="$S3_ENDPOINT" \
+  SPRING_R2DBC_URL="r2dbc:postgresql://localhost:${FS_PG_PORT}/sessionlayer" \
+  SPRING_R2DBC_USERNAME="sessionlayer" SPRING_R2DBC_PASSWORD="sessionlayer" \
+  SPRING_FLYWAY_URL="jdbc:postgresql://localhost:${FS_PG_PORT}/sessionlayer" \
+  SPRING_FLYWAY_USER="sessionlayer" SPRING_FLYWAY_PASSWORD="sessionlayer" \
+  IDENTITY_ENDPOINT="${MSI_ENDPOINT:-}" IDENTITY_HEADER="fs-e2e-keyvault-double" \
+  AWS_ACCESS_KEY_ID="${KMS_ACCESS_KEY_ID:-}" AWS_SECRET_ACCESS_KEY="${KMS_SECRET_ACCESS_KEY:-}" AWS_REGION="${KMS_REGION:-}" \
+    java \
+      "${jvm_flags[@]}" \
+      -jar "$CP_JAR" \
+      --sessionlayer.rest-security.basic-auth.enabled=true \
+      --sessionlayer.rest-security.basic-auth.username="$BOOTSTRAP_USER" \
+      --sessionlayer.rest-security.basic-auth.password-hash="$BOOTSTRAP_PASSWORD_HASH" \
+      --sessionlayer.rest-security.basic-auth.allowed-cidrs=127.0.0.1/32,::1/128 \
+      "${ca_flags[@]}" \
+      > "$log_file" 2>&1 &
+  LAUNCHED_CP_PID=$!; PIDS+=("$LAUNCHED_CP_PID")
+}
+
+# Waits for a Control Plane launched by launch_cp to answer /v1/healthz.
+await_cp_healthy() {
+  local rest="$1" pid="$2" log_file="$3"
+  local deadline=$((SECONDS + WAIT_SECS))
+  until curl -sf "$rest/v1/healthz" >/dev/null 2>&1; do
+    kill -0 "$pid" 2>/dev/null || { tail -60 "$log_file" >&2; die "CP process exited during startup ($log_file)"; }
+    [[ $SECONDS -lt $deadline ]] || { tail -60 "$log_file" >&2; die "CP never became healthy ($log_file)"; }
+    sleep 2
+  done
+}
+
 start_cp() {
   log "starting the real Control Plane jar (mTLS :$FS_CP_MTLS_PORT, REST :$FS_CP_REST_PORT)"
   # azure.enabled/vault-uri are set unconditionally, from boot, while every CA is
@@ -729,38 +781,9 @@ start_cp() {
   # opt-in a plaintext local KMS endpoint requires - assert_cp_refuses_insecure_kms_endpoint
   # has already proven, against this same jar, that omitting it refuses the boot.
   arm_bootstrap_escape_hatch
-  local ca_flags=() jvm_flags=()
-  mapfile -t ca_flags < <(cp_key_service_flags)
-  [[ -n "${KEYVAULT_TRUSTSTORE:-}" ]] && jvm_flags=(
-    "-Djavax.net.ssl.trustStore=$KEYVAULT_TRUSTSTORE"
-    -Djavax.net.ssl.trustStorePassword=changeit
-  )
-  SESSIONLAYER_CA_LOCAL_ALLOW_DEV_KEK=true \
-  SESSIONLAYER_MTLS_SERVER_PORT="$FS_CP_MTLS_PORT" \
-  SERVER_PORT="$FS_CP_REST_PORT" \
-  SESSIONLAYER_RECORDING_WORM_ENDPOINT="$S3_ENDPOINT" \
-  SPRING_R2DBC_URL="r2dbc:postgresql://localhost:${FS_PG_PORT}/sessionlayer" \
-  SPRING_R2DBC_USERNAME="sessionlayer" SPRING_R2DBC_PASSWORD="sessionlayer" \
-  SPRING_FLYWAY_URL="jdbc:postgresql://localhost:${FS_PG_PORT}/sessionlayer" \
-  SPRING_FLYWAY_USER="sessionlayer" SPRING_FLYWAY_PASSWORD="sessionlayer" \
-  IDENTITY_ENDPOINT="${MSI_ENDPOINT:-}" IDENTITY_HEADER="fs-e2e-keyvault-double" \
-  AWS_ACCESS_KEY_ID="${KMS_ACCESS_KEY_ID:-}" AWS_SECRET_ACCESS_KEY="${KMS_SECRET_ACCESS_KEY:-}" AWS_REGION="${KMS_REGION:-}" \
-    java \
-      "${jvm_flags[@]}" \
-      -jar "$CP_JAR" \
-      --sessionlayer.rest-security.basic-auth.enabled=true \
-      --sessionlayer.rest-security.basic-auth.username="$BOOTSTRAP_USER" \
-      --sessionlayer.rest-security.basic-auth.password-hash="$BOOTSTRAP_PASSWORD_HASH" \
-      --sessionlayer.rest-security.basic-auth.allowed-cidrs=127.0.0.1/32,::1/128 \
-      "${ca_flags[@]}" \
-      > "$WORKDIR/cp.log" 2>&1 &
-  CP_PID=$!; PIDS+=("$CP_PID")
-  local deadline=$((SECONDS + WAIT_SECS))
-  until curl -sf "$CP_REST/v1/healthz" >/dev/null 2>&1; do
-    kill -0 "${PIDS[-1]}" 2>/dev/null || { tail -60 "$WORKDIR/cp.log" >&2; die "CP process exited during startup"; }
-    [[ $SECONDS -lt $deadline ]] || { tail -60 "$WORKDIR/cp.log" >&2; die "CP never became healthy"; }
-    sleep 2
-  done
+  launch_cp "$FS_CP_MTLS_PORT" "$FS_CP_REST_PORT" "$WORKDIR/cp.log"
+  CP_PID="$LAUNCHED_CP_PID"
+  await_cp_healthy "$CP_REST" "$CP_PID" "$WORKDIR/cp.log"
   ok "Control Plane healthy (log: $WORKDIR/cp.log)"
 }
 
@@ -1887,6 +1910,150 @@ restore_kms_and_run_a_session() {
   ok "KMS recovered: a fresh key was adopted over REST and a normal session ran on it"
 }
 
+# ── Two Control Plane replicas on one database (W-63, Q-6). A lock or quarantine an operator
+# creates on one replica has to reach a Gateway whose lock feed is served by the other: a
+# replica pushes its own writes at once, and every stream also gets a database resync at least
+# every 10 s, which is what carries a write made elsewhere. Replica B starts with the same
+# configuration as A, and the Gateway is re-pointed at a load balancer (cp-lb/failover_proxy.py)
+# that sends every connection to B while B is up. The operator's REST calls go to A. The load
+# balancer's log shows which replica each Gateway connection reached, so "the Gateway streams
+# from B" is checked, not assumed.
+start_cp_replica_behind_lb() {
+  log "replicas: starting Control Plane replica B on the same database (mTLS :$FS_CP_B_MTLS_PORT, REST :$FS_CP_B_REST_PORT)"
+  launch_cp "$FS_CP_B_MTLS_PORT" "$FS_CP_B_REST_PORT" "$WORKDIR/cp-b.log"
+  CP_B_PID="$LAUNCHED_CP_PID"
+  await_cp_healthy "$CP_REST_B" "$CP_B_PID" "$WORKDIR/cp-b.log"
+
+  python3 "$SCRIPT_DIR/cp-lb/failover_proxy.py" "$FS_CP_LB_PORT" "$WORKDIR/cp-lb.log" \
+    "127.0.0.1:$FS_CP_B_MTLS_PORT" "127.0.0.1:$FS_CP_MTLS_PORT" >> "$WORKDIR/cp-lb.err" 2>&1 &
+  CP_LB_PID=$!; PIDS+=("$CP_LB_PID")
+  local deadline=$((SECONDS + 30))
+  until (exec 3<>"/dev/tcp/127.0.0.1/$FS_CP_LB_PORT") 2>/dev/null; do
+    kill -0 "$CP_LB_PID" 2>/dev/null || die "the replica load balancer exited: $(cat "$WORKDIR/cp-lb.err")"
+    [[ $SECONDS -lt $deadline ]] || die "the replica load balancer never listened on :$FS_CP_LB_PORT"
+    sleep 1
+  done
+
+  log "replicas: re-pointing the Gateway at the load balancer (B first, then A)"
+  kill -TERM "$GW_PID" 2>/dev/null || true
+  deadline=$((SECONDS + 60))
+  while kill -0 "$GW_PID" 2>/dev/null; do
+    [[ $SECONDS -lt $deadline ]] || die "the Gateway did not stop for the re-point"
+    sleep 1
+  done
+  sed -i "s#\"cp_mtls_endpoint\": \"[^\"]*\"#\"cp_mtls_endpoint\": \"https://127.0.0.1:$FS_CP_LB_PORT\"#" "$WORKDIR/gateway.json"
+  grep -q "\"cp_mtls_endpoint\": \"https://127.0.0.1:$FS_CP_LB_PORT\"" "$WORKDIR/gateway.json" \
+    || die "gateway.json was not re-pointed at the load balancer"
+  : > "$WORKDIR/cp-lb.log"
+  restart_gateway
+  assert_gateway_reaches_only_replica_b
+  ok "replicas: replica B is up on the shared database, and the Gateway's Control Plane traffic reaches B only"
+}
+
+assert_gateway_reaches_only_replica_b() {
+  grep -q " -> 127.0.0.1:$FS_CP_B_MTLS_PORT$" "$WORKDIR/cp-lb.log" \
+    || die "the load balancer shows no Gateway connection to replica B:\n$(cat "$WORKDIR/cp-lb.log")"
+  ! grep -qv " -> 127.0.0.1:$FS_CP_B_MTLS_PORT$" "$WORKDIR/cp-lb.log" \
+    || die "a Gateway connection reached something other than replica B:\n$(grep -v " -> 127.0.0.1:$FS_CP_B_MTLS_PORT$" "$WORKDIR/cp-lb.log")"
+}
+
+# Starts a session that prints $1 once it is live, then holds; sets LIVE_PID.
+start_live_session() {
+  local marker="$1" out="$2" deadline
+  ssh_attempt "$NODE_LOGIN" "$NODE_NAME" "echo $marker; sleep 600" > "$out" 2>&1 &
+  LIVE_PID=$!
+  deadline=$((SECONDS + 60))
+  until grep -q "$marker" "$out" 2>/dev/null; do
+    kill -0 "$LIVE_PID" 2>/dev/null || die "the session ended before it was live: $(cat "$out")"
+    [[ $SECONDS -lt $deadline ]] || die "the session never went live: $(cat "$out")"
+    sleep 1
+  done
+}
+
+# Waits for the session started by start_live_session to end; prints the seconds since $2.
+await_live_session_end() {
+  local what="$1" since="$2" limit="$3"
+  while kill -0 "$LIVE_PID" 2>/dev/null; do
+    [[ $((SECONDS - since)) -le $limit ]] \
+      || die "$what: the live session was still running $((SECONDS - since))s later, past the ${limit}s bound"
+    sleep 1
+  done
+  printf '%s' "$((SECONDS - since))"
+}
+
+# A new session is refused while the deny is in force...
+assert_new_session_refused() {
+  local what="$1" out rc=0
+  out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo SHOULD_NOT_RUN')" || rc=$?
+  [[ $rc -ne 0 ]] || die "$what: a NEW session succeeded: $out"
+  ! grep -q SHOULD_NOT_RUN <<<"$out" || die "$what: the command RAN: $out"
+}
+
+# ...and succeeds again within $2 seconds of its release. Each attempt starts a client
+# container, so the bound sits above the 10s resync by a few attempts' worth.
+await_new_session_allowed() {
+  local what="$1" limit="$2" since=$SECONDS out
+  until out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo ALLOWED_AGAIN')" && grep -q ALLOWED_AGAIN <<<"$out"; do
+    [[ $((SECONDS - since)) -le $limit ]] \
+      || die "$what: a new session was still refused $((SECONDS - since))s after the release: $out"
+    sleep 2
+  done
+}
+
+assert_lock_across_replicas() {
+  log "replicas: a node lock created on replica A must end a live session on the Gateway streaming from replica B within 15s"
+  local D="$WORKDIR" created lock_id since
+  mint_admin_token
+  start_live_session "LOCK_LIVE_$$" "$D/lock-session.out"
+  since=$SECONDS
+  created="$(api_ok POST /v1/locks "$(python3 -c '
+import json, sys
+print(json.dumps({"target": {"nodeIds": [sys.argv[1]]}, "reason": "fullstack: lock created on replica A"}))' "$NODE_ID")")"
+  lock_id="$(json_get "$created" id)"
+  [[ -n "$lock_id" ]] || die "POST /v1/locks returned no id: $created"
+  HA_LOCK_TEARDOWN_SECS="$(await_live_session_end "lock on replica A" "$since" 15)"
+  assert_new_session_refused "lock on replica A"
+
+  api_ok DELETE "/v1/locks/$lock_id" >/dev/null
+  await_new_session_allowed "lock released on replica A" 20
+  assert_gateway_reaches_only_replica_b
+  ok "replicas: the lock created on replica A ended the live session on the Gateway streaming from replica B in ${HA_LOCK_TEARDOWN_SECS}s, refused a new one, and its release on A let sessions through again"
+}
+
+assert_quarantine_across_replicas() {
+  log "replicas: quarantining the node on replica A (existingSessions=kill) must end its live session through replica B within 15s"
+  local D="$WORKDIR" since
+  mint_admin_token
+  start_live_session "QUARANTINE_LIVE_$$" "$D/quarantine-session.out"
+  since=$SECONDS
+  api_ok POST "/v1/nodes/$NODE_ID/quarantine" \
+    "$(json reason "fullstack: quarantine on replica A" existingSessions kill)" >/dev/null
+  HA_QUARANTINE_TEARDOWN_SECS="$(await_live_session_end "quarantine on replica A" "$since" 15)"
+  assert_new_session_refused "quarantine on replica A"
+
+  api_ok DELETE "/v1/nodes/$NODE_ID/quarantine" >/dev/null
+  await_new_session_allowed "quarantine released on replica A" 20
+  assert_gateway_reaches_only_replica_b
+  ok "replicas: the quarantine on replica A ended the live session through replica B in ${HA_QUARANTINE_TEARDOWN_SECS}s, refused a new one, and its release on A let sessions through again"
+}
+
+# The cases after this one need a single replica again (the CP-down case kills A and expects
+# nothing left to answer). Stopping B moves the Gateway's connections to A through the load
+# balancer, and a session has to get through before moving on.
+stop_cp_replica_b() {
+  log "replicas: stopping replica B; the Gateway falls back to replica A through the load balancer"
+  kill "$CP_B_PID" 2>/dev/null || true
+  local deadline=$((SECONDS + 60))
+  while kill -0 "$CP_B_PID" 2>/dev/null; do
+    [[ $SECONDS -lt $deadline ]] || die "replica B did not stop"
+    sleep 1
+  done
+  await_new_session_allowed "after replica B stopped" 60
+  grep -q " -> 127.0.0.1:$FS_CP_MTLS_PORT$" "$WORKDIR/cp-lb.log" \
+    || die "the Gateway carried a session with replica B gone, but never reached replica A:\n$(cat "$WORKDIR/cp-lb.log")"
+  ok "replicas: replica B stopped; the Gateway reached replica A through the load balancer and carried a session"
+}
+
 # ── FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
 # SIGTERM the Gateway while a session is still running. With the shipped drain settings
 # (pre-drain grace 5s, deadline 30s) the session must end at the deadline, not before it
@@ -2010,6 +2177,10 @@ $(printf '\033[32m========================================================\033[0
                   at $KMS_ENDPOINT; a session ran on a certificate signed there;
                   fail-closed proven with KMS stopped, then a fresh key adopted and a
                   normal session proven on it ($KMS_KEY_ARN)
+  Replicas      : a second CP replica on the same database, the Gateway streaming from it;
+                  a lock created on the other replica ended a live session in
+                  ${HA_LOCK_TEARDOWN_SECS}s, a quarantine (kill) in ${HA_QUARANTINE_TEARDOWN_SECS}s,
+                  and both releases let sessions through again
   Drain         : SIGTERM with a live session: it ended ${DRAIN_SESSION_ENDED}s after the
                   signal, the process exited at ${DRAIN_PROCESS_EXITED}s, and its recording
                   was finalized and decrypted; the Gateway restarted on its identity
@@ -2366,6 +2537,11 @@ main() {
   assert_kms_wrong_key_rejected
   operator_flow_end
   assert_kms_fail_closed
+
+  start_cp_replica_behind_lb
+  assert_lock_across_replicas
+  assert_quarantine_across_replicas
+  stop_cp_replica_b
 
   assert_sigterm_drain
   assert_cp_down
