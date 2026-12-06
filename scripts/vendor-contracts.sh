@@ -39,6 +39,9 @@ PAIRS=(
   "proto/sessionlayer/gateway/v1/coordination.proto|proto/sessionlayer/gateway/v1/coordination.proto"
   "proto/sessionlayer/agent/v1/wire.proto|proto/sessionlayer/agent/v1/wire.proto"
   "wire/conformance/frames.json|proto/wire-conformance/frames.json"
+  "wire/conformance/negotiation-vectors.json|proto/wire-conformance/negotiation-vectors.json"
+  "conformance/grpc-negotiation-vectors.json|proto/conformance/grpc-negotiation-vectors.json"
+  "conformance/decision-context.json|proto/conformance/decision-context.json"
 )
 
 

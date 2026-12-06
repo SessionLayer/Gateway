@@ -322,7 +322,10 @@ impl CpAuthClient {
     ) -> Result<BeginDeviceFlowResponse, CpError> {
         let source_ip = source_ip.to_string();
         self.call(move |ch| {
-            let req = BeginDeviceFlowRequest { source_ip };
+            let req = BeginDeviceFlowRequest {
+                source_ip,
+                ..Default::default()
+            };
             async move { OuterLegAuthClient::new(ch).begin_device_flow(req).await }
         })
         .await

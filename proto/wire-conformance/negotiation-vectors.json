@@ -1,0 +1,120 @@
+{
+  "schema": "sessionlayer.conformance.negotiation/v1",
+  "protocol": "agent-gateway-wire",
+  "normative": "contracts/wire/agent-gateway-v1.md §3; contracts/VERSIONING.md §3, §4",
+  "note": "Hand-written truth table for version negotiation on the Agent<->Gateway wire. Versions are \"MAJOR.MINOR\" in decimal; an unset range is written \"0.0\". See README.md for what each repo asserts.",
+  "advertised": [
+    {
+      "name": "A1",
+      "endpoint": "agent",
+      "expect": { "min": "1.0", "max": "1.0" },
+      "note": "wire baseline"
+    },
+    {
+      "name": "A2",
+      "endpoint": "gateway",
+      "expect": { "min": "1.0", "max": "1.0" },
+      "note": "The wire range comes from the component's own wire-version constant, never from its gRPC range. A Gateway that reused its gRPC constants here would advertise 1.1 and fail."
+    }
+  ],
+  "resolve": [
+    {
+      "name": "R1",
+      "a": { "min": "1.0", "max": "1.0" },
+      "b": { "min": "1.0", "max": "1.0" },
+      "expect": "1.0",
+      "note": "baseline"
+    },
+    {
+      "name": "R2",
+      "a": { "min": "1.0", "max": "1.0" },
+      "b": { "min": "1.0", "max": "1.1" },
+      "expect": "1.0",
+      "note": "N-1 once wire 1.1 exists: a peer that only speaks 1.0 still interoperates, and selecting 1.1 is a bug"
+    },
+    {
+      "name": "R3",
+      "a": { "min": "1.0", "max": "1.1" },
+      "b": { "min": "1.0", "max": "1.1" },
+      "expect": "1.1",
+      "note": "both implement 1.1"
+    },
+    {
+      "name": "R4",
+      "a": { "min": "1.1", "max": "1.1" },
+      "b": { "min": "1.0", "max": "1.0" },
+      "expect": "reject",
+      "note": "no overlap: VERSION_REJECT, fail closed"
+    },
+    {
+      "name": "R5",
+      "a": { "min": "2.0", "max": "2.0" },
+      "b": { "min": "1.0", "max": "1.1" },
+      "expect": "reject",
+      "note": "major mismatch: fail closed, and never stamp VER=2 on a 1.x frame"
+    },
+    {
+      "name": "R6",
+      "a": { "min": "1.0", "max": "2.0" },
+      "b": { "min": "1.0", "max": "1.0" },
+      "expect": "reject",
+      "note": "a range that spans majors is invalid"
+    },
+    {
+      "name": "R7",
+      "a": { "min": "1.1", "max": "1.0" },
+      "b": { "min": "1.0", "max": "1.1" },
+      "expect": "reject",
+      "note": "an inverted range is empty"
+    },
+    {
+      "name": "R8",
+      "a": { "min": "0.0", "max": "0.0" },
+      "b": { "min": "1.0", "max": "1.0" },
+      "expect": "reject",
+      "note": "a HELLO without a range"
+    }
+  ],
+  "agent_checks": [
+    {
+      "name": "C1",
+      "agent": { "min": "1.0", "max": "1.0" },
+      "gateway": { "min": "1.0", "max": "1.0" },
+      "selected": "1.0",
+      "expect": "accept",
+      "note": "baseline HELLO_ACK"
+    },
+    {
+      "name": "C2",
+      "agent": { "min": "1.0", "max": "1.0" },
+      "gateway": { "min": "1.0", "max": "1.1" },
+      "selected": "1.1",
+      "expect": "refuse",
+      "note": "selected a version the Agent never advertised"
+    },
+    {
+      "name": "C3",
+      "agent": { "min": "1.0", "max": "1.1" },
+      "gateway": { "min": "1.0", "max": "1.1" },
+      "selected": "1.0",
+      "expect": "refuse",
+      "note": "inside the Agent's range, but not the highest common version"
+    },
+    {
+      "name": "C4",
+      "agent": { "min": "1.0", "max": "1.0" },
+      "gateway": { "min": "1.0", "max": "1.0" },
+      "selected": "0.0",
+      "expect": "refuse",
+      "note": "HELLO_ACK without selected"
+    },
+    {
+      "name": "C5",
+      "agent": { "min": "1.0", "max": "1.0" },
+      "gateway": { "min": "0.0", "max": "0.0" },
+      "selected": "1.0",
+      "expect": "refuse",
+      "note": "HELLO_ACK without component: the Gateway's range is unset, so nothing is common"
+    }
+  ]
+}

@@ -689,6 +689,8 @@ impl SessionRecorder for Recorder {
                 sftp_audit: prepared.audits,
                 tunnel_audit: prepared.tunnel_audits,
                 object_version_id: object_version_id.unwrap_or_default(),
+                sftp_audit_omitted: 0,
+                tunnel_audit_omitted: 0,
             };
             match self.finalize_recording_with_retry(req).await {
                 Ok(_) if status == RecordingStatus::Finalized => tracing::info!(
@@ -1483,6 +1485,8 @@ mod tests {
             sftp_audit: Vec::new(),
             tunnel_audit: Vec::new(),
             object_version_id: String::new(),
+            sftp_audit_omitted: 0,
+            tunnel_audit_omitted: 0,
         };
         let start = std::time::Instant::now();
         let result = recorder.finalize_recording_with_retry(req).await;

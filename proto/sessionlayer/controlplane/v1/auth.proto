@@ -53,7 +53,9 @@ service OuterLegAuth {
   // anti-phishing design). The Gateway shows user_code + verification_uri in the
   // keyboard-interactive instruction and polls PollDeviceFlow with device_code.
   // source_ip is bound for the approving-browser correlation (deny-only) and
-  // rate-limiting.
+  // rate-limiting. requested_login and requested_node are shown to the user on
+  // the CP's confirmation page, so they can tell their own login from someone
+  // else's that shares their network (RFC 8628 §5.4); they are display-only.
   rpc BeginDeviceFlow(BeginDeviceFlowRequest) returns (BeginDeviceFlowResponse);
 
   // PollDeviceFlow reports the flow's status by its device_code; on APPROVED it
@@ -101,6 +103,9 @@ message ResolvedIdentity {
   // May be empty (e.g. device flow, where RBAC alone decides the logins).
   repeated string principals = 3;
 
+  // Not set by the Control Plane: group membership for SSH authorization is the
+  // Control Plane's own per-identity snapshot, never a list that travels through
+  // the Gateway. Kept so the field number is never reused.
   repeated string groups = 4;
 }
 
@@ -146,6 +151,21 @@ message ResolveOtpResponse {
 
 message BeginDeviceFlowRequest {
   string source_ip = 1;
+
+  // The SSH target this login is for, as the Gateway parsed it from the SSH
+  // user name (or the DNS name it was reached by): the login on the node and
+  // the node's name, after any configured DNS suffix is stripped. Empty when
+  // the Gateway could not parse one; a Gateway older than this field sends
+  // neither.
+  //
+  // DISPLAY-ONLY. They are client-chosen text the Gateway passes through, so
+  // the CP shows them on the confirmation page (escaped) and stores them with
+  // the flow, but never authorizes, routes or resolves anything by them:
+  // Authorization.Authorize decides the real target after the flow. The CP
+  // ignores (shows as unknown) a value longer than 255 UTF-8 bytes or one
+  // containing a control character.
+  string requested_login = 2;
+  string requested_node = 3;
 }
 
 message BeginDeviceFlowResponse {

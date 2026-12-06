@@ -90,6 +90,9 @@ enum AccessModel {
 message AuthorizeRequest {
   string identity = 1;
 
+  // Ignored. The Control Plane resolves the identity's groups from its own
+  // snapshot of what the IdP asserted, so a Gateway can neither claim a group nor
+  // omit one. Kept so the field number is never reused.
   repeated string identity_groups = 2;
 
   // The fixed target node id (UUID). The CP resolves its labels from inventory;
@@ -155,13 +158,23 @@ message AuthorizeResponse {
   // signature over signed_context and SHOULD confirm this mirror agrees.
   DecisionContext context = 2;
 
-  // The exact canonical bytes that were signed: the deterministic serialization
-  // of `context`. The signature covers a fixed domain-separation prefix followed
-  // by these bytes (see contracts/VERSIONING.md). Present on ALLOW.
+  // The exact bytes that were signed: the CP's serialization of `context`.
+  // Present on ALLOW.
+  //
+  // VERIFY OVER THE TRANSMITTED BYTES. A verifier checks the signature over
+  // these bytes exactly as received, then decodes the DecisionContext it acts on
+  // from these same bytes. It MUST NOT re-serialize a decoded context (this
+  // field's mirror in `context`, or its own decode) to rebuild the signed
+  // message: a verifier that does not know a field a newer CP added drops it
+  // when it re-encodes, and the signature then fails for a context that was
+  // validly signed. contracts/conformance/decision-context.json pins the
+  // encoding and carries a vector with a field no 1.x verifier knows.
   bytes signed_context = 3;
 
-  // ECDSA-P256 / SHA-256 signature over {domain-prefix || signed_context},
-  // produced by the CP's decision-context signing key. Present on ALLOW.
+  // ECDSA-P256 / SHA-256 signature, ASN.1 DER, over the bytes
+  //   "sessionlayer:decision-context:v1\n" || signed_context
+  // (the prefix is 33 ASCII bytes and ends in a newline), produced by the CP's
+  // decision-context signing key. Present on ALLOW.
   bytes signature = 4;
 
   // The decision-context signer's leaf certificate (X.509 DER). It chains to the
@@ -287,7 +300,9 @@ message HostVerification {
 
 // DecisionContext is the signed, TTL'd connect-time decision. The Gateway
 // verifies it, caches it, and runs per-channel-open local checks against it:
-// capability match, grant_expiry vs clock, local lock-set.
+// capability match, grant_expiry vs clock, local lock-set. It is signed as
+// transmitted (AuthorizeResponse.signed_context): it has no map fields, and a
+// field added here is additive for a verifier that follows that rule.
 message DecisionContext {
   string node_id = 1;
   string node_name = 2;
@@ -299,8 +314,11 @@ message DecisionContext {
   string principal = 5;
 
   // grant_expiry = min(standing/JIT grant TTL, access-cred TTL) as Unix epoch
-  // seconds (UTC). The Gateway expires the grant conservatively, treating it as
-  // over early rather than late.
+  // seconds (UTC), and never later than session_deadline_epoch_seconds when that
+  // is set. The Gateway expires the grant conservatively, treating it as over
+  // early rather than late. What the Gateway does at grant_expiry depends on its
+  // mid-session-expiry mode; the hard end of a session is
+  // session_deadline_epoch_seconds, not this.
   int64 grant_expiry_epoch_seconds = 6;
 
   // The policy epoch this decision was taken under (the CP monotonic epoch). Lets
@@ -326,6 +344,10 @@ message DecisionContext {
   // (it can never be told an identity it did not authorize under).
   string identity = 13;
 
+  // The identity's IdP groups as the Control Plane last saw them asserted, for
+  // group-targeted lock matching. Unknown membership (a stale or missing
+  // assertion) needs no Gateway rule: the Control Plane names each live identity
+  // a group lock covers in that lock's `identities` when it pushes the lock.
   repeated string identity_groups = 14;
 
   // The fixed node's inventory labels ("key=value"), for node-label-targeted
@@ -345,9 +367,23 @@ message DecisionContext {
   // SIGNED so the value reaches the Gateway on trusted data (a client can
   // never supply it); the Gateway applies it TIGHTEN-ONLY against its static
   // max_session_idle_secs (the smaller wins - the context can shorten, never
-  // extend, the idle window). An N-1 Gateway ignores the field and keeps the
-  // static bound: safe (the CP-side max-duration ceiling still holds).
+  // extend, the idle window).
   int64 idle_timeout_seconds = 17;
+
+  // The hard end of this session, as Unix epoch seconds (UTC): the moment the CP
+  // first allowed this session_id plus the resolved maximum session duration
+  // (the most restrictive matching config.session_limit_policy
+  // max_session_seconds, else the operator default). It is anchored at session
+  // start: every re-authorization of the same session_id carries the same
+  // value, so neither a re-authorize nor a longer grant can move it. 0 means no
+  // maximum duration applies.
+  //
+  // The Gateway MUST end the session at this instant under every
+  // mid-session-expiry mode, run_to_ttl included, and independently of
+  // grant_expiry. It keeps the earliest non-zero deadline it has verified for a
+  // session: a later context can bring the end forward, never push it back.
+  // SIGNED, like every field here, so a client can never supply or extend it.
+  int64 session_deadline_epoch_seconds = 18;
 }
 
 message NotifySessionEndRequest {

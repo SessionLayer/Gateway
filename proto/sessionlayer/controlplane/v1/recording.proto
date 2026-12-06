@@ -43,6 +43,12 @@ enum WormMode {
 enum KeySealAlgorithm {
   KEY_SEAL_ALGORITHM_UNSPECIFIED = 0;
   KEY_SEAL_ALGORITHM_ECIES_P256_HKDF_SHA256_AES256GCM = 1;
+  // Reserved. Never implemented: the REST API does not accept it, the Control
+  // Plane never sends it, and it has nothing to do with the SLREC2 header's own
+  // `alg` byte (whose value 2 is reserved there for a hybrid post-quantum KEM).
+  // A receiver MUST refuse it. It stays declared only because removing an enum
+  // value is a breaking change under `buf breaking`; never give the number a new
+  // meaning.
   KEY_SEAL_ALGORITHM_RSA_OAEP_SHA256 = 2;
 }
 
@@ -126,6 +132,22 @@ message UploadCredential {
   int64 expires_at_epoch_seconds = 4;
 }
 
+// SIZE. The Control Plane accepts a request message of at least 4 MiB
+// (4,194,304 bytes) on this plane. The Gateway keeps a FinalizeRecordingRequest
+// well inside that by bounding the two audit lists, each on its own:
+//
+//   list          entries  encoded bytes
+//   sftp_audit    4096     1 MiB (1,048,576)
+//   tunnel_audit  4096     512 KiB (524,288)
+//
+// "Encoded bytes" is the sum, over the entries kept, of what each adds to the
+// encoded request: its field tag, length prefix and message bytes. The Gateway
+// keeps entries in capture order. When the next entry would take a list past
+// either bound, the Gateway drops that entry and every later one for that list,
+// and counts each in sftp_audit_omitted or tunnel_audit_omitted. The kept
+// entries are therefore always the first ones captured. The recording itself
+// still carries a marker for every operation and tunnel, dropped or not. The CP
+// refuses a list longer than 4096 entries with INVALID_ARGUMENT.
 message FinalizeRecordingRequest {
   string recording_id = 1;
 
@@ -161,6 +183,16 @@ message FinalizeRecordingRequest {
   // decode (unlike SFTP's known wire format), so unlike `sftp_audit` there is no
   // content digest here - just the open/close facts.
   repeated TunnelAudit tunnel_audit = 8;
+
+  // How many file-transfer audit entries the Gateway captured but left out of
+  // sftp_audit because the list reached its bound (see SIZE above). 0 means
+  // sftp_audit is complete. A non-zero value is the only signal that the
+  // session's audit stream is missing operations, so the CP records it with the
+  // recording's finalize event.
+  uint64 sftp_audit_omitted = 9;
+
+  // The same count for tunnel_audit.
+  uint64 tunnel_audit_omitted = 10;
 }
 
 message FileTransferAudit {

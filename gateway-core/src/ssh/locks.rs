@@ -384,6 +384,7 @@ mod tests {
             node_labels: labels.iter().map(|s| s.to_string()).collect(),
             access_model: crate::pb::AccessModel::Standing as i32,
             idle_timeout_seconds: 0,
+            session_deadline_epoch_seconds: 0,
         }
     }
 
