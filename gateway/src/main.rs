@@ -224,7 +224,11 @@ async fn bootstrap_identity(cfg: &GatewayConfig) -> anyhow::Result<Option<identi
         Duration::from_secs(cfg.identity.rpc_timeout_secs),
     )?;
 
-    let store = identity::IdentityStore::open(&cfg.data_dir)?;
+    let store = identity::IdentityStore::open_waiting(
+        &cfg.data_dir,
+        Duration::from_secs(cfg.identity.data_dir_lock_wait_secs),
+    )
+    .await?;
     let existing = store.load()?;
 
     let anchors: Vec<Vec<u8>> = match &existing {

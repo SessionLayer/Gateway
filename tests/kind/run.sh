@@ -707,10 +707,14 @@ restart_both_pods() {
   ids_after="$(gateway_ids)"
   [[ -n "$ids_before" && "$ids_after" == "$ids_before" ]] \
     || die "the Gateway's Control Plane record changed across the restart: before '$ids_before', after '$ids_after'"
-  GW_RESTARTS_AFTER_DELETE="$(k get pod "$gw_new" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
   # The old pod drains while its replacement starts, and holds the data-dir lock
-  # until it exits, so the replacement can fail its first starts. Kept as evidence.
-  k logs "$gw_new" --previous > "$WORKDIR/gateway-replacement-previous.log" 2>&1 || true
+  # until it exits. The replacement waits for the lock rather than exiting, so it
+  # must come up on its first start.
+  GW_RESTARTS_AFTER_DELETE="$(k get pod "$gw_new" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+  if [[ "$GW_RESTARTS_AFTER_DELETE" != 0 ]]; then
+    k logs "$gw_new" --previous > "$WORKDIR/gateway-replacement-previous.log" 2>&1 || true
+    die "the replacement Gateway restarted $GW_RESTARTS_AFTER_DELETE time(s) instead of waiting for the data-dir lock:\n$(tail -20 "$WORKDIR/gateway-replacement-previous.log")"
+  fi
   await_node_health healthy
   [[ "$NODE_OWNER" == "$GW_NAME" ]] || die "after the restart the node is owned by '$NODE_OWNER', not '$GW_NAME'"
   await_agent_on_gateway
@@ -750,7 +754,7 @@ report() {
   Sessions    : $SESSIONS_RUN, each through the Gateway NodePort and the Agent to $NODE_NAME,
                 each leaving a finalized recording uploaded over HTTPS
   Restart     : Gateway and Agent pods deleted; both loaded their persisted identities
-                (replacement Gateway container restarts: ${GW_RESTARTS_AFTER_DELETE:-0})
+                (the replacement Gateway waited for the data-dir lock: 0 restarts)
   Rollout     : Gateway Deployment rolled under Recreate
 EOF
 }

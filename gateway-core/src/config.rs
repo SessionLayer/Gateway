@@ -634,6 +634,11 @@ pub struct IdentityConfig {
     pub startup_renew_below_fraction: f64,
     pub connect_timeout_secs: u64,
     pub rpc_timeout_secs: u64,
+    /// How long start-up waits for another process to let go of the data-dir
+    /// lock before it fails. A pod replacing a deleted or evicted one starts while
+    /// that pod drains, so this matches the Helm chart's termination grace period,
+    /// the longest a draining pod can hold on.
+    pub data_dir_lock_wait_secs: u64,
 }
 
 impl Default for IdentityConfig {
@@ -644,6 +649,7 @@ impl Default for IdentityConfig {
             startup_renew_below_fraction: 0.5,
             connect_timeout_secs: 5,
             rpc_timeout_secs: 10,
+            data_dir_lock_wait_secs: 90,
         }
     }
 }

@@ -277,6 +277,11 @@ jobs:
           grep -q '"lb_cidrs"' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
             || { echo "::error::ssh.proxy.lbCidrs did not reach the rendered gateway.json"; exit 1; }
 
+          # A pod replacing a deleted or evicted one waits for the draining pod's
+          # data-dir lock for as long as that pod may take to exit.
+          grep -q '"data_dir_lock_wait_secs": 90' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
+            || { echo "::error::terminationGracePeriodSeconds did not reach identity.data_dir_lock_wait_secs"; exit 1; }
+
           # The readiness probe reads /readyz, which the binary serves only when
           # ha.drain.readyz_addr is set; it is off by default outside the chart.
           grep -q '"readyz_addr": "0.0.0.0:8081"' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
@@ -379,6 +384,13 @@ jobs:
               --set terminationGracePeriodSeconds=111
           refuse "not above the worst-case drain" \
             helm template chart-ci "$CHART" -f "$prod" --set terminationGracePeriodSeconds=80
+
+          # The startup probe has to outlast a replacement pod's wait for the data-dir
+          # lock, which is the termination grace period.
+          refuse "Raise probes.startup.failureThreshold" \
+            helm template chart-ci "$CHART" -f "$rendered" --set probes.startup.failureThreshold=18
+          renders "a startup probe that outlasts the lock wait" \
+            helm template chart-ci "$CHART" -f "$rendered" --set probes.startup.failureThreshold=19
 
           # Without bootstrap the Gateway can only load an identity it already
           # holds, and an emptyDir never holds one.
