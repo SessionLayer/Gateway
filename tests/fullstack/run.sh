@@ -113,6 +113,7 @@ VAULT_CP_TOKEN_FILE=""
 VAULT_KEY_ID_PATTERN='^userpass-([a-z][a-z0-9-]*)$'
 VAULT_USER_MOUNT="ssh-users"
 VAULT_UNTRUSTED_MOUNT="ssh-untrusted"
+VAULT_USER_TOKEN=""
 KMS_ENDPOINT="http://127.0.0.1:${FS_KMS_PORT}"
 KMS_ACCESS_KEY_ID="${KMS_ACCESS_KEY_ID:-test}"
 KMS_SECRET_ACCESS_KEY="${KMS_SECRET_ACCESS_KEY:-test}"
@@ -2437,7 +2438,8 @@ user_cert_attempt() {
   docker run --rm --network host -v "$1:/mnt/k:ro" -v "$2:/mnt/k-cert.pub:ro" --entrypoint sh "$CLIENT_IMAGE" -c "
     cp /mnt/k /root/k && cp /mnt/k-cert.pub /root/k-cert.pub && chmod 600 /root/k && \
     timeout ${4:-60} ssh -p $FS_GW_SSH_PORT -i /root/k -o CertificateFile=/root/k-cert.pub -o IdentitiesOnly=yes \
-      -o PreferredAuthentications=publickey -o BatchMode=yes -o StrictHostKeyChecking=no \
+      -o SecurityKeyProvider=$SK_PROVIDER -o PreferredAuthentications=publickey -o BatchMode=yes \
+      -o StrictHostKeyChecking=no \
       -o UserKnownHostsFile=/dev/null -o ConnectTimeout=25 \
       '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$3' < /dev/null" 2>&1
 }
@@ -2485,6 +2487,7 @@ path \"$VAULT_UNTRUSTED_MOUNT/sign/users\" { capabilities = [\"update\"] }")" >/
   user_token="$(vault_call "" POST "auth/userpass/login/$CLIENT_IDENTITY" "$(json password "$password")" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["auth"]["client_token"])')" \
     || die "the user could not log in to Vault"
+  VAULT_USER_TOKEN="$user_token"
 
   rm -f "$D/user_key" "$D/user_key.pub"; ssh-keygen -t ed25519 -N '' -f "$D/user_key" -q
   vault_sign_user_key "$user_token" "$VAULT_USER_MOUNT" "$D/user_key.pub" "$D/user_key-cert.pub"
@@ -2554,6 +2557,58 @@ for ca in json.load(sys.stdin).get("items") or []:
   [[ "$after" -gt "$before" ]] \
     || die "the untrusted certificate was refused, but gateway.log does not show the Control Plane declining it"
   ok "user certificate: refused before the user-facing CA moved onto Vault; after it, a key the user signed in Vault logged in as $CLIENT_IDENTITY (key id userpass-$CLIENT_IDENTITY) with no pin; a certificate from another mount on the same Vault was refused"
+}
+
+# ── FR-AUTH-5: FIDO2 user certificates. The user signs a security-key public key of each
+# type in Vault - an ecdsa-sk and an ed25519-sk key on the software authenticator, touch
+# required as a FIDO2 key is by default - and logs in with the certificate alone. The client
+# must produce a FIDO assertion for the certificate's key, which the Gateway verifies; the
+# CP resolves the certificate through the Vault-backed user CA (assert_vault_user_cert_login
+# moved it there) to the identity it maps from the key id.
+assert_sk_user_cert_login() {
+  log "FIDO2 user certificate: security keys the user signed in Vault log in through the Vault-backed user CA"
+  local D="$WORKDIR/fido2" type key listing marker before after resolved_before out rc
+  mkdir -p "$D"
+  [[ -n "$VAULT_USER_TOKEN" ]] || die "no Vault user token: the user-certificate leg must run first"
+  for type in ecdsa-sk ed25519-sk; do
+    key="$D/user-$type"
+    enrol_security_key "$type" "$key"
+    vault_sign_user_key "$VAULT_USER_TOKEN" "$VAULT_USER_MOUNT" "$key.pub" "$key-cert.pub"
+    listing="$(ssh-keygen -Lf "$key-cert.pub")"
+    grep -q "Type: sk-[a-z0-9-]*-cert-v01@openssh.com user certificate" <<<"$listing" \
+      || die "Vault did not return a security-key certificate for the $type key:\n$listing"
+
+    marker="SK_USERCERT_${type//-/_}_$$"
+    mint_admin_token
+    resolved_before="$(usercert_resolutions "$CLIENT_IDENTITY")"
+    before="$(gateway_log_plain | grep 'method=UserCert' | grep -c "identity=$CLIENT_IDENTITY" || true)"
+    out="$(user_cert_attempt "$key" "$key-cert.pub" "echo $marker")" \
+      || die "a login with the $type user certificate failed:\n$out\n--- gateway.log ---\n$(tail -20 "$WORKDIR/gateway.log")"
+    grep -q "$marker" <<<"$out" || die "the $type certificate session did not run the command: $out"
+    after="$(gateway_log_plain | grep 'method=UserCert' | grep -c "identity=$CLIENT_IDENTITY" || true)"
+    [[ "$after" -gt "$before" ]] \
+      || die "the $type session ran, but gateway.log records no UserCert authentication as $CLIENT_IDENTITY"
+    [[ "$(usercert_resolutions "$CLIENT_IDENTITY")" -gt "$resolved_before" ]] \
+      || die "the CP recorded no successful usercert.resolve for the $type certificate"
+  done
+
+  # Without a touch: a key enrolled with no-touch-required signs without the user-presence
+  # flag. Its certificate grants no no-touch-required extension, and the Gateway refuses such
+  # a signature on every security-key path, as sshd does by default, before asking the CP.
+  key="$D/user-ecdsa-sk-no-touch"
+  enrol_security_key ecdsa-sk "$key" -O no-touch-required
+  vault_sign_user_key "$VAULT_USER_TOKEN" "$VAULT_USER_MOUNT" "$key.pub" "$key-cert.pub"
+  resolved_before="$(usercert_resolutions "$CLIENT_IDENTITY")"
+  before="$(gateway_log_plain | grep -c 'sk_user_presence_missing' || true)"
+  rc=0; out="$(user_cert_attempt "$key" "$key-cert.pub" 'echo SK_NO_TOUCH_SHOULD_NOT_RUN' 30)" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q SK_NO_TOUCH_SHOULD_NOT_RUN <<<"$out" \
+    || die "a certificate for a security key that signed without a touch logged in: $out"
+  after="$(gateway_log_plain | grep -c 'sk_user_presence_missing' || true)"
+  [[ "$after" -gt "$before" ]] \
+    || die "the no-touch certificate was refused, but gateway.log does not show the missing user presence"
+  [[ "$(usercert_resolutions "$CLIENT_IDENTITY")" == "$resolved_before" ]] \
+    || die "the CP resolved a certificate whose signature asserted no user presence"
+  ok "FIDO2 user certificate: an ecdsa-sk and an ed25519-sk key, each signed by the user in Vault, logged in as $CLIENT_IDENTITY with the certificate and a FIDO assertion; a no-touch key's certificate was refused by the Gateway for missing user presence"
 }
 
 # ── The IdP-groups leg: SSH authorization by the Control Plane's own group snapshot ──
@@ -2990,6 +3045,93 @@ assert_groups_device_flow_allow() {
   await_decision "$alice" "$since" success fresh
   assert_group_snapshot "$alice" device_flow fresh sre
   ok "groups 1/6: the device-flow sign-in captured alice's groups [sre] (source device_flow) and the login ran ${GROUPS_DEVICE_ALLOW_SECS}s after approval, decided on fresh membership"
+}
+
+# device_flow_ssh with the security key $1 offered first: the client signs with it (the
+# Gateway finds no pin for it), then answers the passcode prompt with nothing, which starts
+# the device flow. Runs $2 on the node; output to $3; container name $4. Sets DEVICE_PID.
+sk_device_flow_ssh() {
+  local key="$1" cmd="$2" out="$3" name="$4"
+  CLIENT_CONTAINERS+=("$name")
+  docker run --rm --network host --name "$name" -v "$key:/mnt/k:ro" --entrypoint sh "$CLIENT_IMAGE" -c "
+    cp /mnt/k /root/k && chmod 600 /root/k && \
+    printf '#!/bin/sh\necho\n' > /askpass.sh && chmod 755 /askpass.sh && \
+    SSH_ASKPASS=/askpass.sh SSH_ASKPASS_REQUIRE=force timeout 120 \
+      ssh -p $FS_GW_SSH_PORT -i /root/k -o SecurityKeyProvider=$SK_PROVIDER -o IdentitiesOnly=yes \
+        -o PreferredAuthentications=publickey,keyboard-interactive \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=25 \
+        '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$cmd' < /dev/null" > "$out" 2>&1 &
+  DEVICE_PID=$!
+}
+
+# ── FR-AUTH-10 with a FIDO2 key: alice offers an ecdsa-sk key nobody pinned, then signs in
+# through the device flow. The key's FIDO assertion verified before the flow started, so the
+# Control Plane pins that proven key on the ALLOW. Her next connection authenticates with the
+# security key alone: no prompt, no browser. Once the pin is revoked, the key alone is
+# refused again and a login offering it falls back to the device flow (never approved here;
+# its client is stopped once the code shows).
+#
+# Run for a touch-only key, the usual FIDO2 setup, and for one enrolled with
+# verify-required. Neither is a break-glass credential: a touch-only key stays an auto-pin
+# candidate even though break-glass is enabled, and the Control Plane is what refuses to pin
+# a key registered for break-glass.
+sk_auto_pin_after_device_flow() {
+  local variant="$1" D="$WORKDIR/groups" alice key fp rc out pins pin_id origin before after enrol=()
+  alice="$(groups_identity alice)"
+  key="$D/alice-ecdsa-sk-$variant"
+  [[ "$variant" == verify-required ]] && enrol=(-O verify-required)
+  enrol_security_key ecdsa-sk "$key" "${enrol[@]}"
+  fp="$(ssh-keygen -lf "$key.pub" | awk '{print $2}')"
+  mint_admin_token
+
+  rc=0; out="$(sk_key_attempt "$key" "echo SK_AUTOPIN_BEFORE")" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q SK_AUTOPIN_BEFORE <<<"$out" \
+    || die "a $variant security key nobody pinned authenticated on its own: $out"
+
+  sk_device_flow_ssh "$key" "echo SK_AUTOPIN_DEVICE_$$" "$D/device-alice-sk-$variant.out" \
+    "sl-fs-groups-device-alice-sk-$variant-$$"
+  await_device_code "$D/device-alice-sk-$variant.out"
+  browser_approve alice "$DEVICE_CODE"
+  await_device_login_end 60 "$D/device-alice-sk-$variant.out"
+  [[ $DEVICE_RC -eq 0 ]] && grep -q "SK_AUTOPIN_DEVICE_$$" "$D/device-alice-sk-$variant.out" \
+    || die "alice's device-flow login with her $variant security key offered did not run its command (rc=$DEVICE_RC): $(cat "$D/device-alice-sk-$variant.out")\n$(groups_diagnostics)"
+
+  pins="$(api_ok GET "/v1/pins?identity=$alice")"
+  read -r pin_id origin < <(python3 -c '
+import json, sys
+pins = json.loads(sys.argv[1])["pins"]
+match = [p for p in pins if p["fingerprint"] == sys.argv[2]]
+print(match[0]["id"], match[0].get("origin", "")) if len(match) == 1 else print("", "")' "$pins" "$fp")
+  [[ -n "$pin_id" ]] \
+    || die "the device-flow login created no pin for alice's $variant security key $fp: $pins\n$(groups_diagnostics)"
+  [[ "$origin" == auto ]] || die "alice's $variant security-key pin is not an auto pin (origin=$origin): $pins"
+
+  before="$(gateway_log_plain | grep 'method=Pin' | grep -c "identity=$alice" || true)"
+  out="$(sk_key_attempt "$key" "echo SK_AUTOPIN_SILENT_$$")" \
+    || die "the reconnect with alice's auto-pinned $variant security key was not silent:\n$out\n$(groups_diagnostics)"
+  grep -q "SK_AUTOPIN_SILENT_$$" <<<"$out" || die "the silent $variant security-key reconnect did not run the command: $out"
+  after="$(gateway_log_plain | grep 'method=Pin' | grep -c "identity=$alice" || true)"
+  [[ "$after" -gt "$before" ]] \
+    || die "the $variant reconnect ran, but gateway.log records no Pin authentication as $alice"
+
+  api_ok DELETE "/v1/pins/$pin_id" >/dev/null
+  rc=0; out="$(sk_key_attempt "$key" "echo SK_AUTOPIN_REVOKED")" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q SK_AUTOPIN_REVOKED <<<"$out" \
+    || die "a revoked auto pin still let alice's $variant security key in: $out"
+  sk_device_flow_ssh "$key" "echo SK_AUTOPIN_REVOKED_SHOULD_NOT_RUN" "$D/device-alice-sk-$variant-revoked.out" \
+    "sl-fs-groups-device-alice-sk-$variant-revoked-$$"
+  await_device_code "$D/device-alice-sk-$variant-revoked.out"
+  docker rm -f "sl-fs-groups-device-alice-sk-$variant-revoked-$$" >/dev/null 2>&1 || true
+  wait "$DEVICE_PID" 2>/dev/null || true
+  ! grep -q SK_AUTOPIN_REVOKED_SHOULD_NOT_RUN "$D/device-alice-sk-$variant-revoked.out" \
+    || die "an unapproved device flow ran a command: $(cat "$D/device-alice-sk-$variant-revoked.out")"
+  ok "FIDO2 auto-pin ($variant): alice's ecdsa-sk key ($fp), proven before her device-flow sign-in, was pinned (origin auto) and her next connection authenticated with the key alone; once the pin was revoked the key alone was refused and a login offering it fell back to the device flow"
+}
+
+assert_sk_auto_pin_after_device_flow() {
+  log "FIDO2 auto-pin: alice proves an ecdsa-sk key, signs in through the device flow, and reconnects with the key alone"
+  sk_auto_pin_after_device_flow touch
+  sk_auto_pin_after_device_flow verify-required
 }
 
 assert_groups_device_flow_deny() {
@@ -3649,6 +3791,10 @@ $(printf '\033[32m========================================================\033[0
                   logged in as $CLIENT_IDENTITY; refused before the move and from another mount
   Auto-pin      : an OTP login pinned the proven key; silent reconnect; lock denied it; revoke ended it;
                   a later login pinned it again as a new pin, never the revoked one
+  FIDO2 cert    : ecdsa-sk and ed25519-sk keys signed in Vault logged in with a FIDO assertion
+  FIDO2 pin     : a touch-only and a verify-required ecdsa-sk key, each proven before a
+                  device-flow sign-in, were auto-pinned; the next connection authenticated
+                  with the key alone; after a revoke the key fell back to the device flow
   Recording     : exported over REST and opened with the offline customer private key
   IdP groups    : membership from the CP's own snapshot of an OIDC double's tokens: a
                   device-flow sign-in let alice in (${GROUPS_DEVICE_ALLOW_SECS}s after approval) and
@@ -4321,9 +4467,11 @@ main() {
   assert_otp_login
   assert_vault_user_cert_login
   assert_auto_pin
+  assert_sk_user_cert_login
 
   start_groups_leg
   assert_groups_device_flow_allow
+  assert_sk_auto_pin_after_device_flow
   assert_groups_device_flow_deny
   assert_groups_bearer_capture
   assert_groups_lock_precision
