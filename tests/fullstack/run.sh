@@ -2507,7 +2507,7 @@ start_agent_node() {
   ok "agent node up ($NODE_NAME; sshd in-container only, host key $NODE_HOSTKEY_FP)"
 }
 
-agent_log() { docker exec "$AGENT_NODE_CONTAINER" cat /agent/agent.log 2>/dev/null || true; }
+agent_log() { container_agent_log "$AGENT_NODE_CONTAINER"; }
 
 node_view() {
   # NODES_BODY is kept for the failure path. A helper that answers "" for BOTH "the API
@@ -2733,7 +2733,11 @@ start_joined_node() {
   docker start "$container" >/dev/null
 }
 
-container_agent_log() { docker exec "$1" cat /agent/agent.log 2>/dev/null || true; }
+# The Agent styles its log fields with ANSI escapes even into a file, so `generation=3` is
+# not literal text until they are stripped.
+container_agent_log() {
+  { docker exec "$1" cat /agent/agent.log 2>/dev/null || true; } | sed 's/\x1b\[[0-9;]*m//g'
+}
 
 # The agent's exit status, once it has exited; empty while it runs.
 container_agent_exit() { docker exec "$1" cat /agent/agent.exit 2>/dev/null || true; }
