@@ -95,7 +95,8 @@ pub(crate) struct InnerLegConfig {
     pub handshake_timeout: Duration,
     pub window_size: u32,
     pub max_packet_size: u32,
-    pub idle_timeout: Duration,
+    /// `None`: no idle bound applies to this session.
+    pub idle_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +154,7 @@ impl InnerClient {
         let config = Arc::new(client::Config {
             window_size: cfg.window_size,
             maximum_packet_size: cfg.max_packet_size,
-            inactivity_timeout: Some(cfg.idle_timeout),
+            inactivity_timeout: cfg.idle_timeout,
             keepalive_interval: None,
             ..Default::default()
         });

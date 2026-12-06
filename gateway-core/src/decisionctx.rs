@@ -84,7 +84,19 @@ pub fn verify_decision_context(
         return Err(VerifyError::NotCodeSigner);
     }
 
-    let verifying_key = VerifyingKey::from_public_key_der(leaf.public_key().raw)
+    verify_signed_context(leaf.public_key().raw, signed_context, signature)
+}
+
+/// The signature check proper, once the signer's key is trusted: ECDSA P-256/SHA-256 (ASN.1
+/// DER) over `DOMAIN_PREFIX || signed_context`, checked over the bytes exactly as transmitted,
+/// and only then decoded. Never re-encode a decoded context to verify it: a field a newer CP
+/// added would be dropped, and a validly signed context would fail (authz.proto).
+pub fn verify_signed_context(
+    signer_public_key_spki_der: &[u8],
+    signed_context: &[u8],
+    signature: &[u8],
+) -> Result<DecisionContext, VerifyError> {
+    let verifying_key = VerifyingKey::from_public_key_der(signer_public_key_spki_der)
         .map_err(|_| VerifyError::BadSignerKey)?;
     let sig = Signature::from_der(signature).map_err(|_| VerifyError::BadSignature)?;
     let mut msg = Vec::with_capacity(DOMAIN_PREFIX.len() + signed_context.len());

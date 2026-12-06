@@ -387,3 +387,63 @@ async fn a_jit_session_ends_at_its_approved_window_under_the_default_knobs() -> 
     drop(node);
     Ok(())
 }
+
+/// FR-SESS-3: the session deadline is a hard end, whatever the mid-session-expiry mode. A
+/// `run_to_ttl` session that outlives its grant on purpose still ends at the deadline, and a
+/// `grace_then_kill` session ends there with no grace, even with its grant an hour away.
+#[tokio::test]
+async fn a_session_ends_at_its_deadline_under_every_expiry_mode() -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let pin = gen_key();
+    let host_key = gen_key();
+    cp.register_pin(&pin.fingerprint, "alice", &["deploy"]);
+    cp.allow("alice", NODE_ID, "deploy");
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    let (_l, cert_wire) = cp.sign_host_cert(&host_key.public_wire, &[NODE_ID], 3600);
+    let trust = cp.host_ca_verification(cert_wire, &[NODE_ID]);
+    cp.set_node_connection(NODE_ID, &format!("127.0.0.1:{node_port}"), trust);
+    let client = client_container(&pin).await;
+
+    const MAX: i64 = 10;
+    for (mode, grace) in [
+        (MidSessionExpiryMode::RunToTtl, 0),
+        (MidSessionExpiryMode::GraceThenKill, 60),
+    ] {
+        let (gw, sd, _live) = start_gateway(&cp, Arc::new(gw_config(mode, grace))).await;
+        // The grant is far away; only the deadline can end this session.
+        cp.set_grant_expiry(now_epoch() + 3600);
+        cp.set_max_session_secs(MAX);
+        let started = Instant::now();
+        let (code, stdout, _stderr) = ssh_run(
+            &client,
+            gw,
+            "sh -c 'for _ in $(seq 60); do echo UP; sleep 1; done; echo DONE_DEADLINE'",
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_ne!(
+            code,
+            Some(0),
+            "{mode:?}: the deadline tears the session down"
+        );
+        assert!(
+            stdout.contains("UP"),
+            "{mode:?}: a LIVE teardown, after the shell ran; stdout={stdout:?}"
+        );
+        assert!(
+            !stdout.contains("DONE_DEADLINE"),
+            "{mode:?}: the session must not outlive its deadline; stdout={stdout:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(25),
+            "{mode:?}: ended at the ~{MAX}s deadline, with no grace and no grant wait; elapsed={elapsed:?}"
+        );
+        cp.set_max_session_secs(0);
+        drop(sd);
+    }
+
+    drop(client);
+    drop(node);
+    Ok(())
+}

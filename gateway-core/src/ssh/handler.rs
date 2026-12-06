@@ -161,6 +161,10 @@ pub struct SshHandler {
     live_guard: Option<SessionGuard>,
     session_control: Option<SessionControl>,
     expiry_task: Option<tokio::task::JoinHandle<()>>,
+    /// The session's hard end (`DecisionContext.session_deadline_epoch_seconds`), the earliest
+    /// one any verified context carried; 0 until one does.
+    session_deadline: i64,
+    deadline_task: Option<tokio::task::JoinHandle<()>>,
     activity: Arc<AtomicU64>,
     idle_task: Option<tokio::task::JoinHandle<()>>,
     lease_task: Option<tokio::task::JoinHandle<()>>,
@@ -247,6 +251,8 @@ impl SshHandler {
             live_guard: None,
             session_control: None,
             expiry_task: None,
+            session_deadline: 0,
+            deadline_task: None,
             activity: Arc::new(AtomicU64::new(0)),
             idle_task: None,
             lease_task: None,
@@ -737,6 +743,7 @@ impl SshHandler {
                             self.grant_expiry
                                 .store(fresh.context.grant_expiry_epoch_seconds, Ordering::SeqCst);
                             self.arm_expiry(fresh.context.grant_expiry_epoch_seconds);
+                            self.arm_deadline(fresh.context.session_deadline_epoch_seconds);
                             self.arm_idle(fresh.context.idle_timeout_seconds);
                         }
                         // A narrowed capability set must also retighten an already-bound
@@ -802,6 +809,7 @@ impl SshHandler {
         self.grant_expiry
             .store(authz.context.grant_expiry_epoch_seconds, Ordering::SeqCst);
         self.arm_expiry(authz.context.grant_expiry_epoch_seconds);
+        self.arm_deadline(authz.context.session_deadline_epoch_seconds);
         self.arm_idle(authz.context.idle_timeout_seconds);
         self.arm_lease_keeper(authz);
     }
@@ -1010,6 +1018,33 @@ impl SshHandler {
         self.expiry_task = Some(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             tracing::info!(session_id = %session_id, outcome = "grant_expired", "mid-session grant expiry: tearing session down");
+            control.terminate_with(SessionEndReason::Expired);
+        }));
+    }
+
+    /// The hard end of the session. Unlike `grant_expiry`, it does not depend on the
+    /// mid-session-expiry mode: `run_to_ttl` included, the session ends at the deadline, with
+    /// no grace. A later context can bring the deadline forward but never push it back.
+    fn arm_deadline(&mut self, context_deadline: i64) {
+        let deadline = earliest_deadline(self.session_deadline, context_deadline);
+        if deadline == self.session_deadline && self.deadline_task.is_some() {
+            return;
+        }
+        self.session_deadline = deadline;
+        if deadline == 0 {
+            return;
+        }
+        if let Some(task) = self.deadline_task.take() {
+            task.abort();
+        }
+        let Some(control) = self.session_control.clone() else {
+            return;
+        };
+        let wait = (deadline - now_epoch_secs()).max(0) as u64;
+        let session_id = self.session_id.clone();
+        self.deadline_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            tracing::info!(session_id = %session_id, outcome = "session_deadline", "maximum session duration reached: tearing session down");
             control.terminate_with(SessionEndReason::Expired);
         }));
     }
@@ -1362,13 +1397,17 @@ impl SshHandler {
         // idle plus a small slack so the watchdog - which attributes IDLE_TIMEOUT and runs the
         // clean teardown - is ALWAYS the enforcer. Clamping the backstop to exactly `static`
         // let russh race the watchdog and report CLOSED.
-        let idle = effective_idle_secs(inner.max_session_idle_secs, context_idle_secs)
-            .saturating_add(IDLE_BACKSTOP_SLACK_SECS);
+        let idle = match effective_idle_secs(inner.max_session_idle_secs, context_idle_secs) {
+            0 => None,
+            idle => Some(Duration::from_secs(
+                idle.saturating_add(IDLE_BACKSTOP_SLACK_SECS),
+            )),
+        };
         InnerLegConfig {
             handshake_timeout: Duration::from_secs(inner.handshake_timeout_secs),
             window_size: inner.window_bytes,
             max_packet_size: inner.max_packet_bytes,
-            idle_timeout: Duration::from_secs(idle),
+            idle_timeout: idle,
         }
     }
 
@@ -1401,6 +1440,9 @@ impl Drop for SshHandler {
         }
         self.local_forward_pumps.abort_all();
         if let Some(task) = self.expiry_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.deadline_task.take() {
             task.abort();
         }
         if let Some(task) = self.idle_task.take() {
@@ -2125,11 +2167,24 @@ pub(crate) fn grant_is_expired(now_epoch: i64, grant_expiry: i64, skew_secs: i64
     grant_expiry != 0 && now_epoch.saturating_add(skew_secs) >= grant_expiry
 }
 
+/// The idle bound a session gets. The context's per-identity value tightens the static bound
+/// and never loosens it; a static bound of 0 sets no Gateway-side bound and defers to the
+/// context's value; 0 from both means no idle bound.
 fn effective_idle_secs(static_secs: u64, context_secs: i64) -> u64 {
-    if context_secs > 0 {
-        static_secs.min(context_secs as u64)
-    } else {
-        static_secs
+    match (static_secs, u64::try_from(context_secs).unwrap_or(0)) {
+        (0, context) => context,
+        (static_secs, 0) => static_secs,
+        (static_secs, context) => static_secs.min(context),
+    }
+}
+
+/// The session deadline after a newly verified context: the earliest non-zero deadline seen.
+/// 0 (or a negative value) from a context carries no deadline and leaves the current one.
+fn earliest_deadline(current: i64, from_context: i64) -> i64 {
+    match (current, from_context) {
+        (_, d) if d <= 0 => current,
+        (0, d) => d,
+        (c, d) => c.min(d),
     }
 }
 
@@ -2332,8 +2387,40 @@ mod tests {
         );
         assert_eq!(
             effective_idle_secs(0, 300),
+            300,
+            "a zero static bound sets no Gateway bound and defers to the context"
+        );
+        assert_eq!(effective_idle_secs(0, 0), 0, "no bound from either side");
+        assert_eq!(
+            effective_idle_secs(0, -5),
             0,
-            "a zero static bound is never loosened by a context"
+            "negative context, no static bound"
+        );
+    }
+
+    #[test]
+    fn the_session_deadline_only_ever_moves_earlier() {
+        assert_eq!(earliest_deadline(0, 0), 0, "no deadline yet");
+        assert_eq!(earliest_deadline(0, 1_000), 1_000, "the first deadline");
+        assert_eq!(
+            earliest_deadline(1_000, 2_000),
+            1_000,
+            "a later context cannot push the end back"
+        );
+        assert_eq!(
+            earliest_deadline(1_000, 500),
+            500,
+            "it can bring it forward"
+        );
+        assert_eq!(
+            earliest_deadline(1_000, 0),
+            1_000,
+            "a context without a deadline leaves the current one"
+        );
+        assert_eq!(
+            earliest_deadline(1_000, -1),
+            1_000,
+            "nor does a negative one"
         );
     }
 

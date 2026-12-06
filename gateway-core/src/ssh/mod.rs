@@ -302,7 +302,7 @@ pub async fn bind(
         server_id: SshId::Standard("SSH-2.0-SessionLayer_Gateway".into()),
         methods,
         keys: vec![host_key],
-        inactivity_timeout: Some(Duration::from_secs(config.inner.max_session_idle_secs)),
+        inactivity_timeout: static_idle_timeout(config.inner.max_session_idle_secs),
         auth_rejection_time: Duration::from_secs(1),
         ..Default::default()
     };
@@ -331,6 +331,13 @@ pub async fn bind(
         local_addr,
         inner,
     })
+}
+
+/// The transport-level inactivity bound of an outer connection: the static idle bound, or none
+/// when it is 0 (no Gateway-side bound; the per-identity value from the Control Plane is
+/// enforced per session by the handler's idle watchdog).
+pub(crate) fn static_idle_timeout(max_session_idle_secs: u64) -> Option<Duration> {
+    (max_session_idle_secs != 0).then(|| Duration::from_secs(max_session_idle_secs))
 }
 
 fn validate_config(config: &SshServerConfig) -> Result<(), SshServerError> {
@@ -371,7 +378,11 @@ fn validate_config(config: &SshServerConfig) -> Result<(), SshServerError> {
             df.heartbeat_interval_secs, config.login_grace_secs
         )));
     }
-    if config.inner.max_session_idle_secs < config.login_grace_secs {
+    // 0 sets no Gateway-side idle bound (the Control Plane's per-identity value applies), so
+    // only a non-zero bound has to leave room for the login grace.
+    if config.inner.max_session_idle_secs != 0
+        && config.inner.max_session_idle_secs < config.login_grace_secs
+    {
         return Err(SshServerError::Config(format!(
             "inner.max_session_idle_secs ({}) must be >= login_grace_secs ({})",
             config.inner.max_session_idle_secs, config.login_grace_secs
@@ -640,6 +651,30 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn a_zero_static_idle_bound_defers_to_the_control_plane() {
+        use crate::config::SshServerConfig;
+        let mut zero = SshServerConfig::default();
+        zero.inner.max_session_idle_secs = 0;
+        assert!(
+            validate_config(&zero).is_ok(),
+            "0 is a valid setting, not a bound shorter than the login grace"
+        );
+        assert_eq!(
+            static_idle_timeout(0),
+            None,
+            "no transport-level idle bound"
+        );
+        assert_eq!(static_idle_timeout(900), Some(Duration::from_secs(900)));
+
+        let mut short = SshServerConfig::default();
+        short.inner.max_session_idle_secs = short.login_grace_secs - 1;
+        assert!(matches!(
+            validate_config(&short),
+            Err(SshServerError::Config(_))
+        ));
     }
 
     #[test]

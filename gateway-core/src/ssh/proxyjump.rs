@@ -163,7 +163,7 @@ pub async fn serve_inner_hop<S>(
         methods,
         keys: vec![pj.host_key.clone()],
         host_certificates: vec![cert],
-        inactivity_timeout: Some(Duration::from_secs(deps.config.inner.max_session_idle_secs)),
+        inactivity_timeout: super::static_idle_timeout(deps.config.inner.max_session_idle_secs),
         auth_rejection_time: Duration::from_secs(1),
         ..Default::default()
     });
