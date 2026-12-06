@@ -838,6 +838,10 @@ for role in json.load(sys.stdin).get("items") or []:
         print(role["id"])
         break' platform-admin)"
   [[ -n "$role_id" ]] || die "the bootstrap claim created no platform-admin role: $roles"
+  # A service account's principal is sa:<name>, never its bare name, so no account can be
+  # named into a person's bindings. The bare-name binding serves a Control Plane built
+  # before that namespace existed and names no principal on one built after it.
+  api_ok POST /v1/role-bindings "$(json roleId "$role_id" subjectKind user subject "sa:$ADMIN_ID")" >/dev/null
   api_ok POST /v1/role-bindings "$(json roleId "$role_id" subjectKind user subject "$ADMIN_ID")" >/dev/null
 
   mint_admin_token
