@@ -576,6 +576,22 @@ EOF
   ok "Dashboard serves its bundle, /config.js and a CSP naming the configured endpoints"
 }
 
+# The charts' policies are only worth having installed if something enforces them.
+# From a pod no policy selects, the Control Plane's REST port (open to every peer)
+# must answer and its gRPC port (Gateways, Agents and node ranges only) must not:
+# a dropped connect times out, where an unenforced policy would let the TLS
+# handshake start.
+assert_network_policy_enforced() {
+  local pod rc=0
+  pod="$(pod_of seaweedfs)"
+  k exec "$pod" -- curl -s -o /dev/null --max-time 10 "http://controlplane.$NS.svc:8080/v1/healthz" \
+    || die "a pod could not reach the Control Plane REST port, which the chart leaves open"
+  k exec "$pod" -- curl -sk -o /dev/null --connect-timeout 5 "https://controlplane.$NS.svc:9443/" || rc=$?
+  [[ $rc -eq 28 ]] \
+    || die "a pod outside the Control Plane's gRPC ingress rule reached port 9443 (curl exit $rc); NetworkPolicy is not enforced"
+  ok "NetworkPolicy enforced: the Control Plane's gRPC port drops a pod its policy does not name"
+}
+
 # ── sessions and recordings ───────────────────────────────────────────────────
 run_session() {
   local label="$1" marker out
@@ -671,6 +687,9 @@ restart_both_pods() {
   [[ -n "$ids_before" && "$ids_after" == "$ids_before" ]] \
     || die "the Gateway's Control Plane record changed across the restart: before '$ids_before', after '$ids_after'"
   GW_RESTARTS_AFTER_DELETE="$(k get pod "$gw_new" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+  # The old pod drains while its replacement starts, and holds the data-dir lock
+  # until it exits, so the replacement can fail its first starts. Kept as evidence.
+  k logs "$gw_new" --previous > "$WORKDIR/gateway-replacement-previous.log" 2>&1 || true
   await_node_health healthy
   [[ "$NODE_OWNER" == "$GW_NAME" ]] || die "after the restart the node is owned by '$NODE_OWNER', not '$GW_NAME'"
   ok "both pods replaced ($gw_new, $agent_new); both loaded their persisted identities; node healthy again"
@@ -734,6 +753,7 @@ main() {
   start_node_sshd
   install_agent
   install_dashboard
+  assert_network_policy_enforced
   anchor_and_await_healthy_node
 
   run_session "first install"

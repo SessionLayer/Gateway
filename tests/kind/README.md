@@ -30,15 +30,17 @@ version and SHA-256 in the workflow, and the kind node image by digest.
    Agent chart (token join, hostPath identity created with the `install -d` step
    from its NOTES), and the Dashboard chart, whose index, `/config.js` and CSP are
    checked.
-6. The node is anchored over REST and must read healthy, owned by the Gateway.
-7. Session 1: the runner's `ssh` through the Gateway NodePort and the Agent to the
+6. NetworkPolicy must be enforced: from a pod no policy selects, the Control
+   Plane's REST port answers and its gRPC port drops the connection.
+7. The node is anchored over REST and must read healthy, owned by the Gateway.
+8. Session 1: the runner's `ssh` through the Gateway NodePort and the Agent to the
    node. Its recording must be finalized in compliance mode and come back from the
    store over HTTPS, sealed.
-8. Both the Gateway pod and the Agent pod are deleted. Their tokens are spent, so
+9. Both the Gateway pod and the Agent pod are deleted. Their tokens are spent, so
    the replacements must load the identity from their volumes (the Gateway PVC,
    the Agent hostPath); both logs are checked for that, and the Gateway's Control
    Plane record must be unchanged. Session 2 and its recording.
-9. The Gateway Deployment is rolled. The identity store's exclusive lock means only
+10. The Gateway Deployment is rolled. The identity store's exclusive lock means only
    `strategy: Recreate` can finish that rollout. Session 3 and its recording.
 
 ## Running it locally
