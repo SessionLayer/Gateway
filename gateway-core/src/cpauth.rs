@@ -102,13 +102,19 @@ impl CpChannelFactory {
         }
     }
 
-    async fn connect(&self) -> Result<Channel, MtlsError> {
+    /// The channel, and the client certificate it presents.
+    async fn connect(&self) -> Result<(Channel, Vec<u8>), MtlsError> {
         let snap = self.rx.borrow().clone();
-        mtls::connect_mtls(&self.params, &snap.ca_chain_der, &snap.identity).await
+        let channel = mtls::connect_mtls(&self.params, &snap.ca_chain_der, &snap.identity).await?;
+        Ok((channel, snap.identity.cert_pem))
+    }
+
+    fn is_current(&self, cert_pem: &[u8]) -> bool {
+        self.rx.borrow().identity.cert_pem == cert_pem
     }
 
     pub async fn open_channel(&self) -> Result<Channel, MtlsError> {
-        self.connect().await
+        self.connect().await.map(|(channel, _)| channel)
     }
 
     pub fn current_ca_chain(&self) -> Vec<Vec<u8>> {
@@ -121,8 +127,17 @@ const BREAKER_COOLDOWN: Duration = Duration::from_secs(1);
 pub struct CpAuthClient {
     factory: Arc<CpChannelFactory>,
     rpc_timeout: Duration,
-    channel: Mutex<Option<Channel>>,
+    channel: Mutex<Option<CachedChannel>>,
     breaker: Mutex<Option<std::time::Instant>>,
+}
+
+/// A cached channel is only as good as the certificate it presents. The CP pins a Gateway to its
+/// current or previous certificate, so a channel kept across renewals is refused two renewals
+/// later - in-band, as a `gateway_not_authorized` deny on every Authorize, which no RPC error
+/// ever invalidates. The certificate is kept beside the channel so a renewal retires it.
+struct CachedChannel {
+    channel: Channel,
+    cert_pem: Vec<u8>,
 }
 
 impl CpAuthClient {
@@ -137,8 +152,16 @@ impl CpAuthClient {
 
     /// Connect without holding the channel lock to avoid serializing on a partitioned CP.
     async fn channel(&self) -> Result<Channel, CpError> {
-        if let Some(ch) = self.channel.lock().await.as_ref() {
-            return Ok(ch.clone());
+        {
+            let mut guard = self.channel.lock().await;
+            match guard.as_ref() {
+                Some(cached) if self.factory.is_current(&cached.cert_pem) => {
+                    return Ok(cached.channel.clone());
+                }
+                // The credential renewed since this channel was built.
+                Some(_) => *guard = None,
+                None => {}
+            }
         }
         if let Some(at) = *self.breaker.lock().await {
             if at.elapsed() < BREAKER_COOLDOWN {
@@ -146,14 +169,19 @@ impl CpAuthClient {
             }
         }
         match self.factory.connect().await {
-            Ok(ch) => {
+            Ok((ch, cert_pem)) => {
                 *self.breaker.lock().await = None;
                 let mut guard = self.channel.lock().await;
                 // Double-check: another task may have cached one meanwhile.
                 if let Some(existing) = guard.as_ref() {
-                    return Ok(existing.clone());
+                    if self.factory.is_current(&existing.cert_pem) {
+                        return Ok(existing.channel.clone());
+                    }
                 }
-                *guard = Some(ch.clone());
+                *guard = Some(CachedChannel {
+                    channel: ch.clone(),
+                    cert_pem,
+                });
                 Ok(ch)
             }
             Err(e) => {

@@ -1,5 +1,7 @@
 use crate::support::MockCp;
-use gateway_core::identity;
+use gateway_core::cpauth::{CpAuthClient, CpChannelFactory, CredentialSnapshot};
+use gateway_core::{identity, mtls};
+use std::sync::Arc;
 use std::time::Duration;
 
 const CT: Duration = Duration::from_secs(5);
@@ -384,4 +386,60 @@ async fn renew_ahead_loop_does_not_storm_when_the_cp_issues_an_already_expired_c
         "the loop must keep retrying (bounded), not exit"
     );
     loop_task.abort();
+}
+
+/// The CP pins a Gateway to its current or previous certificate. A `CpAuthClient` channel kept
+/// across renewals goes on presenting the enrolment certificate, which the CP stops accepting at
+/// the second renewal (about 32 h at the default TTL); from then on every Authorize is an
+/// in-band `gateway_not_authorized` deny. The first RPC after each renewal must present the
+/// certificate that renewal issued, wired the way the daemon wires it: a credential watch feeding
+/// the channel factory.
+#[tokio::test]
+async fn first_rpc_after_renewal_presents_the_new_certificate() {
+    let cp = MockCp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = identity::IdentityStore::open(dir.path()).unwrap();
+    let params = cp.channel_params(CT, RT);
+    let mut cred = identity::enroll(
+        &store,
+        &params,
+        &cp.bootstrap_anchors(),
+        &cp.mint_enrollment_token(),
+        "gw-renewing",
+    )
+    .await
+    .unwrap();
+
+    let snapshot = |c: &identity::Credential| CredentialSnapshot {
+        identity: c.identity.clone(),
+        ca_chain_der: c.ca_chain_der.clone(),
+    };
+    let leaf_der = |c: &identity::Credential| {
+        mtls::pem_certs_to_der(&c.identity.cert_pem)
+            .unwrap()
+            .remove(0)
+    };
+    let (cred_tx, cred_rx) = tokio::sync::watch::channel(snapshot(&cred));
+    let cpauth = CpAuthClient::new(
+        Arc::new(CpChannelFactory::from_watch(params.clone(), cred_rx)),
+        RT,
+    );
+    cp.register_pin("SHA256:renewal-pin", "alice", &["deploy"]);
+
+    for renewal in 0..3 {
+        if renewal > 0 {
+            cred = identity::renew(&store, &params, &cred).await.unwrap();
+            cred_tx.send(snapshot(&cred)).unwrap();
+        }
+        let resolved = cpauth
+            .resolve_pin("SHA256:renewal-pin", "198.51.100.7")
+            .await
+            .unwrap_or_else(|e| panic!("first RPC after renewal {renewal} failed: {e:?}"));
+        assert!(resolved.resolved);
+        assert_eq!(
+            cp.last_presented_client_cert(),
+            Some(leaf_der(&cred)),
+            "the first RPC after renewal {renewal} presented a superseded certificate"
+        );
+    }
 }

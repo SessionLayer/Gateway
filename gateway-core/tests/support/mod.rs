@@ -387,6 +387,8 @@ struct MockState {
     extend_window_secs: Mutex<i64>,
     extend_unavailable: Mutex<bool>,
     idle_timeout_secs: Mutex<i64>,
+    /// The client certificate the latest gateway-authenticated RPC presented.
+    last_presented_leaf: Mutex<Option<Vec<u8>>>,
 }
 
 struct LeaseRecord {
@@ -397,6 +399,7 @@ struct LeaseRecord {
 
 impl MockState {
     fn resolve_gateway_id(&self, presented_leaf: &[u8]) -> Result<String, Status> {
+        *self.last_presented_leaf.lock().unwrap() = Some(presented_leaf.to_vec());
         let gws = self.gateways.lock().unwrap();
         gws.iter()
             .find(|(_, rec)| rec.leaf_der == presented_leaf)
@@ -1924,6 +1927,7 @@ impl MockCpBuilder {
             extend_window_secs: Mutex::new(60),
             extend_unavailable: Mutex::new(false),
             idle_timeout_secs: Mutex::new(0),
+            last_presented_leaf: Mutex::new(None),
         });
 
         let tls = ServerTlsConfig::new()
@@ -2572,6 +2576,10 @@ impl MockCp {
         let principals: Vec<String> = principals.iter().map(|s| s.to_string()).collect();
         self.state
             .sign_user_cert(pubkey_openssh_line, identity, &principals, valid_secs)
+    }
+
+    pub fn last_presented_client_cert(&self) -> Option<Vec<u8>> {
+        self.state.last_presented_leaf.lock().unwrap().clone()
     }
 
     pub fn recorded_generation(&self, gateway_id: &str) -> Option<u64> {
