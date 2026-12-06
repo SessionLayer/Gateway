@@ -32,6 +32,7 @@ use crate::ssh::innerleg::{
 };
 use crate::ssh::locks::{LiveSessionRegistry, LockBindings, LockSet, SessionControl, SessionGuard};
 use crate::ssh::outcome::{SshOutcome, DEVICE_FLOW_TIMEOUT, SERVICE_UNAVAILABLE};
+use crate::ssh::preauth::PreAuthSlot;
 use crate::ssh::target::{parse_username, strip_dns_suffix, Target, TargetResolver};
 use crate::telemetry::metrics::{self, UnreachableReason};
 use crate::version;
@@ -41,9 +42,31 @@ pub struct ConnState {
     pub authenticated: AtomicBool,
     pub cp_unavailable: AtomicBool,
     pub methods_tried: Mutex<Vec<&'static str>>,
+    /// The client asked for the user-auth service, which it can only do once key exchange is
+    /// complete: from here the login grace applies instead of the handshake timeout.
+    pub key_exchanged: AtomicBool,
+    pub device_flow_started: AtomicBool,
+    pre_auth: Mutex<Option<PreAuthSlot>>,
 }
 
 impl ConnState {
+    pub fn with_pre_auth_slot(slot: PreAuthSlot) -> Self {
+        Self {
+            pre_auth: Mutex::new(Some(slot)),
+            ..Self::default()
+        }
+    }
+
+    /// Authenticated: the connection stops counting against the pre-auth caps.
+    fn mark_authenticated(&self) {
+        self.authenticated.store(true, Ordering::SeqCst);
+        drop(self.pre_auth.lock().unwrap().take());
+    }
+
+    pub fn holds_pre_auth_slot(&self) -> bool {
+        self.pre_auth.lock().unwrap().is_some()
+    }
+
     fn record_method(&self, m: &'static str) {
         let mut v = self.methods_tried.lock().unwrap();
         if !v.contains(&m) {
@@ -471,6 +494,7 @@ impl SshHandler {
                     sanitize(&resp.user_code)
                 );
                 tracing::info!(source_ip = %self.source_ip, session_id = %self.session_id, "device flow started; presenting verification URL + code");
+                self.conn.device_flow_started.store(true, Ordering::SeqCst);
                 self.ki = KiState::Device {
                     device_code: resp.device_code,
                     deadline,
@@ -1502,8 +1526,13 @@ impl Handler for SshHandler {
         Ok(self.ki_step(response).await)
     }
 
+    async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
+        self.conn.key_exchanged.store(true, Ordering::SeqCst);
+        Ok(None)
+    }
+
     async fn auth_succeeded(&mut self, _session: &mut Session) -> Result<(), Self::Error> {
-        self.conn.authenticated.store(true, Ordering::SeqCst);
+        self.conn.mark_authenticated();
         tracing::info!(outcome = "auth_succeeded", session_id = %self.session_id, source_ip = %self.source_ip, "outer-leg authentication succeeded");
         Ok(())
     }
