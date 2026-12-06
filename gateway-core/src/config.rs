@@ -234,6 +234,7 @@ pub struct SshServerConfig {
     pub inner: InnerLegServerConfig,
     pub recorder: RecorderConfig,
     pub reeval: ReevalConfig,
+    pub jit: JitConfig,
     pub break_glass: BreakGlassConfig,
     pub agent: AgentTransportConfig,
 }
@@ -268,6 +269,24 @@ impl Default for AgentTransportConfig {
     }
 }
 
+/// A JIT session is approved for a window, and the signed decision context marks it
+/// `ACCESS_MODEL_JIT`. Its grant expiry is the end of that window, so the default ends the
+/// session there (after `reeval.mid_session_grace_secs`) rather than letting it run on as a
+/// standing session does.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JitConfig {
+    pub mid_session_expiry: MidSessionExpiryMode,
+}
+
+impl Default for JitConfig {
+    fn default() -> Self {
+        Self {
+            mid_session_expiry: MidSessionExpiryMode::GraceThenKill,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BreakGlassConfig {
@@ -292,6 +311,8 @@ pub struct ReevalConfig {
     pub lock_expiry_skew_secs: i64,
     pub lock_feed_unhealthy_after_secs: u64,
     pub lock_feed_connect_timeout_secs: u64,
+    /// For standing access. JIT and break-glass sessions have their own (`jit`,
+    /// `break_glass`).
     pub mid_session_expiry: MidSessionExpiryMode,
     pub mid_session_grace_secs: u64,
 }
@@ -399,6 +420,7 @@ impl Default for SshServerConfig {
             inner: InnerLegServerConfig::default(),
             recorder: RecorderConfig::default(),
             reeval: ReevalConfig::default(),
+            jit: JitConfig::default(),
             break_glass: BreakGlassConfig::default(),
             agent: AgentTransportConfig::default(),
         }
@@ -699,6 +721,37 @@ mod tests {
             r#"{"ssh":{"node_dns_suffix":["ssh.corp"]}}"#
         )
         .is_err());
+    }
+
+    /// Each access model has its own mid-session expiry: standing runs to its TTL, while JIT
+    /// and break-glass end with their grant.
+    #[test]
+    fn mid_session_expiry_defaults_split_by_access_model() {
+        let ssh = SshServerConfig::default();
+        assert_eq!(
+            ssh.reeval.mid_session_expiry,
+            MidSessionExpiryMode::RunToTtl
+        );
+        assert_eq!(
+            ssh.jit.mid_session_expiry,
+            MidSessionExpiryMode::GraceThenKill
+        );
+        assert_eq!(
+            ssh.break_glass.mid_session_expiry,
+            MidSessionExpiryMode::GraceThenKill
+        );
+
+        let parsed: SshServerConfig =
+            serde_json::from_str(r#"{"jit":{"mid_session_expiry":"hard_kill"}}"#).unwrap();
+        assert_eq!(
+            parsed.jit.mid_session_expiry,
+            MidSessionExpiryMode::HardKill
+        );
+        assert_eq!(
+            parsed.reeval.mid_session_expiry,
+            MidSessionExpiryMode::RunToTtl
+        );
+        assert!(serde_json::from_str::<SshServerConfig>(r#"{"jit":{"grace_secs":5}}"#).is_err());
     }
 
     #[test]

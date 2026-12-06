@@ -310,3 +310,79 @@ async fn mid_session_expiry_modes_and_lock_override() -> anyhow::Result<()> {
     drop(node);
     Ok(())
 }
+
+/// Q-7: under the shipped knobs a JIT session ends with its approved window
+/// (`jit.mid_session_expiry` = grace_then_kill) while a standing session on the same Gateway
+/// runs past its grant expiry (`reeval.mid_session_expiry` = run_to_ttl). The model comes from
+/// the SIGNED decision context: the mock's unsigned copy says STANDING for the JIT session too.
+#[tokio::test]
+async fn a_jit_session_ends_at_its_approved_window_under_the_default_knobs() -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let pin = gen_key();
+    let host_key = gen_key();
+    cp.register_pin(&pin.fingerprint, "alice", &["deploy"]);
+    cp.allow("alice", NODE_ID, "deploy");
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    let (_l, cert_wire) = cp.sign_host_cert(&host_key.public_wire, &[NODE_ID], 3600);
+    let trust = cp.host_ca_verification(cert_wire, &[NODE_ID]);
+    cp.set_node_connection(NODE_ID, &format!("127.0.0.1:{node_port}"), trust);
+    let client = client_container(&pin).await;
+
+    let config = SshServerConfig {
+        reeval: ReevalConfig {
+            grant_expiry_skew_secs: 1,
+            mid_session_grace_secs: 2,
+            ..Default::default()
+        },
+        ..gw_config(MidSessionExpiryMode::RunToTtl, 0)
+    };
+    let defaults = SshServerConfig::default();
+    assert_eq!(
+        config.reeval.mid_session_expiry,
+        defaults.reeval.mid_session_expiry
+    );
+    assert_eq!(
+        config.jit.mid_session_expiry,
+        MidSessionExpiryMode::GraceThenKill
+    );
+    let (gw, sd, _live) = start_gateway(&cp, Arc::new(config)).await;
+    const WINDOW: i64 = 10;
+
+    // Standing: the same grant expiry does not end a live session.
+    cp.set_grant_expiry(now_epoch() + WINDOW);
+    let (code, stdout, stderr) =
+        ssh_run(&client, gw, "sh -c 'echo UP; sleep 16; echo DONE_STANDING'").await;
+    assert_eq!(code, Some(0), "standing runs to TTL; stderr={stderr}");
+    assert!(stdout.contains("DONE_STANDING"), "stdout={stdout:?}");
+
+    // JIT: the session ends at the window plus the 2 s grace.
+    cp.set_signed_access_model(Some(gateway_core::pb::AccessModel::Jit));
+    cp.set_grant_expiry(now_epoch() + WINDOW);
+    let started = Instant::now();
+    let (code, stdout, _stderr) =
+        ssh_run(&client, gw, "sh -c 'echo UP; sleep 60; echo DONE_JIT'").await;
+    let elapsed = started.elapsed();
+    assert_ne!(
+        code,
+        Some(0),
+        "a JIT session must be torn down at its window"
+    );
+    assert!(
+        stdout.contains("UP"),
+        "a LIVE teardown, not an open refusal; stdout={stdout:?}"
+    );
+    assert!(
+        !stdout.contains("DONE_JIT"),
+        "the JIT session must not outlive its window; stdout={stdout:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(8) && elapsed < Duration::from_secs(30),
+        "ends near the window end (~{WINDOW}s + 2s grace), not at the 60s sleep; elapsed={elapsed:?}"
+    );
+
+    drop(sd);
+    drop(client);
+    drop(node);
+    Ok(())
+}
