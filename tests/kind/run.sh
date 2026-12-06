@@ -82,6 +82,22 @@ collect_evidence() {
   log "evidence in $EVIDENCE_DIR"
 }
 
+# With KEEP_UP, what follow-on tooling (the release's red-team harness) needs to attach to
+# the cluster this run leaves up: names, addresses and the admin client credential. Mode
+# 0600, in the workdir the next run wipes. The port-forwards die with this run.
+write_state() {
+  local var
+  ( umask 077
+    {
+      for var in CTX NS CLUSTER NODE_NAME NODE_IP GW_NODE_PORT NODE_LOGIN CLIENT_IDENTITY \
+          CP_RELEASE GW_RELEASE AGENT_RELEASE DASHBOARD_RELEASE GW_NAME \
+          ADMIN_ID ADMIN_SECRET BOOTSTRAP_USER BOOTSTRAP_PASSWORD; do
+        printf 'KIND_%s=%q\n' "$var" "${!var:-}"
+      done
+      printf 'KIND_CLIENT_KEY=%q\nKIND_PKI_DIR=%q\n' "$WORKDIR/client_key" "$WORKDIR/pki"
+    } > "$WORKDIR/kind-state.env" )
+}
+
 cleanup() {
   local rc=$?
   set +e
@@ -89,7 +105,8 @@ cleanup() {
   local pid
   for pid in "${PIDS[@]:-}"; do [[ -n "$pid" ]] && kill "$pid" 2>/dev/null; done
   if [[ -n "$KEEP_UP" ]]; then
-    log "KEEP_UP set: cluster '$CLUSTER' left running (kubectl --context $CTX -n $NS ...)"
+    write_state
+    log "KEEP_UP set: cluster '$CLUSTER' left running (kubectl --context $CTX -n $NS ...); state in $WORKDIR/kind-state.env"
   else
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
   fi

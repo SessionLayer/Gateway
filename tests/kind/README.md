@@ -78,4 +78,4 @@ DASHBOARD_CHART=../Dashboard/deploy/helm/sessionlayer-dashboard \
 | `KIND_CLUSTER` | `sl-kind` | |
 | `SL_KIND_WORKDIR` | `/tmp/sl-kind-<pid>` | scratch, wiped at start |
 | `SL_KIND_EVIDENCE_DIR` | `$SL_KIND_WORKDIR/evidence` | pod logs, events and descriptions, written on every exit |
-| `KEEP_UP` | unset | leave the cluster running |
+| `KEEP_UP` | unset | leave the cluster running, and write `$SL_KIND_WORKDIR/kind-state.env` (mode 0600: names, the node address and SSH port, the admin client credential) for tooling that attaches to it, such as the release's red-team harness |
