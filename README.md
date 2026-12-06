@@ -12,6 +12,28 @@ deny always fails closed, an allow may fail open. The recorder seals an
 asciicast v2 recording to the customer's key, so the platform cannot decrypt
 its own recordings.
 
+## Experimental: ProxyJump
+
+`ssh.proxy_jump.enabled` (off by default, and not set by the Helm chart) lets a
+client use the Gateway as a jump host, `ssh -J gw.example.com deploy@web-01`,
+with the Gateway presenting a host-CA-signed certificate for the node. It is
+EXPERIMENTAL in 1.0 and outside the compatibility promise, and the Gateway logs
+a warning at startup while it is on. Wildcard DNS and username encoding
+(`deploy%web-01@gw.example.com`) are the supported ways to address a node.
+
+While ProxyJump is on:
+
+1. `ssh -L` is unavailable: every `direct-tcpip` request is taken as a jump hop.
+2. Jump hops skip per-channel admission.
+3. The Control Plane signs a host certificate for any principal an authenticated
+   user names, before any authorization.
+4. Hops are outside the connection caps, and each gets a fresh
+   authentication-attempt budget.
+5. Deny and lock enforcement on hops has no test through a real Control Plane.
+
+Clients must trust the host CA with an `@cert-authority` line in
+`known_hosts`; the Gateway never falls back to trust on first use.
+
 ## Build and test
 
 ```bash
