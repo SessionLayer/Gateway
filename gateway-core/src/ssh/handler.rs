@@ -1151,6 +1151,10 @@ impl SshHandler {
             session_id: self.session_id.clone(),
             client: Some(version::component_info()),
             breakglass_token: self.breakglass_token.clone().unwrap_or_default(),
+            // No key is offered for pinning: empty fields create no pin and never
+            // change the decision.
+            pin_public_key_fingerprint: String::new(),
+            pin_token: String::new(),
         };
 
         let resp = match self.deps.cpauth.authorize(req).await {

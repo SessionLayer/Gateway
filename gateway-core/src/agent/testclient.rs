@@ -46,7 +46,7 @@ impl AgentClient {
         for der in &self.ca_der {
             roots.add(CertificateDer::from(der.clone()))?;
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls::ring_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)

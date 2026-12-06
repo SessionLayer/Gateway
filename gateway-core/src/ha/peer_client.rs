@@ -393,7 +393,7 @@ fn client_tls_config(cred: &CredentialSnapshot) -> Result<Arc<ClientConfig>, Rel
     let key_pem = pem::parse(cred.identity.key_pem.as_bytes()).map_err(|_| RelayError::Tls)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pem.into_contents()));
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| RelayError::Tls)?
