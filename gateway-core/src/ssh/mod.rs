@@ -7,6 +7,7 @@ pub mod innerleg;
 pub mod lockfeed;
 pub mod locks;
 pub mod outcome;
+pub mod preauth;
 pub mod proxy;
 pub mod proxyjump;
 pub mod recorder;
@@ -30,6 +31,7 @@ use std::sync::atomic::Ordering;
 use crate::config::SshServerConfig;
 use crate::netmatch::{self, Cidr};
 use crate::ssh::handler::{ConnState, HandlerDeps, SshHandler};
+use crate::ssh::preauth::{PreAuthLimiter, PreAuthSlot, Severable, Severer};
 use crate::ssh::proxy::resolve_source_ip;
 
 pub use crate::cpauth::{CpAuthClient, CpChannelFactory, CredentialSnapshot};
@@ -54,8 +56,14 @@ struct ServerInner {
     gate_cidrs: Vec<Cidr>,
     handshake_timeout: Duration,
     login_grace: Duration,
+    device_flow_login_grace: Duration,
     connection_slots: Arc<Semaphore>,
+    pre_auth: Arc<PreAuthLimiter>,
 }
+
+/// How long a client that is told "authentication timed out" gets to read it and close before
+/// the Gateway closes the socket itself.
+const DISCONNECT_FLUSH: Duration = Duration::from_secs(1);
 
 pub struct BoundServer {
     listener: TcpListener,
@@ -82,14 +90,22 @@ impl BoundServer {
                 accepted = self.listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            let accepted_at = tokio::time::Instant::now();
                             let Ok(permit) = inner.connection_slots.clone().try_acquire_owned() else {
-                                tracing::warn!(peer = %peer, "at connection capacity; dropping");
+                                inner.pre_auth.note_refused("connection_cap", peer.ip());
                                 continue;
+                            };
+                            let slot = match inner.pre_auth.admit() {
+                                Ok(slot) => slot,
+                                Err(refusal) => {
+                                    inner.pre_auth.note_refused(refusal.outcome(), peer.ip());
+                                    continue;
+                                }
                             };
                             let inner = inner.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                handle_connection(inner, stream, peer.ip()).await;
+                                handle_connection(inner, stream, peer.ip(), slot, accepted_at).await;
                             });
                         }
                         Err(e) => {
@@ -102,11 +118,18 @@ impl BoundServer {
     }
 }
 
-async fn handle_connection(inner: Arc<ServerInner>, mut stream: TcpStream, peer: IpAddr) {
+async fn handle_connection(
+    inner: Arc<ServerInner>,
+    mut stream: TcpStream,
+    peer: IpAddr,
+    mut slot: PreAuthSlot,
+    accepted_at: tokio::time::Instant,
+) {
     let peer = peer.to_canonical();
+    let handshake_deadline = accepted_at + inner.handshake_timeout;
 
-    let real_ip = match tokio::time::timeout(
-        inner.handshake_timeout,
+    let real_ip = match tokio::time::timeout_at(
+        handshake_deadline,
         resolve_source_ip(&mut stream, peer, &inner.lb_cidrs),
     )
     .await
@@ -127,11 +150,16 @@ async fn handle_connection(inner: Arc<ServerInner>, mut stream: TcpStream, peer:
         return;
     }
 
+    if let Err(refusal) = inner.pre_auth.admit_source(&mut slot, real_ip) {
+        inner.pre_auth.note_refused(refusal.outcome(), real_ip);
+        return;
+    }
+
     use tracing::Instrument;
-    let conn = Arc::new(ConnState::default());
+    let conn = Arc::new(ConnState::with_pre_auth_slot(slot));
     let handler = SshHandler::new(inner.deps.clone(), real_ip, conn.clone());
     let session_span = handler.trace_span();
-    run_ssh_connection(inner, stream, handler, conn, real_ip)
+    run_ssh_connection(inner, stream, handler, conn, real_ip, accepted_at)
         .instrument(session_span)
         .await;
 }
@@ -142,24 +170,27 @@ async fn run_ssh_connection(
     handler: SshHandler,
     conn: Arc<ConnState>,
     real_ip: IpAddr,
+    accepted_at: tokio::time::Instant,
 ) {
-    match russh::server::run_stream(inner.russh_config.clone(), stream, handler).await {
-        Ok(running) => {
-            let handle = running.handle();
-            let grace = inner.login_grace;
-            let wd_conn = conn.clone();
-            let watchdog = tokio::spawn(async move {
-                tokio::time::sleep(grace).await;
-                if !wd_conn.authenticated.load(Ordering::SeqCst) {
-                    let _ = handle
-                        .disconnect(
-                            russh::Disconnect::ByApplication,
-                            "authentication timed out".to_string(),
-                            String::new(),
-                        )
-                        .await;
-                }
-            });
+    let (stream, severer) = Severable::new(stream);
+    // russh reads the client's version line inside `run_stream`, bounded only by its
+    // inactivity timeout; the handshake deadline bounds it here, and dropping the future on
+    // expiry closes the socket.
+    let started = tokio::time::timeout_at(
+        accepted_at + inner.handshake_timeout,
+        russh::server::run_stream(inner.russh_config.clone(), stream, handler),
+    )
+    .await;
+    match started {
+        Ok(Ok(running)) => {
+            let watchdog = tokio::spawn(enforce_pre_auth_deadlines(
+                inner.clone(),
+                conn.clone(),
+                running.handle(),
+                severer,
+                accepted_at,
+                real_ip,
+            ));
 
             if let Err(e) = running.await {
                 tracing::debug!(error = ?e, source_ip = %real_ip, "SSH session ended");
@@ -176,9 +207,66 @@ async fn run_ssh_connection(
                 tracing::info!(source_ip = %real_ip, outcome, methods = ?methods, "outer-leg connection ended without authentication");
             }
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::debug!(error = ?e, source_ip = %real_ip, "SSH handshake failed");
         }
+        Err(_) => {
+            tracing::info!(source_ip = %real_ip, outcome = "handshake_timeout", "no SSH version exchange within the handshake timeout; dropping");
+        }
+    }
+}
+
+/// Holds an unauthenticated connection to its deadlines, measured from accept: the key
+/// exchange by the handshake timeout, authentication by the login grace (the longer device-flow
+/// grace once a device flow has started). Progress only ever moves a deadline later, so the
+/// state is read afresh each time one passes and nothing has to wake this task early.
+///
+/// Expiry cuts the socket. russh does not service a disconnect request during key exchange,
+/// and after sending one it waits for the peer to close, so a deadline that leaned on either
+/// could be held open by the very client it exists to remove.
+async fn enforce_pre_auth_deadlines(
+    inner: Arc<ServerInner>,
+    conn: Arc<ConnState>,
+    handle: russh::server::Handle,
+    severer: Severer,
+    accepted_at: tokio::time::Instant,
+    real_ip: IpAddr,
+) {
+    loop {
+        if conn.authenticated.load(Ordering::SeqCst) {
+            return;
+        }
+        let key_exchanged = conn.key_exchanged.load(Ordering::SeqCst);
+        let deadline = accepted_at
+            + if !key_exchanged {
+                inner.handshake_timeout
+            } else if conn.device_flow_started.load(Ordering::SeqCst) {
+                inner.device_flow_login_grace
+            } else {
+                inner.login_grace
+            };
+        if tokio::time::Instant::now() < deadline {
+            tokio::time::sleep_until(deadline).await;
+            continue;
+        }
+
+        if key_exchanged {
+            tracing::info!(source_ip = %real_ip, outcome = "login_grace_timeout", "not authenticated within the login grace; disconnecting");
+            let _ = tokio::time::timeout(
+                DISCONNECT_FLUSH,
+                handle.disconnect(
+                    russh::Disconnect::ByApplication,
+                    "authentication timed out".to_string(),
+                    String::new(),
+                ),
+            )
+            .await;
+            tokio::time::sleep(DISCONNECT_FLUSH).await;
+        } else {
+            tracing::info!(source_ip = %real_ip, outcome = "handshake_timeout", "key exchange not completed within the handshake timeout; dropping");
+        }
+        severer.sever();
+        return;
     }
 }
 
@@ -222,7 +310,13 @@ pub async fn bind(
         gate_cidrs,
         handshake_timeout: Duration::from_secs(config.handshake_timeout_secs),
         login_grace: Duration::from_secs(config.login_grace_secs),
+        device_flow_login_grace: Duration::from_secs(config.device_flow_login_grace_secs),
         connection_slots: Arc::new(Semaphore::new(config.max_connections)),
+        pre_auth: PreAuthLimiter::new(
+            config.max_startups,
+            config.per_source_max_startups,
+            config.per_source_netblock_size,
+        ),
     });
 
     Ok(BoundServer {
@@ -244,10 +338,24 @@ fn validate_config(config: &SshServerConfig) -> Result<(), SshServerError> {
             "device_flow.heartbeat_interval_secs must be > 0 (0 would busy-poll)".to_string(),
         ));
     }
-    if df.poll_timeout_secs >= config.login_grace_secs {
+    if config.handshake_timeout_secs == 0
+        || config.login_grace_secs <= config.handshake_timeout_secs
+    {
         return Err(SshServerError::Config(format!(
-            "device_flow.poll_timeout_secs ({}) must be < login_grace_secs ({})",
-            df.poll_timeout_secs, config.login_grace_secs
+            "handshake_timeout_secs ({}) must be > 0 and below login_grace_secs ({})",
+            config.handshake_timeout_secs, config.login_grace_secs
+        )));
+    }
+    if config.device_flow_login_grace_secs < config.login_grace_secs {
+        return Err(SshServerError::Config(format!(
+            "device_flow_login_grace_secs ({}) must be >= login_grace_secs ({})",
+            config.device_flow_login_grace_secs, config.login_grace_secs
+        )));
+    }
+    if df.poll_timeout_secs >= config.device_flow_login_grace_secs {
+        return Err(SshServerError::Config(format!(
+            "device_flow.poll_timeout_secs ({}) must be < device_flow_login_grace_secs ({})",
+            df.poll_timeout_secs, config.device_flow_login_grace_secs
         )));
     }
     if df.heartbeat_interval_secs >= config.login_grace_secs {
@@ -262,6 +370,7 @@ fn validate_config(config: &SshServerConfig) -> Result<(), SshServerError> {
             config.inner.max_session_idle_secs, config.login_grace_secs
         )));
     }
+    validate_pre_auth_caps(config)?;
     let inner = &config.inner;
     if inner.connect_timeout_secs == 0 || inner.handshake_timeout_secs == 0 {
         return Err(SshServerError::Config(
@@ -280,6 +389,38 @@ fn validate_config(config: &SshServerConfig) -> Result<(), SshServerError> {
         ));
     }
     validate_agent_config(&config.agent, inner)?;
+    Ok(())
+}
+
+fn validate_pre_auth_caps(config: &SshServerConfig) -> Result<(), SshServerError> {
+    let ms = &config.max_startups;
+    if ms.begin == 0 || ms.begin > ms.full || ms.rate > 100 {
+        return Err(SshServerError::Config(format!(
+            "max_startups must have 0 < begin <= full and rate <= 100 (got begin {}, rate {}, full {})",
+            ms.begin, ms.rate, ms.full
+        )));
+    }
+    // Unauthenticated connections must not be able to take every slot: the ones left over are
+    // what sessions that did authenticate run in.
+    if ms.full >= config.max_connections {
+        return Err(SshServerError::Config(format!(
+            "max_startups.full ({}) must be below max_connections ({})",
+            ms.full, config.max_connections
+        )));
+    }
+    if config.per_source_max_startups == 0 || config.per_source_max_startups > ms.full {
+        return Err(SshServerError::Config(format!(
+            "per_source_max_startups ({}) must be between 1 and max_startups.full ({})",
+            config.per_source_max_startups, ms.full
+        )));
+    }
+    let nb = &config.per_source_netblock_size;
+    if nb.ipv4 > 32 || nb.ipv6 > 128 {
+        return Err(SshServerError::Config(format!(
+            "per_source_netblock_size must be at most /32 for ipv4 and /128 for ipv6 (got /{} and /{})",
+            nb.ipv4, nb.ipv6
+        )));
+    }
     Ok(())
 }
 
@@ -413,6 +554,7 @@ mod tests {
 
         let bad = SshServerConfig {
             login_grace_secs: 30,
+            device_flow_login_grace_secs: 60,
             device_flow: DeviceFlowConfig {
                 heartbeat_interval_secs: 10,
                 poll_timeout_secs: 60,
@@ -423,6 +565,75 @@ mod tests {
             validate_config(&bad),
             Err(SshServerError::Config(_))
         ));
+
+        for bad in [
+            SshServerConfig {
+                handshake_timeout_secs: 0,
+                ..Default::default()
+            },
+            SshServerConfig {
+                handshake_timeout_secs: 120,
+                ..Default::default()
+            },
+            SshServerConfig {
+                device_flow_login_grace_secs: 60,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                matches!(validate_config(&bad), Err(SshServerError::Config(_))),
+                "handshake {} / grace {} / device-flow grace {} must be refused",
+                bad.handshake_timeout_secs,
+                bad.login_grace_secs,
+                bad.device_flow_login_grace_secs
+            );
+        }
+    }
+
+    #[test]
+    fn pre_auth_caps_cannot_take_every_slot() {
+        use crate::config::{MaxStartupsConfig, NetblockSizeConfig};
+        let with = |max_startups: MaxStartupsConfig, per_source: usize| SshServerConfig {
+            max_startups,
+            per_source_max_startups: per_source,
+            ..Default::default()
+        };
+        let startups = |begin, rate, full| MaxStartupsConfig { begin, rate, full };
+        assert!(validate_config(&with(startups(10, 30, 100), 10)).is_ok());
+        assert!(validate_config(&with(startups(100, 30, 100), 1)).is_ok());
+
+        for (bad, why) in [
+            (
+                with(startups(10, 30, 512), 10),
+                "full must stay below max_connections",
+            ),
+            (
+                with(startups(0, 30, 100), 10),
+                "begin 0 drops from the first connection",
+            ),
+            (with(startups(200, 30, 100), 10), "begin above full"),
+            (with(startups(10, 101, 100), 10), "a rate above 100%"),
+            (
+                with(startups(10, 30, 100), 0),
+                "a per-source cap of 0 refuses everyone",
+            ),
+            (
+                with(startups(10, 30, 100), 101),
+                "a per-source cap above full",
+            ),
+            (
+                SshServerConfig {
+                    per_source_netblock_size: NetblockSizeConfig { ipv4: 33, ipv6: 64 },
+                    ..Default::default()
+                },
+                "an ipv4 netblock wider than /32",
+            ),
+        ] {
+            assert!(
+                matches!(validate_config(&bad), Err(SshServerError::Config(_))),
+                "{why}"
+            );
+        }
     }
 
     #[test]

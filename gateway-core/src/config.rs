@@ -220,8 +220,12 @@ pub struct SshServerConfig {
     pub listen_addr: String,
     pub host_key_path: PathBuf,
     pub login_grace_secs: u64,
+    pub device_flow_login_grace_secs: u64,
     pub handshake_timeout_secs: u64,
     pub max_connections: usize,
+    pub max_startups: MaxStartupsConfig,
+    pub per_source_max_startups: usize,
+    pub per_source_netblock_size: NetblockSizeConfig,
     pub max_auth_attempts: usize,
     pub proxy: ProxyProtocolConfig,
     pub source_ip_allowlist: Vec<String>,
@@ -405,9 +409,13 @@ impl Default for SshServerConfig {
         Self {
             listen_addr: String::new(),
             host_key_path: PathBuf::new(),
-            login_grace_secs: 300,
+            login_grace_secs: 120,
+            device_flow_login_grace_secs: 300,
             handshake_timeout_secs: 10,
             max_connections: 512,
+            max_startups: MaxStartupsConfig::default(),
+            per_source_max_startups: 10,
+            per_source_netblock_size: NetblockSizeConfig::default(),
             max_auth_attempts: 6,
             proxy: ProxyProtocolConfig::default(),
             source_ip_allowlist: Vec::new(),
@@ -424,6 +432,43 @@ impl Default for SshServerConfig {
             break_glass: BreakGlassConfig::default(),
             agent: AgentTransportConfig::default(),
         }
+    }
+}
+
+/// OpenSSH `MaxStartups` semantics over the connections that have not authenticated yet:
+/// below `begin` every one is admitted, from `begin` a new one is dropped with probability
+/// `rate` percent rising linearly to 100 at `full`, and at `full` every new one is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaxStartupsConfig {
+    pub begin: usize,
+    pub rate: u8,
+    pub full: usize,
+}
+
+impl Default for MaxStartupsConfig {
+    fn default() -> Self {
+        Self {
+            begin: 64,
+            rate: 30,
+            full: 256,
+        }
+    }
+}
+
+/// The prefix lengths that group source addresses for `per_source_max_startups`, as OpenSSH's
+/// `PerSourceNetBlockSize`. IPv6 defaults to /64, the smallest block routinely delegated to one
+/// subscriber: counted per address, one host would hold 2^64 separate budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetblockSizeConfig {
+    pub ipv4: u8,
+    pub ipv6: u8,
+}
+
+impl Default for NetblockSizeConfig {
+    fn default() -> Self {
+        Self { ipv4: 32, ipv6: 64 }
     }
 }
 
@@ -704,8 +749,56 @@ mod tests {
             cfg.ssh.source_ip_allowlist.is_empty(),
             "gate off by default"
         );
-        assert!(cfg.ssh.device_flow.poll_timeout_secs < cfg.ssh.login_grace_secs);
+        assert!(cfg.ssh.device_flow.poll_timeout_secs < cfg.ssh.device_flow_login_grace_secs);
         assert_eq!(cfg.ssh.device_flow.heartbeat_interval_secs, 10);
+    }
+
+    /// The pre-auth envelope ships on: a version exchange and key exchange bounded at 10 s from
+    /// accept, 120 s to authenticate (300 s once a device flow starts), a per-source cap, and a
+    /// global cap on unauthenticated connections below the connection cap.
+    #[test]
+    fn pre_auth_envelope_is_on_by_default() {
+        let ssh = SshServerConfig::default();
+        assert_eq!(ssh.handshake_timeout_secs, 10);
+        assert_eq!(ssh.login_grace_secs, 120);
+        assert_eq!(ssh.device_flow_login_grace_secs, 300);
+        assert_eq!(ssh.per_source_max_startups, 10);
+        assert_eq!(
+            ssh.per_source_netblock_size,
+            NetblockSizeConfig { ipv4: 32, ipv6: 64 }
+        );
+        assert_eq!(
+            ssh.max_startups,
+            MaxStartupsConfig {
+                begin: 64,
+                rate: 30,
+                full: 256
+            }
+        );
+        assert!(ssh.max_startups.full < ssh.max_connections);
+        assert_eq!(ssh.max_connections, 512);
+        assert_eq!(ssh.max_auth_attempts, 6);
+
+        let parsed: SshServerConfig = serde_json::from_str(
+            r#"{"max_startups":{"begin":5,"rate":50,"full":20},"per_source_max_startups":3,"per_source_netblock_size":{"ipv6":56}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.max_startups,
+            MaxStartupsConfig {
+                begin: 5,
+                rate: 50,
+                full: 20
+            }
+        );
+        assert_eq!(parsed.per_source_max_startups, 3);
+        assert_eq!(
+            parsed.per_source_netblock_size,
+            NetblockSizeConfig { ipv4: 32, ipv6: 56 }
+        );
+        assert!(
+            serde_json::from_str::<SshServerConfig>(r#"{"max_startups":{"start":5}}"#).is_err()
+        );
     }
 
     #[test]

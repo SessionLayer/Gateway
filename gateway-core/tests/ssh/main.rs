@@ -10,4 +10,5 @@ mod docker_e2e;
 mod forward_e2e;
 mod inner_leg_it;
 mod outer_leg_it;
+mod preauth_it;
 mod proxy_it;
