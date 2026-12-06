@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -117,7 +117,9 @@ pub struct SshHandler {
     pending_channels: HashMap<ChannelId, Channel<russh::server::Msg>>,
     writers: HashMap<ChannelId, InnerWriteHalf>,
     pumps: HashMap<ChannelId, tokio::task::JoinHandle<()>>,
-    channels_opened: usize,
+    /// Channels open now. The per-connection cap bounds these, not every channel ever
+    /// opened: ControlMaster and editor remotes run many short channels over one connection.
+    open_channels: HashSet<ChannelId>,
     x11_reqs: HashMap<ChannelId, X11Params>,
     active_tunnels: Arc<AtomicUsize>,
     remote_forwards: std::collections::HashSet<(String, u32)>,
@@ -205,7 +207,7 @@ impl SshHandler {
             pending_channels: HashMap::new(),
             writers: HashMap::new(),
             pumps: HashMap::new(),
-            channels_opened: 0,
+            open_channels: HashSet::new(),
             x11_reqs: HashMap::new(),
             active_tunnels: Arc::new(AtomicUsize::new(0)),
             remote_forwards: std::collections::HashSet::new(),
@@ -563,6 +565,16 @@ impl SshHandler {
             instructions: Cow::Borrowed(""),
             prompts: Cow::Owned(Vec::new()),
         }
+    }
+
+    /// Take a place under `max_channels_per_connection` for a channel being opened; the
+    /// channel gives it back when it closes.
+    fn reserve_channel(&mut self, channel: ChannelId) -> bool {
+        if self.open_channels.len() >= self.deps.config.inner.max_channels_per_connection {
+            return false;
+        }
+        self.open_channels.insert(channel);
+        true
     }
 
     fn close_with(&self, channel: ChannelId, session: &mut Session, outcome: SshOutcome) {
@@ -1526,8 +1538,7 @@ impl Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         // Tier-0 per-connection channel cap (bounds pump tasks + node channels +
         // buffers; russh enforces none). Over the cap → reject (drop the reply).
-        self.channels_opened += 1;
-        if self.channels_opened > self.deps.config.inner.max_channels_per_connection {
+        if !self.reserve_channel(channel.id()) {
             tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "channel_cap", "per-connection channel cap exceeded; refusing channel open");
             return Ok(());
         }
@@ -1658,6 +1669,7 @@ impl Handler for SshHandler {
         self.pending_channels.remove(&channel);
         self.pty.remove(&channel);
         self.x11_reqs.remove(&channel);
+        self.open_channels.remove(&channel);
         Ok(())
     }
 
@@ -1707,8 +1719,7 @@ impl Handler for SshHandler {
             return Ok(());
         }
         if let Some(pj) = self.deps.proxy_jump.clone() {
-            self.channels_opened += 1;
-            if self.channels_opened > self.deps.config.inner.max_channels_per_connection {
+            if !self.reserve_channel(channel.id()) {
                 tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "channel_cap", "per-connection channel cap exceeded; refusing ProxyJump direct-tcpip");
                 return Ok(());
             }
