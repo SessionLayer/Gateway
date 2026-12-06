@@ -3425,6 +3425,105 @@ end_groups_leg() {
   ok "groups: the Control Plane is back on the configuration every other leg runs against, and $CLIENT_IDENTITY logs in"
 }
 
+# ── FR-AUTH-10 / FR-AUTH-11 (W-41): auto-pin, through the real Control Plane. A user with a
+# fresh key nobody pinned logs in with an OTP: the client signs with the key first (it resolves
+# no pin), then answers the passcode prompt, and the Control Plane pins that proven key on the
+# ALLOW. The next connection authenticates by the key alone, with no prompt. A Lock on the
+# identity denies the pinned key like any other credential and leaves the pin in place; the
+# operator then revokes the pin, and once the lock is gone the key no longer gets in without a
+# fresh login. That fresh login pins the key again as a NEW pin: a login never brings a revoked
+# pin back, so the revoked id stays off the list of live pins.
+autopin_attempt() {
+  # $1 = key file, $2 = OTP ('' = publickey only, no prompt), $3 = command
+  local methods="publickey" batch="-o BatchMode=yes"
+  [[ -n "$2" ]] && { methods="publickey,keyboard-interactive"; batch=""; }
+  docker run --rm --network host -v "$1:/mnt/autopin_key:ro" -e SL_OTP="$2" --entrypoint sh \
+    "$CLIENT_IMAGE" -c "cp /mnt/autopin_key /root/k && chmod 600 /root/k && \
+    printf '#!/bin/sh\necho \"\$SL_OTP\"\n' > /askpass.sh && chmod 755 /askpass.sh && \
+    SSH_ASKPASS=/askpass.sh SSH_ASKPASS_REQUIRE=force timeout 60 \
+      ssh -p $FS_GW_SSH_PORT -i /root/k -o IdentitiesOnly=yes -o PreferredAuthentications=$methods $batch \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=25 \
+        '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$3' < /dev/null" 2>&1
+}
+
+# Prints "<id> <origin>" of the one live pin for fingerprint $2 in the GET /v1/pins answer $1,
+# or nothing when there is not exactly one.
+autopin_live_pin() {
+  python3 -c '
+import json, sys
+pins = json.loads(sys.argv[1])["pins"]
+match = [p for p in pins if p["fingerprint"] == sys.argv[2]]
+print(match[0]["id"], match[0].get("origin", "")) if len(match) == 1 else print("", "")' "$1" "$2"
+}
+
+# Issues a REST OTP for the run's identity and logs in with key $1 and then that passcode.
+autopin_otp_login() {
+  local issued otp out
+  issued="$(api_ok POST /v1/otp "$(json identity "$CLIENT_IDENTITY" \
+    allowedPrincipals "%$(json_list "$NODE_LOGIN")" ttlSeconds %300)")"
+  otp="$(json_get "$issued" otp)"
+  [[ -n "$otp" ]] || die "POST /v1/otp returned no passcode: $issued"
+  out="$(autopin_attempt "$1" "$otp" "echo $2")" \
+    || die "the OTP login with $1 failed:\n$out\n--- gateway.log ---\n$(tail -20 "$WORKDIR/gateway.log")"
+  grep -q "$2" <<<"$out" || die "the OTP login did not run the command: $out"
+}
+
+assert_auto_pin() {
+  log "auto-pin: an OTP login pins the proven key; the reconnect is silent; a lock denies it; a revoke ends it, and a later login pins anew"
+  local D="$WORKDIR" key fp out rc pins pin_id origin created lock_id new_id
+  key="$D/autopin_key"
+  mint_admin_token
+  rm -f "$key" "$key.pub"; ssh-keygen -t ed25519 -N '' -f "$key" -q
+  fp="$(ssh-keygen -lf "$key.pub" | awk '{print $2}')"
+
+  rc=0; out="$(autopin_attempt "$key" "" "echo AUTOPIN_BEFORE")" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q AUTOPIN_BEFORE <<<"$out" \
+    || die "a key nobody pinned authenticated on its own: $out"
+
+  autopin_otp_login "$key" AUTOPIN_LOGIN
+
+  pins="$(api_ok GET "/v1/pins?identity=$CLIENT_IDENTITY")"
+  read -r pin_id origin < <(autopin_live_pin "$pins" "$fp")
+  [[ -n "$pin_id" ]] || die "the OTP login created no pin for $fp: $pins"
+  [[ "$origin" == "auto" ]] || die "the pin for $fp is not an auto pin (origin=$origin): $pins"
+
+  out="$(autopin_attempt "$key" "" "echo AUTOPIN_SILENT")" \
+    || die "the reconnect with the auto-pinned key was not silent:\n$out"
+  grep -q AUTOPIN_SILENT <<<"$out" || die "the silent reconnect did not run the command: $out"
+
+  created="$(api_ok POST /v1/locks "$(python3 -c '
+import json, sys
+print(json.dumps({"target": {"identities": [sys.argv[1]]}, "reason": "fullstack: lock a pinned identity"}))' "$CLIENT_IDENTITY")")"
+  lock_id="$(json_get "$created" id)"
+  [[ -n "$lock_id" ]] || die "POST /v1/locks returned no id: $created"
+  rc=0; out="$(autopin_attempt "$key" "" "echo AUTOPIN_LOCKED")" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q AUTOPIN_LOCKED <<<"$out" \
+    || die "a locked identity got in with its pinned key: $out"
+  pins="$(api_ok GET "/v1/pins?identity=$CLIENT_IDENTITY")"
+  grep -q "$pin_id" <<<"$pins" || die "the lock deleted the pin; a lock only denies (FR-AUTH-11): $pins"
+
+  api_ok DELETE "/v1/pins/$pin_id" >/dev/null
+  api_ok DELETE "/v1/locks/$lock_id" >/dev/null
+  await_new_session_allowed "identity lock released" 20
+  rc=0; out="$(autopin_attempt "$key" "" "echo AUTOPIN_REVOKED")" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q AUTOPIN_REVOKED <<<"$out" \
+    || die "a revoked auto pin still let the key in: $out"
+
+  # A fresh login pins the key again, as a new pin: the revoked one is never brought back.
+  autopin_otp_login "$key" AUTOPIN_RELOGIN
+  pins="$(api_ok GET "/v1/pins?identity=$CLIENT_IDENTITY")"
+  read -r new_id origin < <(autopin_live_pin "$pins" "$fp")
+  [[ -n "$new_id" && "$origin" == "auto" ]] \
+    || die "the OTP login after the revoke did not pin the key again as an auto pin: $pins"
+  [[ "$new_id" != "$pin_id" ]] \
+    || die "the login after the revoke brought revoked pin $pin_id back instead of creating a new one: $pins"
+  out="$(autopin_attempt "$key" "" "echo AUTOPIN_SILENT_AGAIN")" \
+    || die "the reconnect with the newly pinned key was not silent:\n$out"
+  grep -q AUTOPIN_SILENT_AGAIN <<<"$out" || die "the silent reconnect did not run the command: $out"
+  api_ok DELETE "/v1/pins/$new_id" >/dev/null
+  ok "auto-pin: an OTP login pinned the proven key ($fp) and the reconnect was silent; a lock denied the pinned key and kept the pin; after the revoke the key needed a fresh login, which pinned it again as a new pin ($new_id, not the revoked $pin_id)"
+}
+
 # ── FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
 # SIGTERM the Gateway while a session is still running. With the shipped drain settings
 # (pre-drain grace 5s, deadline 30s) the session must end at the deadline, not before it
@@ -3548,6 +3647,8 @@ $(printf '\033[32m========================================================\033[0
   OTP           : a passcode issued over REST logged a key-less client in; reuse refused
   User cert     : user-facing CA moved onto Vault over REST; a key the user signed in Vault
                   logged in as $CLIENT_IDENTITY; refused before the move and from another mount
+  Auto-pin      : an OTP login pinned the proven key; silent reconnect; lock denied it; revoke ended it;
+                  a later login pinned it again as a new pin, never the revoked one
   Recording     : exported over REST and opened with the offline customer private key
   IdP groups    : membership from the CP's own snapshot of an OIDC double's tokens: a
                   device-flow sign-in let alice in (${GROUPS_DEVICE_ALLOW_SECS}s after approval) and
@@ -4219,6 +4320,7 @@ main() {
   assert_deny_closed
   assert_otp_login
   assert_vault_user_cert_login
+  assert_auto_pin
 
   start_groups_leg
   assert_groups_device_flow_allow
