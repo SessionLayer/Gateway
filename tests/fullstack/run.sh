@@ -2735,6 +2735,7 @@ start_joined_node() {
 
 # The Agent styles its log fields with ANSI escapes even into a file, so `generation=3` is
 # not literal text until they are stripped.
+# Fields are written with their Debug formatting, so a string field reads `join_method="oidc"`.
 container_agent_log() {
   { docker exec "$1" cat /agent/agent.log 2>/dev/null || true; } | sed 's/\x1b\[[0-9;]*m//g'
 }
@@ -2801,7 +2802,7 @@ assert_oidc_join() {
   mint_admin_token
   start_joined_node "$AGENT_OIDC_CONTAINER" "$AGENT_OIDC_NODE" "$FS_AGENT_OIDC_NODE_PORT" oidc "$J/oidc"
   anchor_and_prove_session "$AGENT_OIDC_NODE" "$JOINED_HOSTKEY_LINE" "$AGENT_OIDC_CONTAINER" "OIDC_JOINED_$$"
-  grep -q 'join_method=oidc' <<<"$(container_agent_log "$AGENT_OIDC_CONTAINER")" \
+  grep -Eq 'join_method="?oidc"?( |$)' <<<"$(container_agent_log "$AGENT_OIDC_CONTAINER")" \
     || die "the $AGENT_OIDC_NODE agent did not log an OIDC join:\n$(container_agent_log "$AGENT_OIDC_CONTAINER" | tail -20)"
   ok "agent join: $AGENT_OIDC_NODE joined with an OIDC workload token (iss $AGENT_IDP_ISSUER, sub = node name) and carried a session"
 }
@@ -2811,7 +2812,7 @@ assert_mtls_join() {
   mint_admin_token
   start_joined_node "$AGENT_MTLS_CONTAINER" "$AGENT_MTLS_NODE" "$FS_AGENT_MTLS_NODE_PORT" mtls "$WORKDIR/join/mtls"
   anchor_and_prove_session "$AGENT_MTLS_NODE" "$JOINED_HOSTKEY_LINE" "$AGENT_MTLS_CONTAINER" "MTLS_JOINED_$$"
-  grep -q 'join_method=mtls' <<<"$(container_agent_log "$AGENT_MTLS_CONTAINER")" \
+  grep -Eq 'join_method="?mtls"?( |$)' <<<"$(container_agent_log "$AGENT_MTLS_CONTAINER")" \
     || die "the $AGENT_MTLS_NODE agent did not log an mTLS join:\n$(container_agent_log "$AGENT_MTLS_CONTAINER" | tail -20)"
   ok "agent join: $AGENT_MTLS_NODE joined with an operator certificate (CN/SAN = node name, CSR proof of possession) and carried a session"
 }
