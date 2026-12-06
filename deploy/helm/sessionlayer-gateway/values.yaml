@@ -91,8 +91,13 @@ hardening:
   seccomp:
     mode: enforce
 
+# The data dir holds the enrolled identity. Off puts it in an emptyDir, and the
+# next pod re-enrolls with a single-use token that has already been spent, so
+# the Gateway stays down after its first restart. The Deployment replaces its
+# pod rather than surging a second one beside it (strategy Recreate), because
+# the identity store takes an exclusive lock that a surge pod could never get.
 persistence:
-  enabled: false
+  enabled: true
   existingClaim: ""
   storageClass: ""
   accessModes:

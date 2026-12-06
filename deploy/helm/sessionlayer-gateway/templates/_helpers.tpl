@@ -120,6 +120,14 @@ whole file in a Secret of their own.
       "ca_cert_path" (printf "/etc/sessionlayer/%s" .Values.trustAnchor.key)
       "gateway_name" (required "sessionlayer-gateway: set bootstrap.gatewayName to the name the enrollment token was minted for. HA identity follows this name, so it is not cosmetic." .Values.bootstrap.gatewayName)
       "server_name" (include "sessionlayer-gateway.cpServerName" .)) -}}
+{{- else -}}
+{{- /*
+An already-enrolled Gateway still needs the block: with none at all the binary
+runs without a Control Plane identity rather than loading the one it holds.
+server_name alone loads the persisted identity and names the certificate the
+Control Plane presents.
+*/ -}}
+{{- $_ := set $cfg "bootstrap" (dict "server_name" (include "sessionlayer-gateway.cpServerName" .)) -}}
 {{- end -}}
 {{- $cfg = mustMergeOverwrite $cfg .Values.config.overrides -}}
 {{- /*

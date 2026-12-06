@@ -86,6 +86,7 @@ schema-checked against.
 | `bootstrap.enabled` with no `enrollmentToken` | A Gateway with neither an identity nor a bootstrap block can never obtain one and never says why. |
 | `bootstrap.enabled` with no `gatewayName` | Identity in HA follows the Gateway's name. |
 | `bootstrap.enabled` with no `trustAnchor.existingConfigMap` | The Gateway pins the Control Plane's CA and performs no trust-on-first-use. |
+| `bootstrap.enabled=false` with `persistence.enabled=false` | Without bootstrap the Gateway can only load an identity it already holds, and an `emptyDir` starts empty on every pod, so there is never one to load. |
 | `terminationGracePeriodSeconds` at or below the drain budget | The kubelet would SIGKILL mid-drain, and live sessions would lose their finalized recordings. |
 | `replicaCount` above 1 | One release deploys one Gateway. Every pod reads the same configuration, so they enroll with the same single-use token and all but the first crash-loop on `UNAUTHENTICATED`; with `persistence.enabled` they instead share one data dir, and one identity used twice reads to the Control Plane as a clone, which auto-locks it. |
 | `podDisruptionBudget.minAvailable` not below `replicaCount` | Such a budget refuses every voluntary eviction and hangs a node drain. At one replica that is every budget above 0. |
@@ -113,7 +114,7 @@ schema-checked against.
 | `trustAnchor.key` | `ca.pem` | |
 | `controlPlane.mtlsEndpoint` | `""` | Empty derives `https://controlplane.<namespace>.svc:9443`, the Service the Control Plane chart creates. |
 | `controlPlane.serverName` | `""` | The name the Control Plane's certificate carries, which is not always the address dialled. Empty derives `controlplane.<namespace>.svc`. |
-| `bootstrap.enabled` | `true` | Off means this Gateway already holds an identity in a persistent data dir. |
+| `bootstrap.enabled` | `true` | Off means this Gateway already holds an identity in a persistent data dir. The rendered file then carries a `bootstrap` block with only `server_name`, which loads that identity; with no block at all the Gateway would run without one. |
 | `bootstrap.enrollmentToken` | `""` | Single-use, 10-minute default TTL. Reaches Helm's release storage and `helm get values`; see the warning above. |
 | `bootstrap.gatewayName` | `""` | |
 | `dataDir` | `/var/lib/sessionlayer-gateway` | The only path the process writes. |
@@ -194,7 +195,7 @@ whose egress the NetworkPolicy restricts.
 
 | Key | Default | Notes |
 |---|---|---|
-| `persistence.enabled` | `false` | Off re-enrolls on every restart, which needs a fresh single-use token each time. |
+| `persistence.enabled` | `true` | Off puts the data dir in an `emptyDir` and re-enrolls on every restart, which needs a fresh single-use token each time. |
 | `persistence.existingClaim` | `""` | |
 | `persistence.storageClass` | `""` | |
 | `persistence.accessModes` | `[ReadWriteOnce]` | |
@@ -203,6 +204,14 @@ whose egress the NetworkPolicy restricts.
 
 A claim the chart creates carries `helm.sh/resource-policy: keep`, because the
 enrolled identity outlives the release.
+
+The Deployment's update strategy is `Recreate`, whatever `persistence` is set
+to. The identity store takes an exclusive lock on the data dir, so a surge pod
+started beside the old one could never take it, and a rolling update would
+wait forever for a pod that cannot become ready. Without persistence a surge
+pod would instead re-enroll with a token that is already spent. An upgrade
+therefore takes this Gateway out of rotation from the old pod's drain until
+the new pod is ready; serving through it takes more than one Gateway release.
 
 ### Probes
 

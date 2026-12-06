@@ -322,6 +322,15 @@ jobs:
           refuse "not above the drain budget" \
             helm template chart-ci "$CHART" -f "$rendered" --set ha.drain.deadlineSecs=60
 
+          # Without bootstrap the Gateway can only load an identity it already
+          # holds, and an emptyDir never holds one.
+          refuse "bootstrap.enabled=false with persistence.enabled=false" \
+            helm template chart-ci "$CHART" -f "$rendered" --set bootstrap.enabled=false --set persistence.enabled=false
+          renders "an enrolled Gateway on its persistent data dir" \
+            helm template chart-ci "$CHART" -f "$rendered" --set bootstrap.enabled=false
+          renders "a Secret the chart cannot read, whatever bootstrap says" \
+            helm template chart-ci "$CHART" -f "$prod" --set bootstrap.enabled=false --set persistence.enabled=false
+
           refuse "one release deploys one Gateway" \
             helm template chart-ci "$CHART" -f "$prod" --set replicaCount=2
           refuse "one release deploys one Gateway" \
@@ -353,6 +362,117 @@ jobs:
             helm lint "$CHART" -f "$prod" --set hardening.seccomp.mode=permissive
           refuse "/image/digest" \
             helm lint "$CHART" -f "$prod" --set image.digest=sha256:abc
+
+      # The enrolled identity has to outlive the pod. In an emptyDir it does
+      # not, and the next pod re-enrolls with a single-use token that is
+      # already spent, so the Gateway stays down after its first restart.
+      - name: Assert the identity survives a pod restart by default
+        run: |
+          set -euo pipefail
+          prod="$CHART/ci/production-values.yaml"
+          rendered="$CHART/ci/rendered-config-values.yaml"
+          raw=deploy/kubernetes/gateway.yaml
+
+          if grep -q '^persistence:' "$prod"; then
+            echo "::error::$prod sets persistence, so the checks below no longer read the chart's own default"
+            exit 1
+          fi
+
+          deployment() {
+            helm template chart-ci "$CHART" "$@" --show-only templates/deployment.yaml
+          }
+          # The data volume, from its name to the line after its source.
+          data_volume() {
+            grep -A2 '^        - name: data$'
+          }
+          # gateway.json, out of the rendered Secret.
+          config_json() {
+            helm template chart-ci "$CHART" "$@" --show-only templates/secret.yaml \
+              | sed -n '/^  gateway.json: |$/,$p' | tail -n +2 | sed 's/^    //'
+          }
+
+          claims=$(helm template chart-ci "$CHART" -f "$prod" | grep -c '^kind: PersistentVolumeClaim$' || true)
+          [ "$claims" = 1 ] || { echo "::error::the default render has $claims PersistentVolumeClaims, expected 1"; exit 1; }
+
+          want=$(printf '%s\n' \
+            '        - name: data' \
+            '          persistentVolumeClaim:' \
+            '            claimName: chart-ci-sessionlayer-gateway-data')
+          got=$(deployment -f "$prod" | data_volume)
+          [ "$got" = "$want" ] || {
+            echo "::error::the default data volume is not the chart's claim. Rendered:"
+            printf '%s\n' "$got"
+            exit 1
+          }
+          echo "default data volume: persistentVolumeClaim chart-ci-sessionlayer-gateway-data"
+
+          got=$(deployment -f "$prod" --set persistence.existingClaim=gw-a-data | data_volume)
+          case "$got" in
+            *'claimName: gw-a-data'*) ;;
+            *) echo "::error::persistence.existingClaim did not reach the volume:"; printf '%s\n' "$got"; exit 1 ;;
+          esac
+          claims=$(helm template chart-ci "$CHART" -f "$prod" --set persistence.existingClaim=gw-a-data \
+                     | grep -c '^kind: PersistentVolumeClaim$' || true)
+          [ "$claims" = 0 ] || { echo "::error::an existingClaim still rendered $claims claims of the chart's own"; exit 1; }
+
+          got=$(deployment -f "$prod" --set persistence.enabled=false | data_volume)
+          case "$got" in
+            *"emptyDir: {}"*) echo "persistence.enabled=false: emptyDir" ;;
+            *) echo "::error::persistence.enabled=false did not render an emptyDir:"; printf '%s\n' "$got"; exit 1 ;;
+          esac
+
+          # The identity store's lock is exclusive, so a surge pod can never
+          # start beside the old one. Recreate on both persistence settings.
+          want=$(printf '%s\n' '  strategy:' '    type: Recreate')
+          for p in true false; do
+            got=$(deployment -f "$prod" --set persistence.enabled=$p | grep -A1 '^  strategy:$' || true)
+            [ "$got" = "$want" ] || {
+              echo "::error::persistence.enabled=$p does not render strategy Recreate. Rendered:"
+              printf '%s\n' "${got:-<no strategy>}"
+              exit 1
+            }
+          done
+          echo "strategy: Recreate"
+
+          # With no bootstrap block the binary runs without any Control Plane
+          # identity instead of loading the one it holds. Off must still render
+          # the block, carrying only the name the Control Plane's certificate
+          # is checked against.
+          config_json -f "$rendered" --set bootstrap.enabled=false \
+            | jq -e '.bootstrap == {"server_name": "controlplane.sessionlayer.svc"}' >/dev/null \
+            || { echo "::error::bootstrap.enabled=false did not render a bootstrap block of only server_name"; exit 1; }
+          config_json -f "$rendered" --set bootstrap.enabled=false --set controlPlane.serverName=cp.example.internal \
+            | jq -e '.bootstrap == {"server_name": "cp.example.internal"}' >/dev/null \
+            || { echo "::error::controlPlane.serverName did not reach bootstrap.server_name with bootstrap off"; exit 1; }
+          config_json -f "$rendered" \
+            | jq -e '.bootstrap | keys == ["ca_cert_path", "enrollment_token", "gateway_name", "server_name"]' >/dev/null \
+            || { echo "::error::bootstrap.enabled=true no longer renders the full enrollment block"; exit 1; }
+          echo "bootstrap.enabled=false: {\"server_name\": ...}"
+
+          # The plain manifest is the reference the chart translates.
+          report=$(kubeconform -strict -summary -output json \
+            -schema-location default -kubernetes-version "$KUBE_VERSION" "$raw")
+          echo "$report" | jq -c '.summary'
+          echo "$report" | jq -e \
+            '.summary.valid > 0 and .summary.invalid == 0
+             and .summary.errors == 0 and .summary.skipped == 0' >/dev/null
+          grep -qx '  replicas: 1' "$raw" \
+            || { echo "::error::$raw does not run one replica"; exit 1; }
+          got=$(grep -A1 '^  strategy:$' "$raw" || true)
+          [ "$got" = "$want" ] || { echo "::error::$raw does not use strategy Recreate"; exit 1; }
+          want=$(printf '%s\n' \
+            '        - name: data' \
+            '          persistentVolumeClaim:' \
+            '            claimName: sessionlayer-gateway-data')
+          got=$(data_volume < "$raw")
+          [ "$got" = "$want" ] || {
+            echo "::error::$raw does not keep the identity in its claim:"
+            printf '%s\n' "$got"
+            exit 1
+          }
+          grep -A2 '^kind: PersistentVolumeClaim$' "$raw" | grep -x '  name: sessionlayer-gateway-data' >/dev/null \
+            || { echo "::error::$raw declares no claim named sessionlayer-gateway-data"; exit 1; }
+          echo "$raw: one replica, Recreate, claim sessionlayer-gateway-data"
 
       - name: Assert the chart and the image agree on the runtime uid
         run: |
