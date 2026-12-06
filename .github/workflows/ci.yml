@@ -70,6 +70,15 @@ jobs:
       - name: cargo nextest
         run: cargo nextest run --all-features
 
+      # The vendored russh is its own workspace, so nextest above never reaches it.
+      # Its SessionLayer patches carry their own tests
+      # (third_party/russh/SESSIONLAYER-PATCHES.md); run them with the features the
+      # Gateway builds it with.
+      - name: vendored russh patch tests
+        run: >-
+          cargo test --manifest-path third_party/russh/Cargo.toml
+          --no-default-features --features ring --lib -- server::encrypted::tests
+
       - name: cargo audit
         run: cargo audit -D warnings
 

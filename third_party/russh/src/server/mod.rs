@@ -211,6 +211,33 @@ impl Auth {
     }
 }
 
+/// [SessionLayer patch] The FIDO assertion a security-key (`sk-*`) signature
+/// carries after the signature proper (OpenSSH PROTOCOL.u2f): the authenticator
+/// flags byte and the signature counter. The signature covers both, so once
+/// russh has verified it they are what the authenticator asserted. Neither
+/// russh nor `ssh-key` checks them: see
+/// [`Handler::auth_publickey_with_sk_assertion`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkAssertion {
+    pub flags: u8,
+    pub counter: u32,
+}
+
+impl SkAssertion {
+    /// User presence (a touch): `SSH_SK_USER_PRESENCE_REQD` in OpenSSH's `sk-api.h`.
+    pub const USER_PRESENT: u8 = 0x01;
+    /// User verification (a PIN or biometric): `SSH_SK_USER_VERIFICATION_REQD`.
+    pub const USER_VERIFIED: u8 = 0x04;
+
+    pub fn user_present(&self) -> bool {
+        self.flags & Self::USER_PRESENT != 0
+    }
+
+    pub fn user_verified(&self) -> bool {
+        self.flags & Self::USER_VERIFIED != 0
+    }
+}
+
 /// Server handler. Each client will have their own handler.
 ///
 /// Note: this is an async trait. The trait functions return `impl Future`,
@@ -289,6 +316,25 @@ pub trait Handler: Sized {
         async { Ok(Auth::reject()) }
     }
 
+    /// [SessionLayer patch] Check authentication using the "publickey" method
+    /// for a plain public key, with the FIDO assertion of its signature. russh
+    /// calls this, not [`Handler::auth_publickey`], once the signature has been
+    /// verified. `sk_assertion` is `Some` exactly when the key is a security key
+    /// (`sk-*`): russh refuses a security-key signature labelled with any other
+    /// algorithm before this point. A handler that requires user presence or
+    /// user verification checks them here, as sshd does after its signature
+    /// check: nothing earlier does. The default ignores the assertion and calls
+    /// [`Handler::auth_publickey`].
+    #[allow(unused_variables)]
+    fn auth_publickey_with_sk_assertion(
+        &mut self,
+        user: &str,
+        public_key: &ssh_key::PublicKey,
+        sk_assertion: Option<SkAssertion>,
+    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+        self.auth_publickey(user, public_key)
+    }
+
     /// Check authentication using an OpenSSH certificate. This method
     /// is called after the signature has been verified and key
     /// ownership has been confirmed.
@@ -302,6 +348,23 @@ pub trait Handler: Sized {
         certificate: &Certificate,
     ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
         async { Ok(Auth::reject()) }
+    }
+
+    /// [SessionLayer patch] Check authentication using an OpenSSH certificate,
+    /// with the FIDO assertion of its signature: as
+    /// [`Handler::auth_publickey_with_sk_assertion`], for a certificate whose
+    /// certified key is a security key (`sk-*-cert-v01@openssh.com`). russh calls
+    /// this, not [`Handler::auth_openssh_certificate`], once the signature has
+    /// been verified. The default ignores the assertion and calls
+    /// [`Handler::auth_openssh_certificate`].
+    #[allow(unused_variables)]
+    fn auth_openssh_certificate_with_sk_assertion(
+        &mut self,
+        user: &str,
+        certificate: &Certificate,
+        sk_assertion: Option<SkAssertion>,
+    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+        self.auth_openssh_certificate(user, certificate)
     }
 
     /// Check authentication using the "keyboard-interactive"
