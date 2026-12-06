@@ -548,6 +548,7 @@ anchor_and_await_healthy_node() {
   await_node_health healthy
   [[ "$NODE_OWNER" == "$GW_NAME" ]] || die "node is healthy but owned by '$NODE_OWNER', not '$GW_NAME'"
   ok "node $NODE_NAME joined, anchored, healthy, owningGateway=$GW_NAME"
+  await_agent_on_gateway
 }
 
 # ── the Dashboard chart ───────────────────────────────────────────────────────
@@ -593,6 +594,22 @@ assert_network_policy_enforced() {
 }
 
 # ── sessions and recordings ───────────────────────────────────────────────────
+# A session reaches the node only over the Agent's control channel to the Gateway pod
+# serving it, so that channel has to be registered on the CURRENT pod. After a
+# restart the Control Plane can still read the node as healthy from the previous
+# pod's channel, and the Agent may first have attached to the old pod while it
+# drained, so neither is the signal.
+await_agent_on_gateway() {
+  local pod deadline=$((SECONDS + 180))
+  pod="$(pod_of sessionlayer-gateway)"
+  until grep -qF "agent control channel registered" <<<"$(k logs "$pod" 2>/dev/null)"; do
+    [[ $SECONDS -lt $deadline ]] \
+      || die "the Agent never registered its control channel on Gateway pod $pod\n--- gateway ---\n$(k logs "$pod" 2>&1 | tail -30)\n--- agent ---\n$(k logs "ds/$AGENT_RELEASE" 2>&1 | tail -30)"
+    sleep 2
+  done
+  ok "the Agent's control channel is registered on Gateway pod $pod"
+}
+
 run_session() {
   local label="$1" marker out
   SESSIONS_RUN=$((SESSIONS_RUN + 1))
@@ -692,6 +709,7 @@ restart_both_pods() {
   k logs "$gw_new" --previous > "$WORKDIR/gateway-replacement-previous.log" 2>&1 || true
   await_node_health healthy
   [[ "$NODE_OWNER" == "$GW_NAME" ]] || die "after the restart the node is owned by '$NODE_OWNER', not '$GW_NAME'"
+  await_agent_on_gateway
   ok "both pods replaced ($gw_new, $agent_new); both loaded their persisted identities; node healthy again"
 }
 
@@ -711,6 +729,7 @@ rollout_gateway() {
   [[ "$after" != "$before" ]] || die "the rollout did not replace the Gateway pod"
   assert_identity_loaded Gateway "pod/$after" "loaded persisted mTLS identity" "enrolling with the Control Plane"
   await_node_health healthy
+  await_agent_on_gateway
   ok "Gateway rolled to $after under Recreate and loaded its identity"
 }
 

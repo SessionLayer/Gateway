@@ -39,7 +39,9 @@ version and SHA-256 in the workflow, and the kind node image by digest.
 9. Both the Gateway pod and the Agent pod are deleted. Their tokens are spent, so
    the replacements must load the identity from their volumes (the Gateway PVC,
    the Agent hostPath); both logs are checked for that, and the Gateway's Control
-   Plane record must be unchanged. Session 2 and its recording.
+   Plane record must be unchanged. Before each session the Agent's control channel
+   must be registered on the Gateway pod now serving, which the Control Plane's
+   node health cannot show right after a restart. Session 2 and its recording.
 10. The Gateway Deployment is rolled. The identity store's exclusive lock means only
    `strategy: Recreate` can finish that rollout. Session 3 and its recording.
 
