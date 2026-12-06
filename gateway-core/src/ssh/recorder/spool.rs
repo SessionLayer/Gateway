@@ -575,6 +575,67 @@ fn owner_only_new(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
+/// The largest sidecar read back. One this Gateway wrote is two IDs in JSON.
+const META_MAX_BYTES: u64 = 4096;
+
+/// Reads a spool file's sidecar. It is read only at start-up, from a directory a
+/// previous process left, so it is opened without following a link and without waiting
+/// on a FIFO or device, and only a small regular file is read.
+fn read_meta(path: &Path) -> Option<SpoolMeta> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path).ok()?;
+    let m = file.metadata().ok()?;
+    if !m.is_file() || m.len() > META_MAX_BYTES {
+        return None;
+    }
+    let mut b = Vec::new();
+    file.take(META_MAX_BYTES + 1).read_to_end(&mut b).ok()?;
+    if b.len() as u64 > META_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&b).ok()
+}
+
+/// Refuses a spool directory that anyone but its owner can write: another user could
+/// plant or swap the files the start-up quarantine reads and moves.
+pub fn check_spool_dir(dir: &Path) -> io::Result<()> {
+    let meta = std::fs::metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the recording spool {} is not a directory", dir.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the recording spool {} has mode {:o}; it must be writable by its owner only (chmod go-w)",
+                    dir.display(),
+                    mode & 0o7777
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn meta_path(spool: &Path) -> PathBuf {
     spool.with_extension(META_SUFFIX.trim_start_matches('.'))
 }
@@ -612,6 +673,12 @@ pub fn quarantine(dir: &Path) -> Vec<Quarantined> {
         }
     };
     let qdir = quarantine_dir(dir);
+    // A `quarantine` that is a link (or anything but a directory) would send the
+    // recordings somewhere else.
+    if std::fs::symlink_metadata(&qdir).is_ok_and(|m| !m.is_dir()) {
+        tracing::error!(dir = %qdir.display(), alert = "recording_spool_quarantine_failed", "the recording spool quarantine is not a directory; leftover spool files stay where they are");
+        return Vec::new();
+    }
     let mut moved = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -634,9 +701,7 @@ pub fn quarantine(dir: &Path) -> Vec<Quarantined> {
             return moved;
         }
         let src = entry.path();
-        let meta: Option<SpoolMeta> = std::fs::read(meta_path(&src))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
+        let meta = read_meta(&meta_path(&src));
         let dst = qdir.join(name);
         if let Err(e) = std::fs::rename(&src, &dst) {
             tracing::error!(file = %src.display(), error = %e, alert = "recording_spool_quarantine_failed", "could not move a leftover recording spool file into quarantine");
@@ -1036,6 +1101,7 @@ mod tests {
     use super::super::writer::{Finished, Params, Randomness, Writer};
     use super::*;
     use p256::elliptic_curve::Generate;
+    use std::time::Duration;
 
     const MIB: u64 = 1 << 20;
 
@@ -1196,6 +1262,103 @@ mod tests {
             quarantine(dir.path()).is_empty(),
             "the quarantine is not re-quarantined"
         );
+    }
+
+    /// Quarantines `dir` on another thread, failing the test if it does not return.
+    fn quarantine_within(dir: &Path, limit: Duration) -> Vec<Quarantined> {
+        let dir = dir.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(quarantine(&dir));
+        });
+        rx.recv_timeout(limit)
+            .expect("the start-up quarantine must not block on a sidecar")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_sidecar_neither_hangs_the_start_nor_names_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, p) = create_spool_file(Some(dir.path().to_path_buf()), "rec-1", "s").unwrap();
+        drop(f);
+        std::fs::remove_file(meta_path(&p)).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(meta_path(&p))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let q = quarantine_within(dir.path(), Duration::from_secs(10));
+        assert_eq!(q.len(), 1, "the spool file itself is still kept");
+        assert_eq!(q[0].recording_id, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_sidecar_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let planted = elsewhere.path().join("meta");
+        std::fs::write(&planted, br#"{"recording_id":"planted","session_id":"s"}"#).unwrap();
+        let (f, p) = create_spool_file(Some(dir.path().to_path_buf()), "rec-1", "s").unwrap();
+        drop(f);
+        std::fs::remove_file(meta_path(&p)).unwrap();
+        std::os::unix::fs::symlink(&planted, meta_path(&p)).unwrap();
+        let q = quarantine_within(dir.path(), Duration::from_secs(10));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].recording_id, None, "a linked sidecar is not read");
+        assert!(planted.exists(), "and its target is left alone");
+    }
+
+    #[test]
+    fn an_oversized_sidecar_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, p) = create_spool_file(Some(dir.path().to_path_buf()), "rec-1", "s").unwrap();
+        drop(f);
+        let big = serde_json::to_vec(&SpoolMeta {
+            recording_id: "r".repeat(META_MAX_BYTES as usize),
+            session_id: "s".into(),
+        })
+        .unwrap();
+        std::fs::write(meta_path(&p), big).unwrap();
+        let q = quarantine_within(dir.path(), Duration::from_secs(10));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].recording_id, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_quarantine_directory_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), quarantine_dir(dir.path())).unwrap();
+        let (f, p) = create_spool_file(Some(dir.path().to_path_buf()), "rec-1", "s").unwrap();
+        drop(f);
+        assert!(quarantine(dir.path()).is_empty());
+        assert!(p.exists(), "left where it is");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spool_directory_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let set = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for ok in [0o700, 0o750, 0o755, 0o2750] {
+            set(ok);
+            check_spool_dir(dir.path()).unwrap();
+        }
+        for bad in [0o770, 0o2770, 0o707, 0o777, 0o1777] {
+            set(bad);
+            let err = check_spool_dir(dir.path()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "mode {bad:o}");
+        }
+        set(0o700);
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(check_spool_dir(&file).is_err(), "not a directory");
     }
 
     /// A crash of the Gateway costs at most one flush interval: the first timer flush
