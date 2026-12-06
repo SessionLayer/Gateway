@@ -3329,11 +3329,11 @@ assert_break_glass() {
   alerts="$(breakglass_alerts)"; auth="$(breakglass_authentications fido2)"; pending="$(breakglass_activations pending)"
   unverified="$(security_alerts breakglass_unverified)"
   denials="$(breakglass_resolve_denials user_verification_missing 0x01 "$touch_only_cred")"
-  before="$(gateway_log_plain | grep -c 'breakglass_user_verification_missing' || true)"
+  before="$(gateway_log_plain | grep -c 'sk_user_verification_absent' || true)"
   rc=0; out="$(sk_key_attempt "$D/bg-touch-only" 'echo BG_TOUCH_ONLY_SHOULD_NOT_RUN')" || rc=$?
   [[ $rc -ne 0 ]] && ! grep -q BG_TOUCH_ONLY_SHOULD_NOT_RUN <<<"$out" \
     || die "a break-glass key that signed without user verification logged in: $out"
-  after="$(gateway_log_plain | grep -c 'breakglass_user_verification_missing' || true)"
+  after="$(gateway_log_plain | grep -c 'sk_user_verification_absent' || true)"
   [[ "$after" -gt "$before" ]] \
     || die "the touch-only key was refused, but gateway.log does not show the missing user verification\n$(breakglass_diagnostics)"
   [[ "$(breakglass_alerts)" == "$alerts" && "$(breakglass_authentications fido2)" == "$auth" \

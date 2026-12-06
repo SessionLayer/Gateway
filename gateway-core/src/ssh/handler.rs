@@ -1654,15 +1654,23 @@ impl Handler for SshHandler {
         // whether it is provisioned for break-glass -- without tripping the alert path that
         // makes break-glass probing visible. The OTP path already keeps this uniform.
         let mut pin = None;
-        if break_glass_key && !break_glass_assertion_accepted(sk_assertion) {
-            tracing::warn!(
+        // Without user verification a security key never opens a break-glass session. The
+        // Control Plane is still told, with the flags, so that it audits and alerts on a
+        // registered key used without its PIN, and any token it returns is ignored. Most
+        // such keys are ordinary touch-only FIDO2 keys, not break-glass credentials, so the
+        // Gateway logs this at info, not as a refused break-glass attempt.
+        let break_glass_ineligible =
+            break_glass_key && !break_glass_assertion_accepted(sk_assertion);
+        // Decided from what this signature proved: see `auto_pin_candidate`.
+        let pin_candidate = auto_pin_candidate(public_key.algorithm(), sk_assertion);
+        if break_glass_ineligible {
+            tracing::info!(
                 source_ip = %self.source_ip,
                 session_id = %self.session_id,
                 algorithm = %public_key.algorithm().as_str(),
                 sk_flags = sk_assertion.map(|a| a.flags),
-                outcome = "policy_denied",
-                reason = "breakglass_user_verification_missing",
-                "break-glass security key signed without both user presence and user verification; not a break-glass login - trying the pin path"
+                reason = "sk_user_verification_absent",
+                "security key signed without user verification; not eligible for break-glass - trying the pin path"
             );
             let (bg, resolved_pin) = self
                 .resolve_break_glass_and_pin(public_key, &fingerprint, sk_assertion)
@@ -1696,17 +1704,23 @@ impl Handler for SshHandler {
             }
             Ok(_) => {
                 tracing::info!(source_ip = %self.source_ip, "offered key is not pinned; degrading");
-                self.pin_request_mut().note_proven_key(&fingerprint);
+                if pin_candidate {
+                    self.pin_request_mut().note_proven_key(&fingerprint);
+                }
                 Ok(self.reject_and_degrade())
             }
             Err(e) if e.is_cp_down() => {
                 self.note_cp_down("publickey-pin");
-                self.pin_request_mut().note_proven_key(&fingerprint);
+                if pin_candidate {
+                    self.pin_request_mut().note_proven_key(&fingerprint);
+                }
                 Ok(self.reject_and_degrade())
             }
             Err(e) => {
                 tracing::warn!(error = %e, source_ip = %self.source_ip, "pin resolution failed; degrading");
-                self.pin_request_mut().note_proven_key(&fingerprint);
+                if pin_candidate {
+                    self.pin_request_mut().note_proven_key(&fingerprint);
+                }
                 Ok(self.reject_and_degrade())
             }
         }
@@ -2226,6 +2240,25 @@ fn is_break_glass_algorithm(alg: Algorithm) -> bool {
 /// qualifies. Other keys carry no FIDO flags and are not affected.
 fn security_key_presence_ok(alg: Algorithm, sk_assertion: Option<SkAssertion>) -> bool {
     !is_security_key_algorithm(&alg) || sk_assertion.is_some_and(|a| a.user_present())
+}
+
+/// Whether a key whose signature russh verified, and which resolved no pin, may be offered
+/// for auto-pin after an OTP or device-flow login on the same connection (FR-AUTH-10).
+///
+/// A plain key qualifies: its signature proves possession. A security key qualifies only if
+/// its signature asserted user presence (a touch, `security_key_presence_ok`); without that,
+/// the "proof" is a stolen authenticator answering on its own. The hook already refuses such
+/// a signature before this is asked; the check stays here so a pin never depends on that
+/// ordering.
+///
+/// User verification is not required: a touch-only key, the usual FIDO2 setup, qualifies
+/// like any other key the user proved they hold. Whether a key is a registered break-glass
+/// credential is not in its flags, and the Control Plane's break-glass answer never
+/// discloses it, so the Gateway cannot tell and does not try. The Control Plane refuses to
+/// pin any fingerprint registered as a break-glass credential: pinned, a key that needs
+/// user verification for break-glass would get in with a touch alone.
+fn auto_pin_candidate(algorithm: Algorithm, sk_assertion: Option<SkAssertion>) -> bool {
+    security_key_presence_ok(algorithm, sk_assertion)
 }
 
 /// FR-ACC-6 as decided by Q-8=a: a break-glass signature must assert both user
@@ -2830,6 +2863,35 @@ mod tests {
         }
         // Plain keys carry no FIDO flags; the rule does not apply to them.
         assert!(security_key_presence_ok(Algorithm::Ed25519, None));
+    }
+
+    #[test]
+    fn only_keys_whose_signature_asserted_user_presence_are_auto_pin_candidates() {
+        let sk = |flags| Some(SkAssertion { flags, counter: 1 });
+        assert!(
+            auto_pin_candidate(Algorithm::Ed25519, None),
+            "a plain key's verified signature proves possession"
+        );
+        assert!(
+            auto_pin_candidate(Algorithm::SkEd25519, sk(0x01)),
+            "a touch-only security key, the usual FIDO2 setup"
+        );
+        assert!(
+            auto_pin_candidate(Algorithm::SkEcdsaSha2NistP256, sk(0x05)),
+            "a security key with a touch and a PIN"
+        );
+        assert!(
+            !auto_pin_candidate(Algorithm::SkEd25519, sk(0x04)),
+            "no touch: the authenticator answered on its own"
+        );
+        assert!(
+            !auto_pin_candidate(Algorithm::SkEcdsaSha2NistP256, sk(0x00)),
+            "no flags at all"
+        );
+        assert!(
+            !auto_pin_candidate(Algorithm::SkEd25519, None),
+            "a security key without an assertion"
+        );
     }
 
     #[test]

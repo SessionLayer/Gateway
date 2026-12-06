@@ -336,6 +336,8 @@ struct MockState {
     /// Live pin tokens minted by OTP and device-flow resolutions: token -> (gateway, identity).
     /// Single-use, consumed by the Authorize that carries one (FR-AUTH-10).
     pin_tokens: Mutex<HashMap<String, (String, String)>>,
+    /// Auto pins refused, as (fingerprint, reason): the real CP's `pin.create` denied rows.
+    auto_pin_refusals: Mutex<Vec<(String, String)>>,
     otps: Mutex<HashMap<String, ResolvedRecord>>,
     device_flow_template: Mutex<Option<DeviceFlowTemplate>>,
     device_flow_targets: Mutex<Vec<(String, String)>>,
@@ -440,8 +442,22 @@ impl MockState {
     }
 
     /// The auto pin the real CP creates on ALLOW: the request's identity and source, the
-    /// allowed login as principal. Nothing here comes from the pin fields but the key.
+    /// allowed login as principal. Nothing here comes from the pin fields but the key. Like
+    /// the real CP, it refuses a fingerprint registered as a break-glass credential, and the
+    /// decision stands.
     fn auto_pin(&self, r: &AuthorizeRequest) {
+        let break_glass = self.break_glass_keys.lock().unwrap().keys().any(|blob| {
+            ssh_key::PublicKey::from_bytes(blob).is_ok_and(|k| {
+                k.fingerprint(ssh_key::HashAlg::Sha256).to_string() == r.pin_public_key_fingerprint
+            })
+        });
+        if break_glass {
+            self.auto_pin_refusals.lock().unwrap().push((
+                r.pin_public_key_fingerprint.clone(),
+                "fingerprint_is_breakglass_credential".to_string(),
+            ));
+            return;
+        }
         self.pins.lock().unwrap().insert(
             r.pin_public_key_fingerprint.clone(),
             ResolvedRecord {
@@ -1995,6 +2011,7 @@ impl MockCpBuilder {
             negotiate_calls: std::sync::atomic::AtomicUsize::new(0),
             pins: Mutex::new(HashMap::new()),
             pin_tokens: Mutex::new(HashMap::new()),
+            auto_pin_refusals: Mutex::new(Vec::new()),
             otps: Mutex::new(HashMap::new()),
             device_flow_template: Mutex::new(None),
             device_flow_targets: Mutex::new(Vec::new()),
@@ -2298,6 +2315,11 @@ impl MockCp {
     /// The source_ip of every ResolveOtp the mock has received, in order.
     pub fn resolve_otp_sources(&self) -> Vec<String> {
         self.state.resolve_otp_sources.lock().unwrap().clone()
+    }
+
+    /// The auto pins refused so far, as (fingerprint, reason).
+    pub fn auto_pin_refusals(&self) -> Vec<(String, String)> {
+        self.state.auto_pin_refusals.lock().unwrap().clone()
     }
 
     /// The identity a fingerprint is pinned to, if any.

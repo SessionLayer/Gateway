@@ -1682,3 +1682,170 @@ async fn lock_set_survives_cp_loss_and_new_channels_are_refused() -> anyhow::Res
     drop(node);
     Ok(())
 }
+
+/// `sk_ssh` with keyboard-interactive after the key, answered through SSH_ASKPASS: the
+/// way a user whose key authenticates nothing on its own logs in with a passcode.
+fn sk_then_ki_ssh(port: u16, key_path: &str, command: &str) -> Vec<String> {
+    [
+        "ssh",
+        "-p",
+        &port.to_string(),
+        "-i",
+        key_path,
+        "-o",
+        &format!("SecurityKeyProvider={SK_PROVIDER}"),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "PreferredAuthentications=publickey,keyboard-interactive",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "ConnectTimeout=30",
+        "deploy%node-bg@127.0.0.1",
+        command,
+    ]
+    .iter()
+    .map(|a| (*a).to_string())
+    .collect()
+}
+
+/// FR-AUTH-10 meets FR-ACC-6 (decision b). A touch-only security key (user presence, no
+/// user verification: the usual FIDO2 setup) is proven like any other key, so an OTP login
+/// on the same connection pins it, and the next connection gets in on the key alone. The
+/// Gateway cannot tell from the flags whether such a key is a registered break-glass
+/// credential, so it offers that one too: the Control Plane refuses to pin it (here the
+/// mock, which mirrors the real CP's `fingerprint_is_breakglass_credential` refusal), and
+/// the login stands. A key signed without a touch is never offered.
+#[tokio::test]
+async fn a_touch_only_security_key_is_auto_pinned_unless_it_is_a_break_glass_credential(
+) -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let (store, s3) = start_seaweedfs().await?;
+    cp.set_s3_target(s3);
+    cp.set_customer_key(
+        "ck",
+        customer_keypair(),
+        KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
+    );
+    cp.register_node(NODE_ID);
+    cp.allow("alice", NODE_ID, "deploy");
+
+    let host_key = gen_key(Algorithm::Ed25519);
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    wire_node(&cp, &host_key, node_port);
+    let recorder = RecorderConfig {
+        strict: false,
+        ..RecorderConfig::default()
+    };
+    let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config(recorder))).await;
+    let client = client_container().await;
+    let otp_env = |otp: &str| {
+        vec![
+            ("SSH_ASKPASS".to_string(), "/askpass.sh".to_string()),
+            ("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()),
+            ("SL_CODE".to_string(), otp.to_string()),
+        ]
+    };
+
+    // 1. Touch-only, no break-glass credential: offered, pinned, and the reconnect is silent.
+    let touch = enroll_sk(&client, "ecdsa-sk", &[], "/root/touch_only").await?;
+    let touch_fp = touch.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    cp.register_otp("otp-touch-only", "alice", &["deploy"]);
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        sk_then_ki_ssh(gw_port, "/root/touch_only", "echo OTP_TOUCH_ONLY"),
+        otp_env("otp-touch-only"),
+    )
+    .await;
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(stdout.contains("OTP_TOUCH_ONLY"), "stdout={stdout}");
+    let req = cp.last_authorize_request().expect("an Authorize");
+    assert_eq!(
+        req.pin_public_key_fingerprint, touch_fp,
+        "a touch-only security key is offered for auto-pin"
+    );
+    assert!(!req.pin_token.is_empty());
+    assert_eq!(cp.pinned_identity(&touch_fp).as_deref(), Some("alice"));
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        sk_ssh(gw_port, "/root/touch_only", "echo PINNED_TOUCH_ONLY"),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        code,
+        Some(0),
+        "the pinned touch-only key gets in on its own; stderr={stderr}"
+    );
+    assert!(stdout.contains("PINNED_TOUCH_ONLY"), "stdout={stdout}");
+
+    // 2. Touch-only and registered as break-glass: the Gateway offers it (it cannot know),
+    //    the CP refuses the pin, and the login stands.
+    let bg = enroll_sk(&client, "ecdsa-sk", &[], "/root/touch_only_bg").await?;
+    let bg_fp = bg.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    cp.register_break_glass_key(bg.to_bytes()?, "breakglass-admin", &["deploy"]);
+    cp.register_otp("otp-touch-only-bg", "alice", &["deploy"]);
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        sk_then_ki_ssh(gw_port, "/root/touch_only_bg", "echo OTP_TOUCH_ONLY_BG"),
+        otp_env("otp-touch-only-bg"),
+    )
+    .await;
+    assert_eq!(
+        code,
+        Some(0),
+        "the CP's refusal to pin never changes the decision; stderr={stderr}"
+    );
+    assert!(stdout.contains("OTP_TOUCH_ONLY_BG"), "stdout={stdout}");
+    let req = cp.last_authorize_request().expect("an Authorize");
+    assert_eq!(req.pin_public_key_fingerprint, bg_fp);
+    assert_eq!(cp.pinned_identity(&bg_fp), None);
+    assert!(
+        cp.auto_pin_refusals().contains(&(
+            bg_fp.clone(),
+            "fingerprint_is_breakglass_credential".to_string()
+        )),
+        "refusals={:?}",
+        cp.auto_pin_refusals()
+    );
+    assert_eq!(
+        cp.breakglass_activation_count(),
+        0,
+        "without user verification it opened no break-glass session"
+    );
+
+    // 3. No touch: never offered, so nothing is pinned.
+    let no_touch = enroll_sk(
+        &client,
+        "ecdsa-sk",
+        &["no-touch-required"],
+        "/root/no_touch",
+    )
+    .await?;
+    let no_touch_fp = no_touch.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+    cp.register_otp("otp-no-touch", "alice", &["deploy"]);
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        sk_then_ki_ssh(gw_port, "/root/no_touch", "echo OTP_NO_TOUCH"),
+        otp_env("otp-no-touch"),
+    )
+    .await;
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(stdout.contains("OTP_NO_TOUCH"), "stdout={stdout}");
+    let req = cp.last_authorize_request().expect("an Authorize");
+    assert!(
+        req.pin_public_key_fingerprint.is_empty() && req.pin_token.is_empty(),
+        "a key signed without a touch is never offered for auto-pin: {:?}",
+        req.pin_public_key_fingerprint
+    );
+    assert_eq!(cp.pinned_identity(&no_touch_fp), None);
+
+    drop(client);
+    drop(node);
+    drop(store);
+    Ok(())
+}
