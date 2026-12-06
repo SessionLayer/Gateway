@@ -148,6 +148,13 @@ spec:
                     - key: {{ $.Values.trustAnchor.key }}
                       path: {{ $.Values.trustAnchor.key }}
               {{- end }}
+              {{- with .Values.ssh.recorder.uploadCa.existingConfigMap }}
+              - configMap:
+                  name: {{ . }}
+                  items:
+                    - key: {{ $.Values.ssh.recorder.uploadCa.key }}
+                      path: {{ include "sessionlayer-gateway.recorderUploadCaPath" $ | base }}
+              {{- end }}
         {{- if .Values.tmpVolume.enabled }}
         - name: tmp
           emptyDir:

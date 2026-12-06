@@ -17,6 +17,14 @@ trustAnchor:
   existingConfigMap: sessionlayer-bootstrap-ca
   key: ca.pem
 
+# The Secret's gateway.json points ssh.recorder.upload_ca_pem_path at
+# /etc/sessionlayer/recorder-upload-ca.pem, where this is projected.
+ssh:
+  recorder:
+    uploadCa:
+      existingConfigMap: sessionlayer-worm-ca
+      key: ca.pem
+
 service:
   type: LoadBalancer
   annotations:

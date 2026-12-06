@@ -808,3 +808,111 @@ async fn a_pushed_lock_denies_a_new_session() -> anyhow::Result<()> {
     drop(store);
     Ok(())
 }
+
+/// A one-shot https object store: reads a single PUT, answers 200 with a version id, and yields
+/// the body it received - or `None` when the TLS handshake never completes.
+async fn spawn_https_store(
+    leaf: support::IssuedLeaf,
+) -> (u16, tokio::task::JoinHandle<Option<Vec<u8>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let config = support::raw_server_config(leaf.cert_der, leaf.key_pkcs8_der, None);
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let store = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.ok()?;
+        let mut tls = acceptor.accept(tcp).await.ok()?;
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let n = tls.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            request.extend_from_slice(&chunk[..n]);
+            if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))?
+            .trim()
+            .parse()
+            .ok()?;
+        while request.len() < head_end + len {
+            let n = tls.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            request.extend_from_slice(&chunk[..n]);
+        }
+        tls.write_all(
+            b"HTTP/1.1 200 OK\r\nx-amz-version-id: v-https-1\r\ncontent-length: 0\r\n\r\n",
+        )
+        .await
+        .ok()?;
+        let _ = tls.shutdown().await;
+        Some(request[head_end..head_end + len].to_vec())
+    });
+    (port, store)
+}
+
+/// An https store is trusted through `upload_ca_pem_path` and nothing else: with the CA file the
+/// PUT lands, with no CA it never leaves the Gateway, and a store whose certificate another CA
+/// signed is refused at the handshake.
+#[tokio::test]
+async fn https_upload_trusts_exactly_the_configured_ca() {
+    use gateway_core::ssh::recorder::upload::{
+        build_upload_tls, HttpUploader, UploadError, UploadSource,
+    };
+    use std::collections::BTreeMap;
+
+    gateway_core::tls::install_ring_provider();
+    let store_ca = support::TestCa::generate("object store CA");
+    let issue = |ca: &support::TestCa| {
+        ca.issue_leaf(
+            "127.0.0.1",
+            vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth],
+            rcgen::date_time_ymd(2020, 1, 1),
+            rcgen::date_time_ymd(2100, 1, 1),
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("store-ca.pem");
+    std::fs::write(&ca_path, store_ca.cert_pem()).unwrap();
+    let tls = build_upload_tls(&std::fs::read(&ca_path).unwrap()).unwrap();
+    let uploader = HttpUploader::new(Duration::from_secs(5), true, Some(tls));
+    let body = bytes::Bytes::from_static(b"sealed recording frames");
+    let headers = BTreeMap::new();
+
+    let (port, store) = spawn_https_store(issue(&store_ca)).await;
+    let url = format!("https://127.0.0.1:{port}/recordings/obj-1?X-Amz-Signature=abc");
+    let version = uploader
+        .put(&url, &headers, &UploadSource::Mem(body.clone()))
+        .await
+        .expect("the PUT verifies the store against the configured CA");
+    assert_eq!(version.as_deref(), Some("v-https-1"));
+    assert_eq!(store.await.unwrap().as_deref(), Some(&body[..]));
+
+    let no_ca = HttpUploader::new(Duration::from_secs(5), true, None);
+    let err = no_ca
+        .put(&url, &headers, &UploadSource::Mem(body.clone()))
+        .await
+        .expect_err("an https store with no CA configured is refused");
+    assert!(matches!(err, UploadError::NoTls), "{err:?}");
+
+    let (port, store) = spawn_https_store(issue(&support::TestCa::generate("another CA"))).await;
+    let err = uploader
+        .put(
+            &format!("https://127.0.0.1:{port}/recordings/obj-2"),
+            &headers,
+            &UploadSource::Mem(body),
+        )
+        .await
+        .expect_err("a store certificate from another CA is refused");
+    assert!(matches!(err, UploadError::Transport), "{err:?}");
+    assert_eq!(store.await.unwrap(), None, "no bytes reached that store");
+}

@@ -93,6 +93,20 @@
             "listenPort": { "$ref": "#/definitions/port" },
             "advertiseUrl": { "type": "string", "pattern": "^$|^wss://" }
           }
+        },
+        "recorder": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "uploadCa": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "existingConfigMap": { "type": "string" },
+                "key": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
         }
       }
     },

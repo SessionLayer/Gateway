@@ -54,6 +54,15 @@ ssh:
   agent:
     listenPort: 9444
     advertiseUrl: ""
+  recorder:
+    # The CA certificate(s) the recording object store's HTTPS certificate
+    # chains to, from a ConfigMap. Recordings upload over HTTPS only and the
+    # Gateway trusts no built-in root store, so without this every upload fails
+    # and the Gateway refuses to start. Rendering refuses it unset unless
+    # config.overrides turns ssh.recorder.require_https off.
+    uploadCa:
+      existingConfigMap: ""
+      key: "ca.pem"
 
 ha:
   mode: single_instance
