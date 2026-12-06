@@ -83,6 +83,12 @@ helm install gw deploy/helm/sessionlayer-gateway \
 paths above as complete values files, kept as what the chart is linted and
 schema-checked against.
 
+Each release publishes the chart, signed, to
+`oci://ghcr.io/sessionlayer/charts/sessionlayer-gateway`. Its version is the
+Gateway version without the `v`, and its `appVersion` is the image tag. To
+install a release without a checkout, replace the chart path above with
+`oci://ghcr.io/sessionlayer/charts/sessionlayer-gateway --version 1.0.0`.
+
 ## Rendering refuses these
 
 | Condition | Why |

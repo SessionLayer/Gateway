@@ -1,15 +1,40 @@
-# SessionLayer Gateway - release supply chain.
+# SessionLayer Gateway - release pipeline.
 #
-# On a `v*` tag: build the `sessionlayer-gateway` binary REPRODUCIBLY, emit a
-# CycloneDX SBOM, a SLSA build-provenance attestation, and keyless (OIDC) cosign
-# signatures - no long-lived signing key. All third-party actions are
-# SHA-pinned; the trailing `# vX.Y.Z` is the human tag. Policy: inventory +
-# integrity, NEVER an NVD/OWASP scanner.
+# A `v*` tag push releases that version. The jobs run in this order and the
+# pipeline stops at the first failure:
+#
+#   preflight     the tag is a release version above every other tag;
+#                 Cargo.toml and the chart carry it; no image or chart exists for
+#                 it yet
+#   release       reproducible binary, SBOM and SHA256SUMS, each signed and
+#                 covered by provenance, uploaded to a DRAFT release
+#   image         the multi-arch image, pushed as exactly :<tag>, signed, attested
+#   verify        signatures, provenance, SBOM, platforms, embedded version, tag
+#                 policy, and an anonymous pull
+#   chart         the Helm chart, pushed to oci://ghcr.io/sessionlayer/charts, signed
+#   verify-chart  signature, tag, and an anonymous pull of the chart
+#   publish       the draft becomes the release; an -alpha.N, -beta.N or -rc.N
+#                 tag is a prerelease and never "latest"
+#
+# One version is one set of bytes: a job that creates something (a release, an
+# image tag, a chart version) refuses to run when it already exists, so a failed
+# release is never repaired in place - the fix ships under the next version. The
+# verify jobs create nothing, so "Re-run failed jobs" may repeat them: that is how
+# a run continues once the owner has set a new GHCR package public.
+#
+# All third-party actions are SHA-pinned; the trailing `# vX.Y.Z` is the human
+# tag. Policy: inventory + integrity, NEVER an NVD/OWASP scanner.
+#
+# workflow_dispatch is a dry run of the version in Cargo.toml: every build,
+# gate and preflight check above runs; nothing is signed, attested, created or
+# pushed, and the verify and publish jobs are skipped.
 name: release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,8 +43,55 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  IMAGE: ghcr.io/sessionlayer/gateway
+  CHART_DIR: deploy/helm/sessionlayer-gateway
+  CHART_NAME: sessionlayer-gateway
+  CHART_REPO: ghcr.io/sessionlayer/charts
+  HELM_VERSION: 3.19.0
+  HELM_SHA256: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tag: ${{ steps.versions.outputs.tag }}
+      version: ${{ steps.versions.outputs.version }}
+      prerelease: ${{ steps.versions.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The tag is what every artifact is named and labelled after; Cargo.toml
+      # is what the binary reports about itself (--version-json); the chart is
+      # what names the image. All three must say the same version.
+      - name: Tag, Cargo.toml and chart agree
+        id: versions
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: .github/scripts/release-preflight.sh versions
+
+      - name: Versions only increase
+        env:
+          TAG: ${{ steps.versions.outputs.tag }}
+        run: .github/scripts/release-preflight.sh ordering
+
+      - name: No image or chart exists for this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.versions.outputs.tag }}
+          VERSION: ${{ steps.versions.outputs.version }}
+        run: |
+          set -euo pipefail
+          .github/scripts/release-preflight.sh registry-absent "${IMAGE#ghcr.io/}" "$TAG"
+          .github/scripts/release-preflight.sh registry-absent "${CHART_REPO#ghcr.io/}/${CHART_NAME}" "$VERSION"
+
   release:
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -27,26 +99,23 @@ jobs:
       id-token: write
       attestations: write
     env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
       BIN: sessionlayer-gateway
+      # The release binary is built natively on this runner; the asset name says
+      # which target that is (Q-14: <bin>-<version>-<os>-<arch>).
+      TARGET: linux-amd64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The tag is what every artifact is named and labelled after; the manifest
-      # is what the binary reports about itself. Nothing forced them to agree, so
-      # a tag on an unbumped tree would publish artifacts whose contents disagree
-      # with their names - and for the Agent that is the anti-rollback floor, not
-      # a cosmetic mismatch.
-      - name: Assert the manifest version matches the tag
-        run: |
-          set -euo pipefail
-          manifest=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [ -n "$manifest" ] || { echo "::error::could not read a version from Cargo.toml"; exit 1; }
-          echo "Cargo.toml: $manifest    tag: $GITHUB_REF_NAME"
-          [ "v$manifest" = "$GITHUB_REF_NAME" ] || {
-            echo "::error::Cargo.toml says $manifest, which does not match the tag $GITHUB_REF_NAME"
-            exit 1
-          }
+      # Drafts are visible only to a token with push access, which is why this
+      # check lives here and not in preflight.
+      - name: No release exists for this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release-preflight.sh release-absent
 
       - name: Install protoc
         run: |
@@ -61,19 +130,18 @@ jobs:
       - name: Install cargo-cyclonedx (SBOM)
         run: cargo install --locked --version 0.5.9 cargo-cyclonedx
       - name: Install cosign
+        if: github.event_name == 'push'
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
-      # SOURCE_DATE_EPOCH (tagged commit) + remapping the workspace (incl. the
-      # vendored third_party/russh), the cargo registry, AND the double-build's
-      # alternate $RUNNER_TEMP/repro target dir (below) out of the binary make it
-      # byte-reproducible for an independent rebuilder. The third rule exists
-      # because build.rs (tonic-prost-build) generates code under OUT_DIR - which
-      # lives under the target dir, not under $PWD - and a panic/track_caller
-      # location in that generated code embeds OUT_DIR's absolute path; without
-      # this rule the two builds' target dirs diverge and the digests never match
-      # (the same build.rs pattern breaks reproducibility for the Agent release too,
-      # since it generates code under OUT_DIR the same way). (Residual: the std
-      # sysroot path - bounded by pinning the exact toolchain, documented.)
+      # SOURCE_DATE_EPOCH (tagged commit) + remapping the workspace, the cargo
+      # registry, AND the double-build's alternate $RUNNER_TEMP/repro target dir
+      # (below) out of the binary make it byte-reproducible for an independent
+      # rebuilder on a different $HOME/$CARGO_HOME. The third rule exists because
+      # build.rs (tonic-prost-build) generates code under OUT_DIR - which lives
+      # under the target dir, not under $PWD - and a panic/track_caller location
+      # in that generated code embeds OUT_DIR's absolute path; without this rule
+      # the two builds' target dirs diverge and the digests never match. (Residual:
+      # the std sysroot path - bounded by pinning the exact toolchain, documented.)
       - name: Compute deterministic build env
         run: |
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
@@ -91,67 +159,123 @@ jobs:
           if [ "$d1" != "$d2" ]; then echo "::error::release binary is not reproducible"; exit 1; fi
           rm -rf "$RUNNER_TEMP/repro"
 
+      # Cargo.toml was checked in preflight; this checks the built bytes, which
+      # are what a node runs and what --version-json reports.
+      - name: Assert the binary embeds the tag's version
+        run: |
+          set -euo pipefail
+          [ "$(uname -sm)" = "Linux x86_64" ] || { echo "::error::built on $(uname -sm), but the asset is named $TARGET"; exit 1; }
+          embedded=$("target/release/$BIN" --version-json | jq -r '.version')
+          echo "$BIN --version-json: $embedded    tag: $TAG"
+          [ "$embedded" = "$VERSION" ] || { echo "::error::the binary reports version '$embedded', not $VERSION"; exit 1; }
+
       - name: Generate SBOM (CycloneDX 1.5, reproducible)
         run: |
           cargo cyclonedx -f json --spec-version 1.5 --all --describe binaries
+          # cargo-cyclonedx stamps a fresh metadata.timestamp + random serialNumber;
+          # strip them so the SBOM is byte-reproducible (cargo-cyclonedx has no
+          # --output-reproducible; 0.5.9 also caps at spec 1.5).
           jq -S 'del(.metadata.timestamp) | del(.serialNumber)' "gateway/${BIN}_bin.cdx.json" > "${BIN}.cdx.json"
           jq -e '.bomFormat=="CycloneDX" and .specVersion=="1.5" and (.components|length>0)' "${BIN}.cdx.json" >/dev/null
 
+      # Q-14 asset names: <bin>-<version>-<os>-<arch>, its SBOM beside it, one
+      # SHA256SUMS, a <file>.sigstore.json signature bundle per file, and one
+      # <bin>-<version>.provenance.sigstore.json. Staged under release-assets/,
+      # which shares no name with anything in the checkout.
+      - name: Assemble release artifacts
+        run: |
+          set -euo pipefail
+          ASSET="${BIN}-${VERSION}-${TARGET}"
+          mkdir release-assets
+          cp "target/release/$BIN" "release-assets/$ASSET"
+          cp "${BIN}.cdx.json" "release-assets/${ASSET}.cdx.json"
+          (cd release-assets && sha256sum "$ASSET" "${ASSET}.cdx.json" > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+          {
+            echo "ASSET=$ASSET"
+            echo "PROVENANCE=${BIN}-${VERSION}.provenance.sigstore.json"
+          } >> "$GITHUB_ENV"
+
       - name: Attest build provenance (SLSA)
         id: attest
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            target/release/sessionlayer-gateway
-            sessionlayer-gateway.cdx.json
+            release-assets/${{ env.ASSET }}
+            release-assets/${{ env.ASSET }}.cdx.json
+            release-assets/SHA256SUMS
 
-      - name: Keyless cosign signatures (binary + SBOM)
+      - name: Keyless cosign signatures (binary, SBOM, checksums)
+        if: github.event_name == 'push'
         run: |
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle "${BIN}.cosign.sigstore.json" "target/release/$BIN"
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle "${BIN}.cdx.json.cosign.sigstore.json" "${BIN}.cdx.json"
+          set -euo pipefail
+          for f in "release-assets/$ASSET" "release-assets/${ASSET}.cdx.json" release-assets/SHA256SUMS; do
+            cosign sign-blob --yes --new-bundle-format --bundle "${f}.sigstore.json" "$f"
+          done
 
-      # Stage every release asset under dist/, which shares no name with
-      # anything in the checkout: a bare `cp target/release/$BIN "$BIN"` would
-      # copy INTO a same-named directory (the crate directory once carried the
-      # binary's name) rather than creating a file.
-      - name: Assemble release artifacts
-        run: |
-          mkdir -p dist
-          cp "target/release/$BIN" "dist/$BIN"
-          cp "${BIN}.cdx.json" "dist/${BIN}.cdx.json"
-          cp "${BIN}.cosign.sigstore.json" "dist/${BIN}.cosign.sigstore.json"
-          cp "${BIN}.cdx.json.cosign.sigstore.json" "dist/${BIN}.cdx.json.cosign.sigstore.json"
-          cp "${{ steps.attest.outputs.bundle-path }}" "dist/${BIN}.provenance.sigstore.json"
-          (cd dist && sha256sum "$BIN" "${BIN}.cdx.json" > SHA256SUMS)
+      - name: Name the provenance bundle
+        if: github.event_name == 'push'
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" "release-assets/$PROVENANCE"
 
-      - name: Publish release
+      # The assets are checked the way an operator checks them, against this
+      # workflow on this tag, before anything is uploaded.
+      - name: Verify the release assets
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }} # via env - never interpolate a ref into the shell
         run: |
-          # view-then-create, not create-then-swallow-any-error: a bare
-          # `gh release create || echo "already exists"` treats an auth/API
-          # failure identically to "already exists" and proceeds anyway,
-          # producing a confusing failure two steps later at upload instead.
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
-            --title "Gateway $TAG" \
-            --notes "Signed, provenanced, reproducible release. Verify with cosign / gh attestation verify."
-          gh release upload "$TAG" --clobber \
-            "dist/$BIN" \
-            "dist/${BIN}.cdx.json" \
-            "dist/${BIN}.cosign.sigstore.json" \
-            "dist/${BIN}.cdx.json.cosign.sigstore.json" \
-            "dist/${BIN}.provenance.sigstore.json" \
-            "dist/SHA256SUMS"
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS
+          IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${TAG}"
+          for f in "$ASSET" "${ASSET}.cdx.json" SHA256SUMS; do
+            cosign verify-blob "$f" --bundle "${f}.sigstore.json" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+            gh attestation verify "$f" --bundle "$PROVENANCE" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "refs/tags/${TAG}"
+          done
 
-  # The container image carries the same integrity story as the binary: keyless
-  # signatures, SLSA provenance and an SBOM, all verified here before the tag is
-  # considered released. The arm64 binary is cross-compiled from the amd64 runner
-  # inside the Dockerfile rather than emulated; QEMU is registered below only so
-  # the published arm64 child can be EXECUTED during verification.
+      # A draft, so nothing is visible until the image and the chart have been
+      # verified. --verify-tag: never let this step create a tag. No --clobber
+      # anywhere: the release-absent check above means there is nothing to clobber,
+      # and an upload that would replace an asset must fail rather than succeed.
+      - name: Create the draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=(--draft --verify-tag --title "Gateway $TAG" --notes "Signed, provenanced, reproducible release. Verify with cosign / gh attestation verify.")
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$TAG" "${flags[@]}" release-assets/*
+
+          mkdir "$RUNNER_TEMP/uploaded"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/uploaded"
+          diff <(find release-assets -maxdepth 1 -type f -printf '%f\n' | sort) \
+            <(find "$RUNNER_TEMP/uploaded" -maxdepth 1 -type f -printf '%f\n' | sort) \
+            || { echo "::error::the draft's assets are not exactly the assembled set"; exit 1; }
+          for f in release-assets/*; do
+            cmp "$f" "$RUNNER_TEMP/uploaded/${f#release-assets/}" \
+              || { echo "::error::the draft's ${f#release-assets/} differs from the verified file"; exit 1; }
+          done
+          echo "draft $TAG holds: $(find release-assets -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
+
+      - name: Dry run - the assets a release would upload
+        if: github.event_name != 'push'
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          ls -l release-assets
+          echo "a release would also upload a .sigstore.json bundle per file and $PROVENANCE"
+
   image:
+    needs: [preflight, release]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -160,11 +284,87 @@ jobs:
       id-token: write
       attestations: write
     env:
-      IMAGE: ghcr.io/sessionlayer/gateway
+      TAG: ${{ needs.preflight.outputs.tag }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The arm64 binary is cross-compiled from the amd64 runner inside the
+      # Dockerfile rather than emulated, so nothing is emulated to BUILD.
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Checked again right before the push: a push replaces whatever the tag
+      # pointed at, and a re-run of this job must not replace the first run's image.
+      - name: The image tag does not exist yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release-preflight.sh registry-absent "${IMAGE#ghcr.io/}" "$TAG"
+
+      # Exactly one tag, the release tag: never latest, 1 or 1.0 (Q-14).
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          build-args: |
+            VERSION=${{ env.TAG }}
+            REVISION=${{ github.sha }}
+          sbom: true
+          provenance: mode=max
+
+      - name: Explain a refused push
+        if: failure() && steps.build.outcome == 'failure' && github.event_name == 'push'
+        run: |
+          echo "::error::If the log above says denied or permission_denied, ${IMAGE} exists but this repository's workflow may not write to it (a package left behind by a deleted repository keeps no link to this one). The owner fixes it in the package settings: Manage Actions access -> add ${GITHUB_REPOSITORY} with the Write role, or delete the stale package. Nothing was pushed, so re-running the failed jobs of this run is safe."
+
+      - name: Install cosign
+        if: github.event_name == 'push'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Sign image
+        if: github.event_name == 'push'
+        env:
+          COSIGN_YES: 'true'
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes --recursive "${IMAGE}@${DIGEST}"
+
+      - name: Attest build provenance
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  verify:
+    needs: [preflight, image]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+    steps:
       # Registering binfmt lets the arm64 child manifest be executed on this
       # amd64 runner. Without it the arm64 half of every published index would be
       # a platform nobody has ever run - a manifest that claims more than was
@@ -180,6 +380,9 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
+      # Read access, so the integrity checks below also run while the package is
+      # still private. Whether anyone else can pull it is the last check, and it
+      # is made without this login.
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -187,49 +390,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Build and push (linux/amd64 + linux/arm64)
-        id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            REVISION=${{ github.sha }}
-          sbom: true
-          provenance: mode=max
-
-      - name: Keyless cosign signature (image index + per-platform manifests)
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes --recursive "${IMAGE}@${DIGEST}"
-
-      - name: Attest build provenance (SLSA)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
-
       - name: Verify the published image
         env:
           GH_TOKEN: ${{ github.token }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
           REF="${IMAGE}@${DIGEST}"
           NAME="${IMAGE#ghcr.io/}"
-          IDENTITY="^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/tags/"
+          IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${TAG}"
 
           verify_signature() {
           	local target="$1" n
           	cosign verify \
-          		--certificate-identity-regexp "$IDENTITY" \
+          		--certificate-identity "$IDENTITY" \
           		--certificate-oidc-issuer https://token.actions.githubusercontent.com \
           		"$target" >/tmp/cosign.json
           	n=$(jq 'length' /tmp/cosign.json)
@@ -254,11 +428,12 @@ jobs:
 
           # 3. Provenance, pinned to this workflow on this tag. The bare
           #    `gh attestation verify --repo` form accepts an attestation from any
-          #    workflow in the repository, which is the weaker form.
+          #    workflow in the repository, which is the weaker form our own supply-chain
+          #    guide tells operators not to rely on.
           gh attestation verify "oci://${REF}" \
           	--repo "$GITHUB_REPOSITORY" \
           	--signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
-          	--source-ref "refs/tags/${GITHUB_REF_NAME}"
+          	--source-ref "refs/tags/${TAG}"
 
           # 4. Every platform's SBOM carries components. Summing the counts and testing
           #    the sum passes when one platform's document is empty, and the platform
@@ -272,33 +447,60 @@ jobs:
           	|| { echo "::error::an SBOM attestation is missing or lists no components"; exit 1; }
           echo "SBOM packages per platform: $(jq -c "$SBOM_COUNTS" sbom.json)"
 
-          TAG_DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${GITHUB_REF_NAME}" --format '{{json .Manifest}}' | jq -r '.digest')
+          TAG_DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r '.digest')
           [ "$TAG_DIGEST" = "$DIGEST" ] \
-          	|| { echo "::error::${IMAGE}:${GITHUB_REF_NAME} resolves to $TAG_DIGEST, not the verified $DIGEST"; exit 1; }
-          echo "tag ${GITHUB_REF_NAME} -> $TAG_DIGEST"
+          	|| { echo "::error::${IMAGE}:${TAG} resolves to $TAG_DIGEST, not the verified $DIGEST"; exit 1; }
+          echo "tag ${TAG} -> $TAG_DIGEST"
 
-          docker run --rm --platform linux/arm64 "$REF" --version
-          echo "arm64 entrypoint ran"
+          # 5. Each platform carries the tag's version: in its label, and in what its
+          #    binary reports with --version-json. Addressed by the platform
+          #    manifest's own digest, so nothing depends on which platform a
+          #    multi-arch reference happens to resolve to locally. Running the arm64
+          #    child under QEMU is also the proof that its entrypoint works.
+          jq -r '.manifests[] | select(.platform.os == "linux" and .platform.architecture != "unknown") | "\(.platform.architecture) \(.digest)"' <<<"$INDEX" \
+          | while read -r arch child; do
+          	label=$(docker buildx imagetools inspect "${IMAGE}@${child}" --format '{{json .Image}}' | jq -r '.config.Labels["org.opencontainers.image.version"]')
+          	embedded=$(docker run --rm --platform "linux/$arch" "${IMAGE}@${child}" --version-json | jq -r '.version')
+          	[ "$label" = "$TAG" ] || { echo "::error::linux/$arch version label is '$label', not $TAG"; exit 1; }
+          	[ "$embedded" = "$VERSION" ] || { echo "::error::linux/$arch binary reports version '$embedded', not $VERSION"; exit 1; }
+          	echo "linux/$arch: label $label, --version-json $embedded"
+          done
+
+          # 6. Exact version tags only (Q-14): no latest, 1 or 1.0, ever. The other
+          #    tags in the package are the sha256-<digest> tags signatures and
+          #    attestations hang off.
+          REGISTRY_TOKEN=$(curl -sS --retry 3 --retry-connrefused --max-time 30 -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+          	"https://ghcr.io/token?scope=repository:${NAME}:pull&service=ghcr.io" | jq -r '.token // empty')
+          [ -n "$REGISTRY_TOKEN" ] || { echo "::error::could not get a registry token to list ${NAME}'s tags"; exit 1; }
+          curl -fsS --retry 3 --retry-connrefused --max-time 30 -H "Authorization: Bearer $REGISTRY_TOKEN" \
+          	"https://ghcr.io/v2/${NAME}/tags/list?n=10000" >tags.json
+          STRAY=$(jq -r '.tags[]' tags.json | grep -vE '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$|^sha256-[0-9a-f]{64}(\.(sig|att|sbom))?$' || true)
+          [ -z "$STRAY" ] || { echo "::error::${IMAGE} carries tags other than exact versions: $(echo "$STRAY" | tr '\n' ' ')"; exit 1; }
+          echo "tags: exact versions only"
 
           # 7. And an operator holding no credential can obtain it. A GHCR package
           #    created by a workflow is private until its visibility is set, and nothing
           #    in this pipeline sets it - so without this check the whole release goes
-          #    green over an image no one can pull. Use the registry's own anonymous
-          #    token endpoint rather than `docker logout`, which does not account for
-          #    credentials buildx may hold elsewhere.
+          #    green over an image no one can pull, while the installation guides open
+          #    with `docker pull`. Use the registry's own anonymous token endpoint rather
+          #    than `docker logout`, which does not account for credentials buildx may
+          #    hold elsewhere.
           #
           #    "Unreachable" and "refused" must not collapse into one message. A blamed
           #    cause the check cannot actually distinguish is the same defect this whole
           #    step exists to remove, one level down: a transient network failure would
           #    otherwise be reported as a private package, sending someone to fix a
-          #    permission that was never wrong.
+          #    permission that was never wrong. (`|| code=000`, not `|| echo 000`: curl
+          #    already writes 000 for a failed connection, and appending a second one
+          #    would turn "unreachable" into "refused".)
+          PRIVATE="the GHCR package is private, so nothing was published. On a package's first release that is expected: the owner sets ${IMAGE} public (Package settings -> Change visibility -> Public), then re-runs the failed jobs of this run"
           TOKEN_HTTP=$(curl -sSL --retry 3 --retry-connrefused --max-time 30 \
           	-o /tmp/ghcr-token.json -w '%{http_code}' \
-          	"https://ghcr.io/token?scope=repository:${NAME}:pull&service=ghcr.io" || echo 000)
+          	"https://ghcr.io/token?scope=repository:${NAME}:pull&service=ghcr.io") || TOKEN_HTTP=000
           case "$TOKEN_HTTP" in
           	200) ;;
           	000) echo "::error::could not reach ghcr.io's token endpoint - this check is INCONCLUSIVE, not a pass"; exit 1 ;;
-          	*) echo "::error::ghcr.io refused an anonymous pull token for ${NAME} (HTTP $TOKEN_HTTP) - the package is private, so no operator can pull what this release published"; exit 1 ;;
+          	*) echo "::error::ghcr.io refused an anonymous pull token for ${NAME} (HTTP $TOKEN_HTTP): $PRIVATE"; exit 1 ;;
           esac
           TOKEN=$(jq -r '.token // empty' /tmp/ghcr-token.json)
           [ -n "$TOKEN" ] \
@@ -307,10 +509,203 @@ jobs:
           CODE=$(curl -sSL --retry 3 --retry-connrefused --max-time 30 -o /dev/null -w '%{http_code}' \
           	-H "Authorization: Bearer $TOKEN" \
           	-H "Accept: application/vnd.oci.image.index.v1+json" \
-          	"https://ghcr.io/v2/${NAME}/manifests/${DIGEST}" || echo 000)
+          	"https://ghcr.io/v2/${NAME}/manifests/${DIGEST}") || CODE=000
           case "$CODE" in
           	200) echo "anonymous pull: 200" ;;
           	000) echo "::error::could not reach ghcr.io to resolve ${IMAGE}@${DIGEST} - INCONCLUSIVE, not a pass"; exit 1 ;;
-          	401|403) echo "::error::${IMAGE} is not anonymously pullable (HTTP $CODE) - the GHCR package is private"; exit 1 ;;
+          	401|403) echo "::error::${IMAGE} is not anonymously pullable (HTTP $CODE): $PRIVATE"; exit 1 ;;
           	*) echo "::error::anonymous resolve of ${IMAGE}@${DIGEST} returned HTTP $CODE"; exit 1 ;;
           esac
+
+  # The chart is pushed only once the image it names has been verified. Its
+  # version is the app version and its appVersion the image tag (preflight), so
+  # the chart's default image is exactly the image verified above.
+  chart:
+    needs: [preflight, verify]
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      (needs.verify.result == 'success' || (github.event_name != 'push' && needs.verify.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install helm
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  helm-v${HELM_VERSION}-linux-amd64.tar.gz" | sha256sum -c -
+          tar -xzf "helm-v${HELM_VERSION}-linux-amd64.tar.gz" linux-amd64/helm
+          mv linux-amd64/helm "$RUNNER_TEMP/bin/helm"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Package the chart
+        run: |
+          set -euo pipefail
+          helm package "$CHART_DIR" --destination "$RUNNER_TEMP/chart"
+          PKG="$RUNNER_TEMP/chart/${CHART_NAME}-${VERSION}.tgz"
+          [ -f "$PKG" ] || { echo "::error::helm package did not produce $PKG"; ls "$RUNNER_TEMP/chart"; exit 1; }
+          helm show chart "$PKG"
+          echo "PKG=$PKG" >> "$GITHUB_ENV"
+
+      - name: The chart version does not exist yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release-preflight.sh registry-absent "${CHART_REPO#ghcr.io/}/${CHART_NAME}" "$VERSION"
+
+      - name: Push the chart
+        id: push
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          helm push "$PKG" "oci://${CHART_REPO}" 2>&1 | tee push.log
+          digest=$(sed -n 's/^Digest: *\(sha256:[0-9a-f]\{64\}\)$/\1/p' push.log)
+          [ -n "$digest" ] || { echo "::error::helm push reported no digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Explain a refused push
+        if: failure() && steps.push.outcome == 'failure'
+        run: |
+          echo "::error::If the log above says denied or permission_denied, ${CHART_REPO}/${CHART_NAME} exists but this repository's workflow may not write to it. The owner fixes it in the package settings: Manage Actions access -> add ${GITHUB_REPOSITORY} with the Write role, or delete the stale package. Nothing was pushed, so re-running the failed jobs of this run is safe."
+
+      - name: Install cosign
+        if: github.event_name == 'push'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Sign the chart
+        if: github.event_name == 'push'
+        env:
+          COSIGN_YES: 'true'
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${CHART_REPO}/${CHART_NAME}@${DIGEST}"
+
+  verify-chart:
+    needs: [preflight, chart]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      DIGEST: ${{ needs.chart.outputs.digest }}
+    steps:
+      - name: Install helm
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  helm-v${HELM_VERSION}-linux-amd64.tar.gz" | sha256sum -c -
+          tar -xzf "helm-v${HELM_VERSION}-linux-amd64.tar.gz" linux-amd64/helm
+          mv linux-amd64/helm "$RUNNER_TEMP/bin/helm"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Verify the published chart
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NAME="${CHART_REPO#ghcr.io/}/${CHART_NAME}"
+          REF="${CHART_REPO}/${CHART_NAME}@${DIGEST}"
+
+          cosign verify \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${TAG}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$REF" >/dev/null
+          echo "signature verified: $REF"
+
+          REGISTRY_TOKEN=$(curl -sS --retry 3 --retry-connrefused --max-time 30 -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?scope=repository:${NAME}:pull&service=ghcr.io" | jq -r '.token // empty')
+          [ -n "$REGISTRY_TOKEN" ] || { echo "::error::could not get a registry token for ${NAME}"; exit 1; }
+          TAG_DIGEST=$(curl -fsSI --retry 3 --retry-connrefused --max-time 30 \
+            -H "Authorization: Bearer $REGISTRY_TOKEN" -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+            "https://ghcr.io/v2/${NAME}/manifests/${VERSION}" | tr -d '\r' | sed -n 's/^docker-content-digest: *//Ip')
+          [ "$TAG_DIGEST" = "$DIGEST" ] \
+            || { echo "::error::${CHART_NAME}:${VERSION} resolves to '$TAG_DIGEST', not the pushed $DIGEST"; exit 1; }
+          echo "chart ${VERSION} -> $TAG_DIGEST"
+
+          # Anonymous, as an operator runs `helm install oci://...`. A chart package
+          # created by this workflow starts private, like an image package.
+          PRIVATE="the GHCR package is private, so nothing was published. On a package's first release that is expected: the owner sets ${CHART_REPO}/${CHART_NAME} public (Package settings -> Change visibility -> Public), then re-runs the failed jobs of this run"
+          TOKEN_HTTP=$(curl -sSL --retry 3 --retry-connrefused --max-time 30 \
+            -o /tmp/ghcr-token.json -w '%{http_code}' \
+            "https://ghcr.io/token?scope=repository:${NAME}:pull&service=ghcr.io") || TOKEN_HTTP=000
+          case "$TOKEN_HTTP" in
+            200) ;;
+            000) echo "::error::could not reach ghcr.io's token endpoint - this check is INCONCLUSIVE, not a pass"; exit 1 ;;
+            *) echo "::error::ghcr.io refused an anonymous pull token for ${NAME} (HTTP $TOKEN_HTTP): $PRIVATE"; exit 1 ;;
+          esac
+
+          export HELM_REGISTRY_CONFIG="$RUNNER_TEMP/anonymous-registry.json" DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
+          mkdir -p "$DOCKER_CONFIG" "$RUNNER_TEMP/pulled"
+          helm pull "oci://${CHART_REPO}/${CHART_NAME}" --version "$VERSION" --destination "$RUNNER_TEMP/pulled" \
+            || { echo "::error::anonymous helm pull of ${CHART_NAME} ${VERSION} failed: if the log says denied or unauthorized, $PRIVATE"; exit 1; }
+          PULLED="$RUNNER_TEMP/pulled/${CHART_NAME}-${VERSION}.tgz"
+          helm show chart "$PULLED" >chart.yaml
+          grep -qx "version: ${VERSION}" chart.yaml || { echo "::error::pulled chart is not version $VERSION"; cat chart.yaml; exit 1; }
+          grep -qx "appVersion: ${TAG}" chart.yaml || { echo "::error::pulled chart's appVersion is not $TAG"; cat chart.yaml; exit 1; }
+          grep -qx "  repository: ${IMAGE}" <(helm show values "$PULLED") \
+            || { echo "::error::pulled chart's default image repository is not ${IMAGE}"; exit 1; }
+          echo "anonymous helm pull: ${CHART_NAME} ${VERSION}, image ${IMAGE}:${TAG}"
+
+  publish:
+    needs: [preflight, release, verify, verify-chart]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$PRERELEASE" = true ]; then
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          fi
+          state=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')
+          [ "$state" = "false $PRERELEASE" ] \
+            || { echo "::error::release $TAG is draft/prerelease '$state', expected 'false $PRERELEASE'"; exit 1; }
+          echo "published $TAG (prerelease: $PRERELEASE)"
