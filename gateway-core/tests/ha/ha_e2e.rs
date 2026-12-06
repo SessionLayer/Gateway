@@ -22,7 +22,8 @@ use gateway_core::pb::Capability;
 use gateway_core::pbgw::DialBackSignal;
 use gateway_core::ssh;
 use gateway_core::ssh::connector::{AgentlessDial, DispatchConnector, NodeConnector};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
 use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
@@ -58,7 +59,7 @@ struct KeyMat {
 }
 
 fn gen_key(alg: Algorithm) -> KeyMat {
-    let key = PrivateKey::random(&mut OsRng, alg).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(SysRng), alg).unwrap();
     KeyMat {
         private_openssh: key.to_openssh(LineEnding::LF).unwrap().to_string(),
         public_line: key.public_key().to_openssh().unwrap(),

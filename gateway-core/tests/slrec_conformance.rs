@@ -18,6 +18,7 @@
 
 use gateway_core::pb::KeySealAlgorithm;
 use gateway_core::ssh::recorder::seal::{self, RecordingCipher};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use serde_json::json;
 
@@ -146,7 +147,7 @@ fn regenerate_golden() {
         Some(hex_str) => {
             p256::SecretKey::from_pkcs8_der(&unhex(hex_str)).expect("existing golden key parses")
         }
-        None => p256::SecretKey::random(&mut rand_core::OsRng),
+        None => p256::SecretKey::generate(),
     };
     let pub_der = secret
         .public_key()

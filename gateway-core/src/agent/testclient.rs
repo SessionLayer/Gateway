@@ -254,8 +254,9 @@ impl AgentClient {
             // not reconnect in lockstep. `[0.5, 1.5)` of the current backoff - a test
             // double that violated the spec would be a bad oracle.
             let jittered = {
-                use rand_core::RngCore;
-                let f = 0.5 + f64::from(rand_core::OsRng.next_u32()) / f64::from(u32::MAX);
+                let f = 0.5
+                    + f64::from(getrandom::u32().expect("the OS CSPRNG is available"))
+                        / f64::from(u32::MAX);
                 backoff.mul_f64(f)
             };
             tokio::select! {

@@ -364,8 +364,7 @@ pub fn remaining_fraction(now: SystemTime, not_before: SystemTime, not_after: Sy
 }
 
 fn random_jitter_sample() -> f64 {
-    use rand_core::RngCore;
-    let x = rand_core::OsRng.next_u32();
+    let x = getrandom::u32().expect("the OS CSPRNG is available");
     (f64::from(x) / f64::from(u32::MAX)) * 2.0 - 1.0
 }
 

@@ -156,9 +156,8 @@ impl NodeConnector for AgentDial {
 }
 
 fn random_request_id() -> String {
-    use rand_core::RngCore;
     let mut bytes = [0u8; 12];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("the OS CSPRNG is available");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

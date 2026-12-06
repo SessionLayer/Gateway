@@ -9,7 +9,8 @@ use gateway_core::config::{
 use gateway_core::pb::{NotifySessionEndRequest, SessionEndReason};
 use gateway_core::ssh;
 use gateway_core::ssh::connector::AgentlessDial;
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
 use testcontainers::core::{ExecCommand, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -50,7 +51,7 @@ struct KeyMat {
 }
 
 fn gen_key() -> KeyMat {
-    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
     KeyMat {
         private_openssh: key.to_openssh(LineEnding::LF).unwrap().to_string(),
         public_line: key.public_key().to_openssh().unwrap(),

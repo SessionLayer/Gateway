@@ -3,7 +3,8 @@ use std::time::Duration;
 use crate::support::docker::build_image;
 use crate::support::MockCp;
 use gateway_core::{identity, mtls, signing};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use testcontainers::core::{ExecCommand, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -20,7 +21,7 @@ struct KeyMat {
 }
 
 fn gen_key() -> KeyMat {
-    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
     KeyMat {
         private_openssh: key.to_openssh(LineEnding::LF).unwrap().to_string(),
         public_line: key.public_key().to_openssh().unwrap(),

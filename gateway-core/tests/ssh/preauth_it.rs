@@ -454,9 +454,8 @@ async fn an_authenticated_connection_gives_its_pre_auth_slot_back() {
     let (addr, _sd) = serve(&cp, config).await;
 
     let key = {
-        use rand_core::RngCore;
         let mut seed = [0u8; 32];
-        rand_core::OsRng.fill_bytes(&mut seed);
+        getrandom::fill(&mut seed).expect("the OS CSPRNG is available");
         PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
             &seed,
         ))

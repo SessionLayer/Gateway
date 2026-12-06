@@ -61,7 +61,7 @@ impl std::fmt::Debug for InnerKeyPair {
 
 impl InnerKeyPair {
     pub fn generate() -> Result<Self, SigningError> {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         let private = ssh_key::PrivateKey::random(
             &mut rng,
             ssh_key::Algorithm::Ecdsa {

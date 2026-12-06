@@ -506,11 +506,10 @@ fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey, SshServerError> 
 }
 
 fn generate_host_key() -> Result<PrivateKey, SshServerError> {
-    use rand_core::RngCore;
     use russh::keys::ssh_key::private::Ed25519Keypair;
 
     let mut seed = [0u8; 32];
-    rand_core::OsRng.fill_bytes(&mut seed);
+    getrandom::fill(&mut seed).expect("the OS CSPRNG is available");
     let keypair = Ed25519Keypair::from_seed(&seed);
     seed.zeroize();
     Ok(PrivateKey::from(keypair))

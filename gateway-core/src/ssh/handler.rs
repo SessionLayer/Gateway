@@ -2099,9 +2099,8 @@ fn access_model_label(access_model: i32) -> &'static str {
 /// `parseUuid`s it - an un-dashed hex blob is rejected and denies the connect (fail-closed
 /// `missing_input`). Kept dependency-free over the existing CSPRNG.
 fn new_session_id() -> String {
-    use rand_core::RngCore;
     let mut b = [0u8; 16];
-    rand_core::OsRng.fill_bytes(&mut b);
+    getrandom::fill(&mut b).expect("the OS CSPRNG is available");
     b[6] = (b[6] & 0x0F) | 0x40; // version 4
     b[8] = (b[8] & 0x3F) | 0x80; // RFC 4122 variant
     format!(

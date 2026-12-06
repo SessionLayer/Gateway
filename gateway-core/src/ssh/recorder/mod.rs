@@ -1004,19 +1004,19 @@ impl Drop for CipherSpool {
 }
 
 fn random_hex() -> String {
-    use rand_core::RngCore;
     let mut b = [0u8; 16];
-    rand_core::OsRng.fill_bytes(&mut b);
+    getrandom::fill(&mut b).expect("the OS CSPRNG is available");
     chain::hex_lower(&b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::elliptic_curve::Generate;
     use p256::pkcs8::EncodePublicKey;
 
     fn customer_keypair() -> (Vec<u8>, p256::SecretKey) {
-        let secret = p256::SecretKey::random(&mut rand_core::OsRng);
+        let secret = p256::SecretKey::generate();
         let der = secret.public_key().to_public_key_der().unwrap();
         (der.as_bytes().to_vec(), secret)
     }

@@ -10,8 +10,10 @@ use gateway_core::config::{
 use gateway_core::pb::{KeySealAlgorithm, RecordingStatus};
 use gateway_core::ssh;
 use gateway_core::ssh::handler::{ConnState, SshHandler};
+use getrandom::SysRng;
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
-use rand_core::OsRng;
+use rand_core::UnwrapErr;
 use russh::server::{Auth, Handler};
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use testcontainers::core::{ExecCommand, WaitFor};
@@ -27,9 +29,9 @@ const NODE_ID: &str = "node-bg";
 const RECORDING_UNAVAILABLE: &str = "recording unavailable";
 
 fn make_sk_ecdsa_pubkey() -> russh::keys::PublicKey {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
-    let secret = p256::SecretKey::random(&mut OsRng);
-    let point = secret.public_key().to_encoded_point(false); // uncompressed SEC1
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    let secret = p256::SecretKey::generate();
+    let point = secret.public_key().to_sec1_point(false); // uncompressed SEC1
     let mut blob = Vec::new();
     push_ssh_string(&mut blob, b"sk-ecdsa-sha2-nistp256@openssh.com");
     push_ssh_string(&mut blob, b"nistp256");
@@ -217,7 +219,7 @@ struct KeyMat {
 }
 
 fn gen_key(alg: Algorithm) -> KeyMat {
-    let key = PrivateKey::random(&mut OsRng, alg).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(SysRng), alg).unwrap();
     KeyMat {
         private_openssh: key.to_openssh(LineEnding::LF).unwrap().to_string(),
         public_line: key.public_key().to_openssh().unwrap(),
@@ -230,7 +232,7 @@ fn gen_key(alg: Algorithm) -> KeyMat {
 }
 
 fn customer_keypair() -> Vec<u8> {
-    let secret = p256::SecretKey::random(&mut OsRng);
+    let secret = p256::SecretKey::generate();
     secret
         .public_key()
         .to_public_key_der()
