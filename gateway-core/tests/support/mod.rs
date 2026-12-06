@@ -331,6 +331,7 @@ struct MockState {
     pins: Mutex<HashMap<String, ResolvedRecord>>,
     otps: Mutex<HashMap<String, ResolvedRecord>>,
     device_flow_template: Mutex<Option<DeviceFlowTemplate>>,
+    device_flow_targets: Mutex<Vec<(String, String)>>,
     device_flows: Mutex<HashMap<String, DeviceFlowRecord>>,
     allow_rules: Mutex<Vec<AllowRule>>,
     known_nodes: Mutex<HashSet<String>>,
@@ -1004,6 +1005,10 @@ impl OuterLegAuth for MockSvc {
     ) -> Result<Response<BeginDeviceFlowResponse>, Status> {
         require_gateway(&request, self)?;
         resolve_down(self)?;
+        self.device_flow_targets.lock().unwrap().push((
+            request.get_ref().requested_login.clone(),
+            request.get_ref().requested_node.clone(),
+        ));
         let template = self
             .device_flow_template
             .lock()
@@ -1889,6 +1894,7 @@ impl MockCpBuilder {
             pins: Mutex::new(HashMap::new()),
             otps: Mutex::new(HashMap::new()),
             device_flow_template: Mutex::new(None),
+            device_flow_targets: Mutex::new(Vec::new()),
             device_flows: Mutex::new(HashMap::new()),
             allow_rules: Mutex::new(Vec::new()),
             known_nodes: Mutex::new(HashSet::new()),
@@ -2133,6 +2139,11 @@ impl MockCp {
             approve_after_polls,
             deny: false,
         });
+    }
+
+    /// The `(requested_login, requested_node)` of every BeginDeviceFlow received.
+    pub fn device_flow_targets(&self) -> Vec<(String, String)> {
+        self.state.device_flow_targets.lock().unwrap().clone()
     }
 
     pub fn set_device_flow_denied(&self, user_code: &str, verification_uri: &str) {

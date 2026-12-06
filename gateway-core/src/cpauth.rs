@@ -316,15 +316,23 @@ impl CpAuthClient {
         Ok(resp.resolution.unwrap_or_default())
     }
 
+    /// `requested_login` / `requested_node` are display-only: the Control Plane
+    /// shows them on the device-flow confirmation page so the user can tell their
+    /// own login from someone else's on the same network.
     pub async fn begin_device_flow(
         &self,
         source_ip: &str,
+        requested_login: &str,
+        requested_node: &str,
     ) -> Result<BeginDeviceFlowResponse, CpError> {
         let source_ip = source_ip.to_string();
+        let requested_login = requested_login.to_string();
+        let requested_node = requested_node.to_string();
         self.call(move |ch| {
             let req = BeginDeviceFlowRequest {
                 source_ip,
-                ..Default::default()
+                requested_login,
+                requested_node,
             };
             async move { OuterLegAuthClient::new(ch).begin_device_flow(req).await }
         })
