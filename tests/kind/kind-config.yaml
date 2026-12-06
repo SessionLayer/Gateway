@@ -1,0 +1,11 @@
+# One node: the Control Plane, the Gateway, the Agent DaemonSet and the node's sshd
+# all land on it. The pod and service ranges are set rather than defaulted so that
+# run.sh can name them in the charts' NetworkPolicy values without asking the
+# cluster. kindnet enforces NetworkPolicy, so the charts' policies are live here.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/16
+nodes:
+  - role: control-plane

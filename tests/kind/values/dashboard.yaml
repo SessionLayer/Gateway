@@ -1,0 +1,10 @@
+# Dashboard values for the kind install. run.sh adds the image per run.
+image:
+  pullPolicy: Never
+
+# The evaluation shape: the browser reaches the Control Plane through a
+# port-forward on its own machine, the one case plain http is allowed.
+endpoints:
+  cpBaseUrl: "http://localhost:8080"
+  objectStoreOrigins:
+    - https://seaweedfs.sessionlayer.svc

@@ -1,0 +1,21 @@
+# Gateway values for the kind install. run.sh adds the image, the enrollment
+# token, the client network and the WORM store's addresses per run.
+image:
+  pullPolicy: Never
+
+bootstrap:
+  gatewayName: gw-kind
+
+trustAnchor:
+  existingConfigMap: sl-cp-trust-anchor
+
+ssh:
+  recorder:
+    uploadCa:
+      existingConfigMap: sl-worm-ca
+
+# kind has no load balancer. A NodePort keeps the client's address under the
+# chart's externalTrafficPolicy: Local, so the source allowlist still reads the
+# real client.
+service:
+  type: NodePort

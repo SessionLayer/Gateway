@@ -1,0 +1,43 @@
+# The node's own sshd, which the Agent DaemonSet fronts. A kind node runs no sshd,
+# so this pod stands in for it: host network, so it shares the node's loopback the
+# way the Agent does, and bound to 127.0.0.1:22, the Agent chart's default
+# spliceAddr. It trusts only the session CA exported over REST, and its host key is
+# the one run.sh pins in the Control Plane.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: node-sshd
+  namespace: sessionlayer
+  labels:
+    app.kubernetes.io/name: node-sshd
+spec:
+  hostNetwork: true
+  containers:
+    - name: sshd
+      image: localhost/sessionlayer/node-sshd:kind
+      imagePullPolicy: Never
+      args: ["-o", "ListenAddress=127.0.0.1"]
+      env:
+        - name: TRUSTED_USER_CA
+          valueFrom:
+            configMapKeyRef:
+              name: sl-node-sshd
+              key: trusted_user_ca.pub
+      readinessProbe:
+        tcpSocket:
+          host: 127.0.0.1
+          port: 22
+        periodSeconds: 2
+        failureThreshold: 30
+      volumeMounts:
+        - name: host-key
+          mountPath: /etc/ssh/ssh_host_ed25519_key
+          subPath: ssh_host_ed25519_key
+        - name: host-key
+          mountPath: /etc/ssh/ssh_host_ed25519_key.pub
+          subPath: ssh_host_ed25519_key.pub
+  volumes:
+    - name: host-key
+      secret:
+        secretName: sl-node-sshd-host-key
+        defaultMode: 0600
