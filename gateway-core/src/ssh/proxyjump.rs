@@ -63,7 +63,7 @@ impl std::fmt::Debug for ProxyJumpState {
 impl ProxyJumpState {
     pub fn new() -> Result<Self, ProxyJumpError> {
         let generated = ssh_key::PrivateKey::random(
-            &mut rand_core::OsRng,
+            &mut rand_core::UnwrapErr(getrandom::SysRng),
             ssh_key::Algorithm::Ecdsa {
                 curve: ssh_key::EcdsaCurve::NistP256,
             },

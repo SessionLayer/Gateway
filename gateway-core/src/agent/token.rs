@@ -6,6 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -70,7 +71,7 @@ impl std::fmt::Debug for DialBackSigner {
 
 impl DialBackSigner {
     pub fn generate() -> Self {
-        let key = SigningKey::random(&mut rand_core::OsRng);
+        let key = SigningKey::generate();
         let spki = p256::PublicKey::from(VerifyingKey::from(&key))
             .to_public_key_der()
             .expect("a P-256 public key always encodes as SPKI DER");
@@ -173,9 +174,8 @@ fn signing_input(payload_bytes: &[u8]) -> Vec<u8> {
 }
 
 fn random_jti() -> String {
-    use rand_core::RngCore;
     let mut bytes = [0u8; 16];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("the OS CSPRNG is available");
     hex(&bytes)
 }
 

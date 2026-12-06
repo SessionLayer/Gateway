@@ -426,7 +426,7 @@ impl MockState {
         let valid_before = now + 300;
         let key_id = format!("{session_id}+{principal}");
 
-        let mut rng = rand_core::OsRng;
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
             &mut rng,
             pubkey.key_data().clone(),
@@ -861,7 +861,7 @@ impl MockState {
         let pubkey = ssh_key::PublicKey::from_openssh(pubkey_openssh_line).unwrap();
         let ca = ssh_key::PrivateKey::from_openssh(&self.user_ca_pem).unwrap();
         let now = unix_now();
-        let mut rng = rand_core::OsRng;
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
             &mut rng,
             pubkey.key_data().clone(),
@@ -918,7 +918,7 @@ impl HostCertSigning for MockSvc {
         let ca = ssh_key::PrivateKey::from_openssh(&self.host_ca_pem).unwrap();
         let now = unix_now();
         let valid_secs = 3600u64;
-        let mut rng = rand_core::OsRng;
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
             &mut rng,
             pubkey.key_data().clone(),
@@ -1831,7 +1831,7 @@ impl MockCpBuilder {
         let context_signer_key =
             SigningKey::from_pkcs8_der(&context_signer_leaf.key_pkcs8_der).unwrap();
 
-        let mut rng = rand_core::OsRng;
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         let session_ca = ssh_key::PrivateKey::random(
             &mut rng,
             ssh_key::Algorithm::Ecdsa {
@@ -2336,7 +2336,7 @@ impl MockCp {
         let pubkey = ssh_key::PublicKey::from_bytes(host_pubkey_wire).unwrap();
         let ca = ssh_key::PrivateKey::from_openssh(&self.state.host_ca_pem).unwrap();
         let now = unix_now();
-        let mut rng = rand_core::OsRng;
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
             &mut rng,
             pubkey.key_data().clone(),
@@ -2840,9 +2840,8 @@ fn unix_now() -> u64 {
 }
 
 fn random_token(prefix: &str) -> String {
-    use rand_core::RngCore;
     let mut bytes = [0u8; 24];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("the OS CSPRNG is available");
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}-{hex}")
 }

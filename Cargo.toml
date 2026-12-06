@@ -34,25 +34,33 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 
 russh = { version = "0.62", default-features = false, features = ["ring"] }
 
-ssh-key = { version = "0.6", default-features = false, features = ["ecdsa", "ed25519", "p256", "std", "getrandom"] }
-# `OsRng` for inner-keypair generation + renew-ahead jitter (rand_core 0.6, the
-# version ssh-key 0.6 speaks - kept aligned deliberately).
-rand_core = { version = "0.6", features = ["getrandom"] }
+# ssh-key, p256 and the rest of the RustCrypto elliptic-curve stack are pinned to
+# the exact releases the vendored russh 0.62.2 pins (third_party/russh/Cargo.toml),
+# so the graph carries one elliptic-curve 0.14 / crypto-bigint 0.7 line and nothing
+# from the 0.13 line. Cargo cannot hold 0.14.0-rc.15 and 0.14.0 side by side, so
+# these move together with russh.
+ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["ecdsa", "ed25519", "p256", "std", "rand_core"] }
+# The OS CSPRNG. `getrandom::fill`/`u32` for nonces and jitter; `SysRng` (wrapped in
+# `rand_core::UnwrapErr`) where a key generator wants a `CryptoRng`. rand_core 0.10
+# is the version ssh-key 0.7 and p256 0.14 speak.
+rand_core = "0.10"
+getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 
 fd-lock = "4"
 zeroize = "1"
 pem = "3"
 
-# Recorder crypto. All RustCrypto (MIT/Apache), already in
-# the dependency graph; `rsa` is deliberately NOT enabled (audit-ignored precisely
-# because it is never compiled). ECIES-P256 seals the per-recording AES-256-GCM
-# data key to the customer-held public key so no platform key can unwrap it.
+# Recorder crypto. All RustCrypto (MIT/Apache), already in the dependency graph;
+# `rsa` is deliberately NOT enabled (no ssh-key or russh feature that pulls it in is
+# on, so it is not even in Cargo.lock). ECIES-P256 seals the per-recording
+# AES-256-GCM data key to the customer-held public key so no platform key can
+# unwrap it.
 #   * p256 (ecdh + pkcs8): ephemeral-static ECDH + DER-SPKI customer key parsing.
 #   * hkdf + sha2: HKDF-SHA256 key derivation + the hash-chain / streaming digest.
 #   * aes-gcm: the AES-256-GCM data + key-wrap cipher (zeroizing key schedule).
 # The `ecdsa` feature (already-present transitive crates) also VERIFIES the CP's
 # ECDSA-P256/SHA-256 decision-context signature (decisionctx.rs).
-p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
+p256 = { version = "=0.14.0-rc.15", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
 hkdf = "0.13"
 sha2 = "0.11"
 aes-gcm = { version = "0.11", features = ["zeroize"] }

@@ -4,10 +4,10 @@ use aes_gcm::aead::{Aead, Nonce as AeadNonce, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use hkdf::Hkdf;
 use p256::ecdh::EphemeralSecret;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::DecodePublicKey;
 use p256::PublicKey;
-use rand_core::RngCore;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -44,12 +44,12 @@ impl RecordingCipher {
             .map_err(|_| SealError::CustomerKey)?;
 
         let mut data_key = Zeroizing::new([0u8; 32]);
-        rand_core::OsRng.fill_bytes(&mut data_key[..]);
+        getrandom::fill(&mut data_key[..]).expect("the OS CSPRNG is available");
         let cipher =
             Aes256Gcm::new_from_slice(&data_key[..]).map_err(|_| SealError::CustomerKey)?;
 
-        let ephemeral = EphemeralSecret::random(&mut rand_core::OsRng);
-        let eph_pub = ephemeral.public_key().to_encoded_point(false);
+        let ephemeral = EphemeralSecret::generate();
+        let eph_pub = ephemeral.public_key().to_sec1_point(false);
         let eph_pub_bytes = eph_pub.as_bytes();
         let shared = ephemeral.diffie_hellman(&customer_pub);
         let kek = derive_kek(&shared.raw_secret_bytes()[..], eph_pub_bytes)?;
@@ -57,7 +57,7 @@ impl RecordingCipher {
         drop(ephemeral);
 
         let mut wrap_nonce = [0u8; 12];
-        rand_core::OsRng.fill_bytes(&mut wrap_nonce);
+        getrandom::fill(&mut wrap_nonce).expect("the OS CSPRNG is available");
         let wrap_cipher =
             Aes256Gcm::new_from_slice(&kek[..]).map_err(|_| SealError::CustomerKey)?;
         let wrapped_key = wrap_cipher
@@ -256,7 +256,7 @@ mod tests {
 
     fn customer_keypair() -> (Vec<u8>, p256::SecretKey) {
         use p256::pkcs8::EncodePublicKey;
-        let secret = p256::SecretKey::random(&mut rand_core::OsRng);
+        let secret = p256::SecretKey::generate();
         let der = secret.public_key().to_public_key_der().unwrap();
         (der.as_bytes().to_vec(), secret)
     }

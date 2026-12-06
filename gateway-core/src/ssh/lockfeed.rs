@@ -17,8 +17,8 @@ fn jittered_backoff(base: Duration, sample: f64) -> Duration {
 }
 
 fn random_sample() -> f64 {
-    use rand_core::RngCore;
-    (f64::from(rand_core::OsRng.next_u32()) / f64::from(u32::MAX)) * 2.0 - 1.0
+    (f64::from(getrandom::u32().expect("the OS CSPRNG is available")) / f64::from(u32::MAX)) * 2.0
+        - 1.0
 }
 
 pub struct LockFeedClientTask {

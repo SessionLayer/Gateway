@@ -75,11 +75,9 @@ impl PreAuthLimiter {
     /// Admit a freshly accepted connection against `max_startups`, before anything is read
     /// from it.
     pub fn admit(self: &Arc<Self>) -> Result<PreAuthSlot, Refusal> {
-        use rand_core::RngCore;
-        let mut rng = rand_core::OsRng;
         self.in_flight
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                let roll = rng.next_u32() % 100;
+                let roll = getrandom::u32().expect("the OS CSPRNG is available") % 100;
                 (!should_drop(&self.max_startups, n, roll)).then_some(n + 1)
             })
             .map_err(|_| Refusal::MaxStartups)?;

@@ -9,8 +9,10 @@ use gateway_core::config::{
 use gateway_core::pb::{Capability, KeySealAlgorithm, RecordingStatus};
 use gateway_core::ssh;
 use gateway_core::ssh::recorder::{chain, seal};
+use getrandom::SysRng;
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
-use rand_core::OsRng;
+use rand_core::UnwrapErr;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
 use support::docker::start_seaweedfs;
 use support::sigv4::{self, S3Target};
@@ -83,7 +85,7 @@ struct KeyMat {
 }
 
 fn gen_key(alg: Algorithm) -> KeyMat {
-    let key = PrivateKey::random(&mut OsRng, alg).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(SysRng), alg).unwrap();
     KeyMat {
         private_openssh: key.to_openssh(LineEnding::LF).unwrap().to_string(),
         public_line: key.public_key().to_openssh().unwrap(),
@@ -96,7 +98,7 @@ fn gen_key(alg: Algorithm) -> KeyMat {
 /// secret kept in the test to prove decryptability (the platform holds the public
 /// half and never the secret).
 fn customer_keypair() -> (Vec<u8>, p256::SecretKey) {
-    let secret = p256::SecretKey::random(&mut OsRng);
+    let secret = p256::SecretKey::generate();
     let der = secret.public_key().to_public_key_der().unwrap();
     (der.as_bytes().to_vec(), secret)
 }

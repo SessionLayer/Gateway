@@ -1,32 +1,15 @@
 # cargo-audit configuration for the SessionLayer Gateway.
 #
-# RUSTSEC-2023-0071 (Marvin timing side-channel in `rsa`) is IGNORED here as a
-# permanently accepted risk, for the following reason:
-#   * The Gateway uses ONLY ECDSA P-256 (inner-leg keys, mTLS identity). `rsa`
-#     is an OPTIONAL dependency of `ssh-key` that we never enable - verified by
-#     `cargo tree -e features -i rsa` (empty) and by `cargo build --all-features`
-#     never compiling `rsa`. `cargo deny` (feature-aware) agrees: "advisories ok".
-#   * `rsa` is only pinned in Cargo.lock's optional-dependency superset, which
-#     cargo-audit scans regardless of what is actually built.
-#   * No fixed `rsa` release exists ("No fixed upgrade is available").
-# The vulnerable code is therefore never in the Gateway binary. Re-evaluate if
-# ssh-key ever makes rsa non-optional or a fix ships.
-#
-# The remaining four are the same entries deny.toml ignores, with the full
-# justification there; keep the two lists in step.
-#   * RUSTSEC-2026-0387 - crypto-bigint 0.5.5 through elliptic-curve 0.13 (p256 0.13,
-#     ssh-key 0.6). No patched 0.5.x exists; the 0.7 line is on a patched release.
-#     Accepted risk until gateway-core moves to p256 0.14 / ssh-key 0.7.
+# These are the same entries deny.toml ignores, with the full justification there;
+# keep the two lists in step.
 #   * RUSTSEC-2026-0620 - curve25519-dalek AVX-512 backend; nightly-only in the
-#     locked 4.1.3 and 5.0.0-rc.1, and every build uses stable rustc.
+#     locked 5.0.0-rc.1, and every build uses stable rustc.
 #   * RUSTSEC-2026-0543 - chrono unmaintained (informational); via russh-util and
 #     serde_with, no semver-compatible alternative.
 #   * RUSTSEC-2026-0440 - astral-tokio-tar unmaintained (informational); test-only,
 #     via testcontainers.
 [advisories]
 ignore = [
-    "RUSTSEC-2023-0071",
-    "RUSTSEC-2026-0387",
     "RUSTSEC-2026-0620",
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0440",

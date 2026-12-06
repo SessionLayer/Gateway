@@ -5,7 +5,8 @@ use crate::support::MockCp;
 use gateway_core::config::{DeviceFlowConfig, SshServerConfig};
 use gateway_core::ssh;
 use gateway_core::ssh::target::{Target, TargetResolver};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
 use testcontainers::core::ExecCommand;
 use testcontainers::runners::AsyncRunner;
@@ -64,7 +65,7 @@ struct KeyMaterial {
 }
 
 fn generate_key() -> KeyMaterial {
-    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
     KeyMaterial {
         private_openssh: key.to_openssh(LineEnding::LF).unwrap().to_string(),
         public_line: key.public_key().to_openssh().unwrap(),
