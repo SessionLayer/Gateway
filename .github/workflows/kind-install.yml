@@ -181,3 +181,33 @@ jobs:
           path: ${{ runner.temp }}/sl-kind-evidence
           retention-days: 14
           if-no-files-found: ignore
+
+  # A failed nightly run on main opens one tracking issue labelled
+  # nightly-failure, or comments on the one already open, so a red night is seen
+  # the next morning. 1.0 needs seven green nights in a row before rc.1 (EC-7).
+  nightly-failure:
+    needs: [image, install]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the nightly-failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh label create nightly-failure --color B60205 \
+            --description "A scheduled run on main failed" 2>/dev/null || true
+          printf -v body "The nightly \`%s\` run on \`main\` failed: %s" "$WORKFLOW" "$RUN_URL"
+          issue=$(gh issue list --label nightly-failure --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "Nightly CI is failing on main" --label nightly-failure \
+              --body "$body"$'\n\n'"Each later failed night is added here as a comment. Close this issue once main is green again."
+          fi
