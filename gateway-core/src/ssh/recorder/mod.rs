@@ -860,6 +860,12 @@ impl RecorderFactoryImpl {
         let spool_dir = config.spool_dir.clone().unwrap_or_else(std::env::temp_dir);
         let mut quarantine_now = 0;
         if let Some(dir) = &config.spool_dir {
+            spool::check_spool_dir(dir).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("ssh.recorder spool_dir {}: {e}", dir.display()),
+                )
+            })?;
             static QUARANTINED: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
                 std::sync::OnceLock::new();
             for q in spool::quarantine(dir) {
@@ -893,7 +899,7 @@ impl RecorderFactoryImpl {
             io::Error::other(format!("ssh.recorder spool {}: {e}", spool_dir.display()))
         };
         let (caps, quarantine_limit) = match spool::caps_for_volume(configured, free) {
-            Ok(caps) => (caps, config.spool_quarantine_bytes),
+            Ok(caps) => (caps, config.quarantine_limit()),
             Err(e) if quarantine_now > 0 => {
                 // The quarantine is what leaves the volume short: admit nothing until it
                 // is cleared, then run with the caps the cleared volume allows.
@@ -1622,6 +1628,18 @@ mod tests {
         v.extend_from_slice(s);
         v
     }
+    /// A temporary directory with the mode a spool directory needs: `tempfile` leaves
+    /// it to the umask, which may let the group write.
+    fn owner_only_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
     fn factory(config: RecorderConfig) -> io::Result<RecorderFactoryImpl> {
         crate::tls::install_ring_provider();
         let cpauth = Arc::new(crate::cpauth::CpAuthClient::new(
@@ -1671,9 +1689,26 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_spool_dir_others_can_write_stops_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let config = RecorderConfig {
+            require_https: false,
+            spool_dir: Some(dir.path().to_path_buf()),
+            ..RecorderConfig::default()
+        };
+        let err = factory(config.clone()).err().expect("refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        factory(config).unwrap();
+    }
+
     #[test]
     fn the_start_quarantines_spool_files_a_previous_process_left() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = owner_only_tempdir();
         let (f, left) =
             spool::create_spool_file(Some(dir.path().to_path_buf()), "rec-left", "s").unwrap();
         drop(f);
@@ -1690,7 +1725,7 @@ mod tests {
 
     #[test]
     fn a_quarantine_over_its_bound_refuses_admission() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = owner_only_tempdir();
         let (mut f, _) =
             spool::create_spool_file(Some(dir.path().to_path_buf()), "rec-left", "s").unwrap();
         std::io::Write::write_all(&mut f, &[0u8; 8192]).unwrap();
@@ -1698,7 +1733,10 @@ mod tests {
         let f = factory(RecorderConfig {
             require_https: false,
             spool_dir: Some(dir.path().to_path_buf()),
-            spool_quarantine_bytes: 4096,
+            spool_guaranteed_bytes: 1024,
+            spool_identity_cap_bytes: 2048,
+            spool_capacity_bytes: 4096,
+            spool_quarantine_bytes: Some(4096),
             ..RecorderConfig::default()
         })
         .unwrap();

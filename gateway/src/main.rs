@@ -409,7 +409,14 @@ async fn start_outer_leg(
     let mut recorder_cfg = cfg.ssh.recorder.clone();
     if recorder_cfg.spool_dir.is_none() {
         let spool = cfg.data_dir.join("recording-spool");
-        std::fs::create_dir_all(&spool).map_err(|e| {
+        let mut dir = std::fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(&spool).map_err(|e| {
             anyhow::anyhow!("creating recording spool dir {}: {e}", spool.display())
         })?;
         recorder_cfg.spool_dir = Some(spool);

@@ -376,9 +376,11 @@ pub struct RecorderConfig {
     /// `G_min`: the share every recording reserves when its session is admitted.
     pub spool_guaranteed_bytes: u64,
     /// Spool files a crashed process left are kept in `<spool_dir>/quarantine/` for an
-    /// operator to recover. They are outside the caps above, but while they hold more
-    /// than this, no recorded session is admitted.
-    pub spool_quarantine_bytes: u64,
+    /// operator to recover with the customer key, then delete: nothing clears them on
+    /// its own. They are outside the caps above, but while they hold more than this, no
+    /// recorded session is admitted. Unset, it is `spool_capacity_bytes`, so one crash
+    /// at full load never blocks admission; it may not be set below that.
+    pub spool_quarantine_bytes: Option<u64>,
     /// Buffered output is sealed at most this often while a session produces it, so a
     /// crash loses at most one interval. 0 seals only full frames.
     pub flush_interval_ms: u64,
@@ -406,6 +408,8 @@ pub enum RecorderConfigError {
         guaranteed: u64,
         capacity: u64,
     },
+    #[error("spool_quarantine_bytes ({quarantine}) must be at least spool_capacity_bytes ({capacity}): what one crash leaves must not refuse every recorded session")]
+    Quarantine { quarantine: u64, capacity: u64 },
 }
 
 impl RecorderConfig {
@@ -440,7 +444,21 @@ impl RecorderConfig {
                 capacity: self.spool_capacity_bytes,
             });
         }
+        if let Some(q) = self.spool_quarantine_bytes {
+            if q < self.spool_capacity_bytes {
+                return Err(RecorderConfigError::Quarantine {
+                    quarantine: q,
+                    capacity: self.spool_capacity_bytes,
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// The quarantine's bound: `spool_quarantine_bytes`, or `spool_capacity_bytes`.
+    pub fn quarantine_limit(&self) -> u64 {
+        self.spool_quarantine_bytes
+            .unwrap_or(self.spool_capacity_bytes)
     }
 }
 
@@ -456,7 +474,7 @@ impl Default for RecorderConfig {
             spool_capacity_bytes: 16 * 1024 * 1024 * 1024,
             spool_identity_cap_bytes: 4 * 1024 * 1024 * 1024,
             spool_guaranteed_bytes: 1024 * 1024,
-            spool_quarantine_bytes: 4 * 1024 * 1024 * 1024,
+            spool_quarantine_bytes: None,
             flush_interval_ms: 1000,
             upload_timeout_secs: 30,
             upload_max_attempts: 4,
@@ -1128,6 +1146,25 @@ mod tests {
             with(|c| c.spool_identity_cap_bytes = c.spool_guaranteed_bytes - 1),
             Err(RecorderConfigError::IdentityCap { .. })
         ));
+        assert!(matches!(
+            with(|c| c.spool_quarantine_bytes = Some(c.spool_capacity_bytes - 1)),
+            Err(RecorderConfigError::Quarantine { .. })
+        ));
+        assert!(with(|c| c.spool_quarantine_bytes = Some(c.spool_capacity_bytes)).is_ok());
+    }
+
+    /// One crash at full load leaves at most the aggregate cap in quarantine, which
+    /// must not refuse every recorded session: unset, the bound follows the cap.
+    #[test]
+    fn the_quarantine_bound_follows_the_spool_capacity() {
+        let mut c = RecorderConfig::default();
+        assert_eq!(c.quarantine_limit(), c.spool_capacity_bytes);
+        c.spool_capacity_bytes = 64 << 30;
+        c.spool_identity_cap_bytes = 16 << 30;
+        c.validate().unwrap();
+        assert_eq!(c.quarantine_limit(), 64 << 30);
+        c.spool_quarantine_bytes = Some(128 << 30);
+        assert_eq!(c.quarantine_limit(), 128 << 30);
     }
 
     #[test]

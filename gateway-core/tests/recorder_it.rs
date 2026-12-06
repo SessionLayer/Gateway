@@ -176,6 +176,15 @@ async fn start_gateway(
     (port, tx)
 }
 
+/// Creates `dir` if needed and makes it writable by its owner only, as the recorder
+/// requires of a spool directory (`tempfile` leaves the mode to the umask).
+fn owner_only_dir(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir.to_path_buf())
+}
+
 fn gw_config(recorder: RecorderConfig) -> SshServerConfig {
     let recorder = RecorderConfig {
         require_https: false,
@@ -633,13 +642,18 @@ async fn strict_mode_refuses_when_spool_is_unwritable() -> anyhow::Result<()> {
     let (node, node_port) = start_node(&cp, &host_key).await?;
     wire_node(&cp, &host_key, node_port);
 
+    // A configured spool directory that is missing at start stops the start; this one
+    // goes away after it, so each session's setup finds no spool.
+    let base = tempfile::tempdir()?;
+    let spool = owner_only_dir(&base.path().join("spool"))?;
     let recorder = RecorderConfig {
         strict: true,
-        spool_dir: Some(std::path::PathBuf::from("/nonexistent/sessionlayer-spool")),
+        spool_dir: Some(spool.clone()),
         spool_memory_threshold_bytes: 0,
         ..RecorderConfig::default()
     };
     let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config(recorder))).await;
+    std::fs::remove_dir_all(&spool)?;
     let client = client_container(&pin).await;
 
     let (code, stdout, stderr) = ssh_exec(
@@ -848,6 +862,7 @@ async fn uploaded(
 async fn a_spool_write_failure_uploads_an_authenticated_truncated_prefix() -> anyhow::Result<()> {
     let rig = spool_rig(&["alice"]).await?;
     let spool = tempfile::tempdir()?;
+    owner_only_dir(spool.path())?;
     // Write 1 is the header, written when the spool spills at once; write 4 is the
     // third DATA frame: it writes half its bytes and fails.
     ssh::recorder::spool::fault::arm(spool.path(), 4, ssh::recorder::spool::fault::Mode::Partial);

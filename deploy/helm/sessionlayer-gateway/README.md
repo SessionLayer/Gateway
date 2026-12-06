@@ -197,7 +197,7 @@ allowlist.
 | `hardening.landlock.readOnlyPaths` | see `values.yaml` | `/run/systemd/resolve` is deliberately absent: it is a systemd-resolved runtime directory, and no distroless image has one. A listed path that does not exist is skipped with a startup warning and confines nothing. |
 | `hardening.landlock.readWritePaths` | `[/var/lib/sessionlayer-gateway]` | |
 | `hardening.seccomp.mode` | `enforce` | The binary's own filter. The pod's `seccompProfile: RuntimeDefault` is the kernel floor beneath it. |
-| `podSecurityContext` | `runAsNonRoot`, uid/gid/fsGroup `65532`, `RuntimeDefault` | |
+| `podSecurityContext` | `runAsNonRoot`, uid/gid/fsGroup `65532`, `fsGroupChangePolicy: OnRootMismatch`, `RuntimeDefault` | Keep `OnRootMismatch` if you replace this. With the default, `Always`, the kubelet adds group read and write to everything on the data volume at every mount, and the Gateway then refuses to start: its recording hedge key must be readable by its owner only, and its recording spool writable by its owner only. |
 | `containerSecurityContext` | `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]` | |
 | `serviceAccount.automountServiceAccountToken` | `false` | The Gateway never calls the Kubernetes API. |
 
@@ -219,6 +219,27 @@ whose egress the NetworkPolicy restricts.
 
 A claim the chart creates carries `helm.sh/resource-policy: keep`, because the
 enrolled identity outlives the release.
+
+#### Recording spool and quarantine
+
+Recordings are spooled in `recording-spool/` in the data dir until they are
+uploaded. The spool caps (`ssh.recorder.spool_capacity_bytes`, 16 GiB, and
+`ssh.recorder.spool_identity_cap_bytes`, 4 GiB) are lowered at start to fit the
+volume's free space, so the 1 GiB default claim records fewer concurrent
+sessions; size the claim for the caps you want, plus room for a quarantine.
+
+If the Gateway stops without finishing a recording (a crash, a SIGKILL, a lost
+node), the next start moves its spool file to `recording-spool/quarantine/`
+instead of deleting it. Each one raises the `recording_spool_quarantined`
+alert, a log line naming its recording and session IDs, and the
+`sessionlayer.gateway.recording_spool_quarantined` counter. The file is an
+INCOMPLETE recording that the customer key reads (`decrypt_recording`); the
+Control Plane marks its row failed. **Nothing clears the quarantine on its
+own: recover each file, then delete it.** Quarantined bytes do not count
+against the caps, but while they exceed `ssh.recorder.spool_quarantine_bytes`
+(by default the same as `spool_capacity_bytes`, and never less), no recorded
+session is admitted and each refusal raises `recording_spool_exhausted`. The
+bound is checked again as files are removed, so clearing it needs no restart.
 
 The Deployment's update strategy is `Recreate`, whatever `persistence` is set
 to. The identity store takes an exclusive lock on the data dir, so a surge pod
