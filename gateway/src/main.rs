@@ -198,20 +198,10 @@ async fn bootstrap_identity(cfg: &GatewayConfig) -> anyhow::Result<Option<identi
 
     tls::install_ring_provider();
 
-    let server_name = if bootstrap.server_name.is_empty() {
-        host_from_endpoint(&cfg.cp_mtls_endpoint).ok_or_else(|| {
-            anyhow::anyhow!("cannot derive server name from {}", cfg.cp_mtls_endpoint)
-        })?
-    } else {
-        bootstrap.server_name.clone()
-    };
-
-    let params = mtls::ChannelParams {
-        endpoint: cfg.cp_mtls_endpoint.clone(),
-        server_name,
-        connect_timeout: Duration::from_secs(cfg.identity.connect_timeout_secs),
-        rpc_timeout: Duration::from_secs(cfg.identity.rpc_timeout_secs),
-    };
+    let params = cfg.cp_channel_params(
+        Duration::from_secs(cfg.identity.connect_timeout_secs),
+        Duration::from_secs(cfg.identity.rpc_timeout_secs),
+    )?;
 
     let store = identity::IdentityStore::open(&cfg.data_dir)?;
     let existing = store.load()?;
@@ -351,15 +341,12 @@ async fn start_outer_leg(
         return Ok(None);
     };
 
-    let server_name = host_from_endpoint(&cfg.cp_mtls_endpoint).ok_or_else(|| {
-        anyhow::anyhow!("cannot derive CP server name from {}", cfg.cp_mtls_endpoint)
-    })?;
-    let params = mtls::ChannelParams {
-        endpoint: cfg.cp_mtls_endpoint.clone(),
-        server_name,
-        connect_timeout: Duration::from_secs(cfg.ssh.cp_connect_timeout_secs),
-        rpc_timeout: Duration::from_secs(cfg.ssh.cp_rpc_timeout_secs),
-    };
+    // The same server name enrolment verified, not the endpoint host: every SSH-time RPC rides
+    // this channel, so a mismatch here fails every session while enrolment looked healthy.
+    let params = cfg.cp_channel_params(
+        Duration::from_secs(cfg.ssh.cp_connect_timeout_secs),
+        Duration::from_secs(cfg.ssh.cp_rpc_timeout_secs),
+    )?;
 
     let (snap_tx, snap_rx) = tokio::sync::watch::channel(snapshot(&renew.current()));
     let mut cred_rx = renew.subscribe();
@@ -642,17 +629,6 @@ fn snapshot(cred: &identity::Credential) -> cpauth::CredentialSnapshot {
     }
 }
 
-fn host_from_endpoint(endpoint: &str) -> Option<String> {
-    let after_scheme = endpoint.split("://").nth(1).unwrap_or(endpoint);
-    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
-    } else {
-        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
-    };
-    (!host.is_empty()).then(|| host.to_string())
-}
-
 fn init_tracing() {
     use tracing_subscriber::{fmt, EnvFilter};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -662,32 +638,6 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn host_is_extracted_from_endpoint() {
-        assert_eq!(
-            host_from_endpoint("https://cp.internal:9443").as_deref(),
-            Some("cp.internal")
-        );
-        assert_eq!(
-            host_from_endpoint("https://127.0.0.1:9443").as_deref(),
-            Some("127.0.0.1")
-        );
-        assert_eq!(
-            host_from_endpoint("https://cp.internal").as_deref(),
-            Some("cp.internal")
-        );
-        assert_eq!(
-            host_from_endpoint("https://[::1]:9443").as_deref(),
-            Some("::1")
-        );
-        assert_eq!(host_from_endpoint("https://[::1]").as_deref(), Some("::1"));
-        assert_eq!(
-            host_from_endpoint("https://[2001:db8::5]:9443").as_deref(),
-            Some("2001:db8::5")
-        );
-        assert_eq!(host_from_endpoint("").as_deref(), None);
-    }
 
     #[test]
     fn default_config_bootstraps_no_identity() {
