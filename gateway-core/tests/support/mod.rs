@@ -1618,6 +1618,7 @@ impl LockFeed for MockSvc {
         let snapshot = self.locks.lock().unwrap().clone();
         let feed_epoch = self.feed_epoch.load(Ordering::SeqCst);
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<LockEvent, Status>>(64);
+        let state = self.0.clone();
         tokio::spawn(async move {
             let snap = LockEvent {
                 event: Some(lock_event::Event::Snapshot(LockSnapshot {
@@ -1638,6 +1639,12 @@ impl LockFeed for MockSvc {
                         Err(_) => return,
                     },
                     _ = hb.tick() => {
+                        // A feed taken down mid-stream ends the live stream too, the way a
+                        // CP that goes away does, not just the next subscribe.
+                        if *state.lock_feed_down.lock().unwrap() {
+                            let _ = tx.send(Err(Status::unavailable("lock feed unavailable"))).await;
+                            return;
+                        }
                         let beat = LockEvent {
                             event: Some(lock_event::Event::Heartbeat(Heartbeat {
                                 sent_at_epoch_seconds: unix_now() as i64,
@@ -2546,6 +2553,7 @@ impl MockCp {
             .map(|l| l.released)
     }
 
+    /// Refuses new lock streams and ends each live one at its next heartbeat (within 1 s).
     pub fn set_lock_feed_down(&self, on: bool) {
         *self.state.lock_feed_down.lock().unwrap() = on;
     }
@@ -2559,6 +2567,17 @@ impl MockCp {
         self.state
             .negotiate_calls
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The CP's datastore is gone: it holds no locks any more and pushes no removal for the
+    /// ones a Gateway already has.
+    pub fn lose_locks(&self) {
+        self.state.locks.lock().unwrap().clear();
+    }
+
+    /// Authorize RPCs the CP answered (an injected outage refuses them before they count).
+    pub fn authorize_count(&self) -> usize {
+        self.state.authorize_requests.lock().unwrap().len()
     }
 
     pub fn auth_rpc_counts(&self) -> (usize, usize) {
