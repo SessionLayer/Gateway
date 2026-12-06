@@ -19,6 +19,10 @@ message ProtocolVersion {
 // ComponentInfo describes a SessionLayer component instance for diagnostics and
 // version negotiation. It carries NO security-sensitive material: it is safe to
 // exchange before mutual authentication is established.
+//
+// protocol_min and protocol_max are the sender's supported range, inclusive and
+// within one MAJOR. An unset bound reads as 0.0, which no release supports, so a
+// message without a range never resolves to a common version.
 message ComponentInfo {
   string name = 1;
 

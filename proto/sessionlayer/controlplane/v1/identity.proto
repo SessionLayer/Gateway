@@ -11,11 +11,11 @@ option java_outer_classname = "IdentityProto";
 // Client (Gateway) certificate authentication is REQUIRED for every RPC EXCEPT
 // EnrollGateway: a Gateway that has not yet enrolled has no CP-issued client
 // certificate, so EnrollGateway is authenticated by the single-use enrollment
-// token instead (the documented bootstrap exception). Every other RPC on this
-// plane - RenewGatewayIdentity, Handshake.Negotiate for an enrolled peer, and
-// SessionSigning.SignSessionCertificate - is refused without a valid client
-// certificate chained to the internal CA that resolves to an active, unlocked
-// gateway_identity. All rejection paths fail closed.
+// token instead (the documented bootstrap exception). Every other Gateway RPC
+// on this plane is refused without a valid client certificate chained to the
+// internal CA that resolves to an active, unlocked gateway_identity. The only
+// other RPCs that need no client certificate are Handshake.Negotiate and
+// AgentIdentity.EnrollAgent. All rejection paths fail closed.
 //
 // The Gateway generates its mTLS keypair locally and sends only a PKCS#10 CSR;
 // its mTLS private key never leaves the Gateway.

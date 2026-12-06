@@ -1196,6 +1196,7 @@ impl MockState {
             node_labels,
             access_model: access_model as i32,
             idle_timeout_seconds: *self.idle_timeout_secs.lock().unwrap(),
+            session_deadline_epoch_seconds: 0,
         }
     }
 

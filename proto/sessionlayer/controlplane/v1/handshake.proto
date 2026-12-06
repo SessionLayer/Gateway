@@ -8,19 +8,23 @@ option java_multiple_files = true;
 option java_package = "io.sessionlayer.controlplane.grpc.v1";
 option java_outer_classname = "HandshakeProto";
 
-// Handshake is the version-negotiation service on the Control Plane <-> Gateway
-// gRPC plane. It exists to prove the contract-first codegen and cross-repo
-// wiring end to end (CP implements the server; the Gateway generates and calls
-// the client).
+// Handshake is the version negotiation of the Control Plane's gRPC plane. Both
+// of the CP's clients use it: the Gateway, and the Agent.
 //
-// The CP<->Gateway gRPC contract MUST be explicitly versioned and MUST
-// negotiate a common version at connect. This service is that negotiation.
+// TRANSPORT. Negotiate runs over the same TLS 1.3 channel as every other RPC on
+// this plane; there is no plaintext mode. It is on the bootstrap tier: the
+// caller needs no client certificate, because a peer has to negotiate before it
+// has enrolled. The messages carry no secrets.
 //
-// SECURITY: this RPC runs over PLAINTEXT localhost for the smoke test only,
-// insecure-by-design and dev-only; every other RPC on this plane requires the
-// mTLS channel auth + per-RPC, session-bound authorization described elsewhere
-// in this contract. The messages here carry no secrets, so negotiating before
-// authentication is acceptable.
+// CLIENT OBLIGATIONS. A client calls Negotiate before its first other RPC to
+// the Control Plane, and again before it uses a new channel to it:
+//   - the Gateway at startup, and each time it replaces its channel (for
+//     example after its identity renews);
+//   - the Agent before every EnrollAgent and every RenewAgentIdentity.
+// If Negotiate fails, or `selected` is outside the client's own advertised
+// range, the client MUST NOT make the call it was negotiating for (fail
+// closed). Within the selected version a client MUST NOT call an RPC, or rely
+// on a field, that a later minor introduced.
 service Handshake {
   // Negotiate resolves the highest protocol version supported by BOTH peers.
   //
@@ -28,10 +32,10 @@ service Handshake {
   //   v >= max(client.protocol_min, server.protocol_min)  AND
   //   v <= min(client.protocol_max, server.protocol_max).
   // If that interval is empty the peers share no common version and the server
-  // MUST fail the RPC with gRPC status FAILED_PRECONDITION, and SHOULD attach a
-  // NoCommonVersion message as an error detail. The resolution is a pure
-  // function of the two ranges (order-independent, deterministic) so any CP
-  // replica answers identically.
+  // MUST fail the RPC with gRPC status FAILED_PRECONDITION and attach a
+  // NoCommonVersion (below). The resolution is a pure function of the two ranges
+  // (order-independent, deterministic) so any CP replica answers identically.
+  // contracts/conformance/grpc-negotiation-vectors.json pins it.
   rpc Negotiate(ClientHello) returns (ServerHello);
 }
 
@@ -45,9 +49,15 @@ message ServerHello {
   ProtocolVersion selected = 2;
 }
 
-// NoCommonVersion is attached as a google.rpc.Status detail when Negotiate
-// fails because the peers' supported ranges do not overlap. Purely diagnostic;
-// it never carries security-sensitive data.
+// NoCommonVersion explains a FAILED_PRECONDITION that means "no common protocol
+// version": from Negotiate, and from AgentIdentity.EnrollAgent and
+// RenewAgentIdentity, which check the range their request advertises. It is
+// carried as a binary trailer (not as a google.rpc.Status detail) whose key is
+// the message's full name, lowercased, plus "-bin":
+//   sessionlayer.controlplane.v1.nocommonversion-bin
+// and whose value is the serialized message. Its presence is what tells a
+// client this refusal apart from any other FAILED_PRECONDITION. Diagnostic
+// data only; it never carries anything security-sensitive.
 message NoCommonVersion {
   ProtocolVersion client_min = 1;
   ProtocolVersion client_max = 2;

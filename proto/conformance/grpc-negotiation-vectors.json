@@ -1,0 +1,141 @@
+{
+  "schema": "sessionlayer.conformance.negotiation/v1",
+  "protocol": "controlplane-grpc",
+  "normative": "contracts/proto/sessionlayer/controlplane/v1/handshake.proto; contracts/VERSIONING.md §3, §4, §6",
+  "note": "Hand-written truth table for version negotiation on the Control Plane's gRPC plane (package sessionlayer.controlplane.v1). Versions are \"MAJOR.MINOR\" in decimal; an unset range or version is written \"0.0\". See README.md for what each repo asserts.",
+  "advertised": [
+    {
+      "name": "A1",
+      "endpoint": "control-plane",
+      "expect": { "min": "1.1", "max": "1.1" },
+      "note": "GA baseline. 1.0 was the pre-mTLS surface and is retired: a 1.0 peer has no client certificate and could call nothing after negotiating."
+    },
+    {
+      "name": "A2",
+      "endpoint": "gateway",
+      "expect": { "min": "1.1", "max": "1.1" },
+      "note": "GA baseline"
+    },
+    {
+      "name": "A3",
+      "endpoint": "agent",
+      "expect": { "min": "1.1", "max": "1.1" },
+      "note": "AgentIdentity exists only from 1.1, so an Agent that advertises 1.0 claims a surface without the RPCs it calls"
+    }
+  ],
+  "window": [
+    {
+      "name": "W1",
+      "current": "1.1",
+      "expect_min": "1.1",
+      "note": "protocol_min = max(1.1, current - 1 minor): the window never reaches back to the retired 1.0"
+    },
+    {
+      "name": "W2",
+      "current": "1.2",
+      "expect_min": "1.1",
+      "note": "first release with a real N-1 peer"
+    },
+    {
+      "name": "W3",
+      "current": "1.3",
+      "expect_min": "1.2",
+      "note": "N-1"
+    }
+  ],
+  "resolve": [
+    {
+      "name": "R1",
+      "a": { "min": "1.1", "max": "1.1" },
+      "b": { "min": "1.1", "max": "1.1" },
+      "expect": "1.1",
+      "note": "GA baseline"
+    },
+    {
+      "name": "R2",
+      "a": { "min": "1.1", "max": "1.1" },
+      "b": { "min": "1.1", "max": "1.2" },
+      "expect": "1.1",
+      "note": "N-1: a 1.2 Control Plane with a 1.1 peer"
+    },
+    {
+      "name": "R3",
+      "a": { "min": "1.1", "max": "1.2" },
+      "b": { "min": "1.1", "max": "1.2" },
+      "expect": "1.2",
+      "note": "both implement 1.2"
+    },
+    {
+      "name": "R4",
+      "a": { "min": "1.0", "max": "1.0" },
+      "b": { "min": "1.1", "max": "1.1" },
+      "expect": "reject",
+      "note": "a pre-GA 1.0 peer: FAILED_PRECONDITION with NoCommonVersion"
+    },
+    {
+      "name": "R5",
+      "a": { "min": "2.0", "max": "2.0" },
+      "b": { "min": "1.1", "max": "1.2" },
+      "expect": "reject",
+      "note": "major mismatch"
+    },
+    {
+      "name": "R6",
+      "a": { "min": "1.3", "max": "1.4" },
+      "b": { "min": "1.1", "max": "1.2" },
+      "expect": "reject",
+      "note": "a peer more than one minor ahead has left the window"
+    },
+    {
+      "name": "R7",
+      "a": { "min": "1.1", "max": "2.0" },
+      "b": { "min": "1.1", "max": "1.1" },
+      "expect": "reject",
+      "note": "a range that spans majors is invalid"
+    },
+    {
+      "name": "R8",
+      "a": { "min": "1.2", "max": "1.1" },
+      "b": { "min": "1.1", "max": "1.2" },
+      "expect": "reject",
+      "note": "an inverted range is empty"
+    },
+    {
+      "name": "R9",
+      "a": { "min": "0.0", "max": "0.0" },
+      "b": { "min": "1.1", "max": "1.1" },
+      "expect": "reject",
+      "note": "a request without a ComponentInfo, or with an unset range"
+    }
+  ],
+  "client_checks": [
+    {
+      "name": "C1",
+      "own": { "min": "1.1", "max": "1.1" },
+      "selected": "1.1",
+      "expect": "accept",
+      "note": "GA baseline ServerHello"
+    },
+    {
+      "name": "C2",
+      "own": { "min": "1.1", "max": "1.1" },
+      "selected": "1.0",
+      "expect": "refuse",
+      "note": "below the client's range"
+    },
+    {
+      "name": "C3",
+      "own": { "min": "1.1", "max": "1.1" },
+      "selected": "1.2",
+      "expect": "refuse",
+      "note": "above the client's range"
+    },
+    {
+      "name": "C4",
+      "own": { "min": "1.1", "max": "1.1" },
+      "selected": "0.0",
+      "expect": "refuse",
+      "note": "ServerHello without selected"
+    }
+  ]
+}
