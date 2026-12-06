@@ -143,6 +143,30 @@ HA_LOCK_TEARDOWN_SECS=""
 HA_QUARANTINE_TEARDOWN_SECS=""
 HA_KILL_NEW_SESSION_SECS=""
 HA_KILL_LOCK_TEARDOWN_SECS=""
+# The IdP-groups leg's OpenID Provider double (idp/oidc_double.py) and what the Control
+# Plane is told about it.
+FS_IDP_PORT="${FS_IDP_PORT:-19555}"
+IDP_ISSUER="http://127.0.0.1:${FS_IDP_PORT}"
+IDP_CLIENT_ID="sessionlayer-fullstack"
+IDP_CLIENT_SECRET=""
+IDP_DOMAIN="fullstack.test"
+# The lock feed's periodic resync while the groups leg runs, and the slack on top of it for
+# a teardown: a snapshot going stale is no event of its own, so the next resync is what
+# carries it to the Gateway.
+GROUPS_RESYNC_SECS=5
+GROUPS_TEARDOWN_MARGIN_SECS=10
+# Arguments the groups leg adds to the Control Plane; empty before and after it.
+CP_EXTRA_FLAGS=()
+GROUPS_CP_LOG=""
+GROUPS_RULE_IDS=()
+GROUPS_LOCK_IDS=()
+GROUPS_LOCK_ID=""
+# Client containers that hold a session open, removed by name on any exit.
+CLIENT_CONTAINERS=()
+GROUPS_DEVICE_ALLOW_SECS=""
+GROUPS_LOCK_TEARDOWN_SECS=""
+GROUPS_UNKNOWN_TEARDOWN_SECS=""
+GROUPS_STALE_TEARDOWN_SECS=""
 ADMIN_ID="e2e-admin"
 ADMIN_SECRET=""
 ADMIN_TOKEN=""
@@ -176,6 +200,7 @@ preserve_evidence() {
   cp -p "$WORKDIR"/keyvault/requests.log "$WORKDIR"/keyvault/double.log "$EVIDENCE_DIR/" 2>/dev/null || true
   cp -p "$WORKDIR"/kms/kms.env "$WORKDIR"/kms/cp-insecure-endpoint.log "$WORKDIR"/kms/cp-endpoint-override-refused.log "$EVIDENCE_DIR/" 2>/dev/null || true
   cp -p "$WORKDIR"/kms/requests.log "$EVIDENCE_DIR/kms-requests.log" 2>/dev/null || true
+  cp -p "$WORKDIR"/cp-groups*.log "$WORKDIR"/groups/idp-*.log "$EVIDENCE_DIR/" 2>/dev/null || true
   # local-kms's own output lives inside the container, so it has to be pulled out before
   # teardown removes it. The explicit PATH is not decoration: a die() inside a rest-only
   # operator step leaves the docker stub on PATH, and this runs before cleanup restores it.
@@ -197,6 +222,15 @@ cleanup() {
     curl -sk "$KEYVAULT_URL/_test/fault-mode?mode=none" >/dev/null 2>&1 || true
   fi
   PATH="$PATH_ORIGINAL"   # teardown needs docker; the operator-flow shims must never block it
+  # Also unconditional: a lock the groups leg left behind would refuse sessions to whoever
+  # inspects or reuses this stack next.
+  local lock_id
+  for lock_id in "${GROUPS_LOCK_IDS[@]:-}"; do
+    [[ -n "$lock_id" ]] && api DELETE "/v1/locks/$lock_id" >/dev/null 2>&1 || true
+  done
+  if [[ ${#CLIENT_CONTAINERS[@]} -gt 0 ]]; then
+    docker rm -f "${CLIENT_CONTAINERS[@]}" >/dev/null 2>&1 || true
+  fi
   if [[ -n "$KEEP_UP" ]]; then
     log "KEEP_UP set - leaving CP/Gateway/infra/node up for inspection (rc=$rc)"
     return
@@ -828,7 +862,8 @@ cp_key_service_flags() {
 }
 
 # Starts one Control Plane process against the shared database. Every replica gets the same
-# configuration; only the ports and the log differ.
+# configuration; only the ports and the log differ. The log is appended to, so a restart
+# that reuses a log file keeps what the earlier process wrote.
 launch_cp() {
   local mtls_port="$1" rest_port="$2" log_file="$3"
   local ca_flags=() jvm_flags=() join_flags=()
@@ -861,7 +896,8 @@ launch_cp() {
       --sessionlayer.rest-security.basic-auth.allowed-cidrs=127.0.0.1/32,::1/128 \
       "${ca_flags[@]}" \
       "${join_flags[@]}" \
-      > "$log_file" 2>&1 &
+      "${CP_EXTRA_FLAGS[@]}" \
+      >> "$log_file" 2>&1 &
   LAUNCHED_CP_PID=$!; PIDS+=("$LAUNCHED_CP_PID")
 }
 
@@ -2407,6 +2443,619 @@ for ca in json.load(sys.stdin).get("items") or []:
   ok "user certificate: refused before the user-facing CA moved onto Vault; after it, a key the user signed in Vault logged in as $CLIENT_IDENTITY (key id userpass-$CLIENT_IDENTITY) with no pin; a certificate from another mount on the same Vault was refused"
 }
 
+# ── The IdP-groups leg: SSH authorization by the Control Plane's own group snapshot ──
+# Group membership for SSH comes from what the configured IdP asserted at the last sign-in
+# of that identity the Control Plane saw - the sign-in that approves a device-flow login, or
+# an IdP bearer on the REST API, as the Dashboard sends - and never from the Gateway. This
+# leg points the Control Plane at an OpenID Provider double (idp/oidc_double.py) whose
+# users' groups it fixes, and takes each path to a decision on the real data path:
+#
+#   1. a device-flow sign-in captures alice's groups, and a group allow lets her in
+#   2. the same for mallory, whose second group a group deny refuses
+#   3. carol's pin login is refused while her membership is missing, and allowed once an
+#      IdP bearer has been presented for her
+#   4. a group lock ends a member's live shell and spares a non-member's
+#   5. a group lock naming a group nobody is in ends the shell of an identity whose
+#      membership is unknown (the default stale policy, deny)
+#   6. a snapshot going stale ends a live shell under an existing group lock, with no new
+#      lock, and refuses new logins until a fresh sign-in
+#
+# What each user's membership was is asserted three ways: from GET /v1/group-snapshots,
+# from the groups.snapshot.capture audit event (where it came from, and when the IdP
+# asserted it) and from the authz.decision audit event (group_membership and the
+# unknown-membership flags). Every teardown is asserted from the end reason GET
+# /v1/sessions records.
+#
+# The Control Plane is restarted with OIDC enabled for this leg rather than from boot: the
+# legs before it then run against exactly the Control Plane they always have, and
+# end_groups_leg restarts it once more without any of it for the legs after. Step 6 needs
+# its own restart regardless, for a snapshot TTL short enough to expire inside a run.
+
+groups_identity() { printf '%s@%s' "$1" "$IDP_DOMAIN"; }
+
+utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# The OIDC configuration the leg runs the Control Plane with. $1 is the snapshot TTL, or
+# empty for the default.
+groups_cp_flags() {
+  CP_EXTRA_FLAGS=(
+    --sessionlayer.oidc.enabled=true
+    "--sessionlayer.oidc.issuer=$IDP_ISSUER"
+    "--sessionlayer.oidc.client-id=$IDP_CLIENT_ID"
+    "--sessionlayer.oidc.client-secret=$IDP_CLIENT_SECRET"
+    "--sessionlayer.oidc.redirect-uri=$CP_REST/v1/auth/callback"
+    "--sessionlayer.oidc.state-hmac-key=$(openssl rand -base64 32)"
+    --sessionlayer.oidc.identity-claim=email
+    --sessionlayer.oidc.groups-claim=groups
+    "--sessionlayer.locks.resync-interval=PT${GROUPS_RESYNC_SECS}S"
+  )
+  if [[ -n "${1:-}" ]]; then CP_EXTRA_FLAGS+=("--sessionlayer.groups.snapshot-ttl=$1"); fi
+}
+
+# Restarts the Control Plane on its own ports with CP_EXTRA_FLAGS, logging to $1, and waits
+# until the Gateway's lock feed has resynced from the new process: before that, a lock
+# created over REST could not reach a live session yet. The count is taken once the old
+# process has exited, so only the new one can raise it.
+restart_cp() {
+  local log_file="$1" deadline synced
+  kill "$CP_PID" 2>/dev/null || true
+  deadline=$((SECONDS + 30))
+  while kill -0 "$CP_PID" 2>/dev/null; do
+    if [[ $SECONDS -ge $deadline ]]; then
+      log "the Control Plane was still shutting down 30s after SIGTERM; killing it"
+      kill -KILL "$CP_PID" 2>/dev/null || true
+    fi
+    sleep 1
+  done
+  synced="$(grep -c 'lock deny-set resynced' "$WORKDIR/gateway.log" || true)"
+  launch_cp "$FS_CP_MTLS_PORT" "$FS_CP_REST_PORT" "$log_file"
+  CP_PID="$LAUNCHED_CP_PID"
+  await_cp_healthy "$CP_REST" "$CP_PID" "$log_file"
+  deadline=$((SECONDS + 60))
+  until [[ "$(grep -c 'lock deny-set resynced' "$WORKDIR/gateway.log" || true)" -gt "$synced" ]]; do
+    [[ $SECONDS -lt $deadline ]] \
+      || die "the Gateway's lock feed did not resync from the restarted Control Plane within 60s:\n$(tail -20 "$WORKDIR/gateway.log")"
+    sleep 1
+  done
+  mint_admin_token
+}
+
+# What the Gateway's lock feed did, the locks in force, and what the Control Plane recorded
+# about the leg's users, for a failure in the IdP-groups leg.
+groups_diagnostics() {
+  local user
+  printf -- '--- gateway.log (lock feed, teardowns, device flow) ---\n'
+  gateway_log_plain | grep -E 'lock_snapshot|lock_added|lock_removed|lock_feed|torn|policy_denied|device flow' | tail -25
+  printf -- '--- active locks ---\n'
+  api GET /v1/locks | sed '$d'
+  printf -- '\n--- audit events for the leg'"'"'s users (newest last) ---\n'
+  for user in alice mallory bob carol dave erin; do
+    api GET "/v1/audit-events?subject=$(groups_identity "$user")&limit=100" | sed '$d' | python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin).get("items") or []
+except ValueError:
+    items = []
+keep = ("group_membership", "group_membership_unknown_deny", "group_membership_unknown_limit",
+        "reason", "matched_rule", "source", "groups", "change", "asserted_at")
+for e in sorted(items, key=lambda e: e.get("occurredAt") or "")[-6:]:
+    d = e.get("detail") or {}
+    print(e.get("occurredAt"), e.get("subject"), e.get("action"), e.get("outcome"),
+          {k: d[k] for k in keep if k in d})' 2>/dev/null || true
+  done
+  printf -- '--- IdP double requests ---\n'
+  tail -20 "$WORKDIR/groups/idp-requests.log" 2>/dev/null || true
+  printf -- '--- Control Plane log (OIDC, groups, errors) ---\n'
+  grep -iE 'oidc|group|snapshot|ERROR' "${GROUPS_CP_LOG:-$WORKDIR/cp.log}" | tail -20 || true
+}
+
+start_idp_double() {
+  local D="$WORKDIR/groups" deadline
+  mkdir -p "$D"
+  IDP_CLIENT_SECRET="$(openssl rand -hex 24)"
+  python3 "$SCRIPT_DIR/idp/oidc_double.py" "$FS_IDP_PORT" "$IDP_CLIENT_ID" "$IDP_CLIENT_SECRET" \
+    "$CP_REST/v1/auth/callback" "$D/idp-keys" "$D/idp-requests.log" >> "$D/idp-double.log" 2>&1 &
+  IDP_PID=$!; PIDS+=("$IDP_PID")
+  deadline=$((SECONDS + 30))
+  until curl -sf "$IDP_ISSUER/.well-known/openid-configuration" >/dev/null 2>&1; do
+    kill -0 "$IDP_PID" 2>/dev/null || die "the OIDC double exited: $(cat "$D/idp-double.log")"
+    [[ $SECONDS -lt $deadline ]] || die "the OIDC double never served discovery: $(cat "$D/idp-double.log")"
+    sleep 1
+  done
+}
+
+# Rules on the node's label for login $NODE_LOGIN: the group allow, and an allow by name
+# for bob and dave. The group deny step 2 needs exists only during step 2: under the default
+# stale policy a deny naming a group applies to every identity whose membership is unknown,
+# so for as long as it exists it would also refuse dave (step 5), who has never signed in.
+create_groups_rule() {
+  local name="$1" effect="$2" selector="$3" created
+  created="$(api_ok POST /v1/rules "$(NAME="$name" EFFECT="$effect" SELECTOR="$selector" LOGIN="$NODE_LOGIN" python3 -c '
+import json, os
+rule = {"name": os.environ["NAME"],
+        "identitySelector": json.loads(os.environ["SELECTOR"]),
+        "nodeLabelSelector": {"env": {"op": "eq", "value": "fullstack"}},
+        "principals": [os.environ["LOGIN"]],
+        "effect": os.environ["EFFECT"]}
+if rule["effect"] == "allow":
+    rule.update(ttlSeconds=3600, capabilities=["shell", "exec"])
+print(json.dumps(rule))')")"
+  GROUPS_RULE_ID="$(json_get "$created" id)"
+  [[ -n "$GROUPS_RULE_ID" ]] || die "POST /v1/rules returned no id: $created"
+  GROUPS_RULE_IDS+=("$GROUPS_RULE_ID")
+}
+
+delete_groups_rule() {
+  local id="$1" kept=() r
+  api_ok DELETE "/v1/rules/$id" >/dev/null
+  for r in "${GROUPS_RULE_IDS[@]}"; do [[ "$r" == "$id" ]] || kept+=("$r"); done
+  GROUPS_RULE_IDS=("${kept[@]}")
+}
+
+create_group_lock() {
+  local group="$1" reason="$2" created
+  created="$(api_ok POST /v1/locks "$(python3 -c '
+import json, sys
+print(json.dumps({"target": {"groups": [sys.argv[1]]}, "reason": sys.argv[2]}))' "$group" "$reason")")"
+  GROUPS_LOCK_ID="$(json_get "$created" id)"
+  [[ -n "$GROUPS_LOCK_ID" ]] || die "POST /v1/locks returned no id: $created"
+  GROUPS_LOCK_IDS+=("$GROUPS_LOCK_ID")
+}
+
+delete_group_lock() {
+  local id="$1" kept=() l
+  api_ok DELETE "/v1/locks/$id" >/dev/null
+  for l in "${GROUPS_LOCK_IDS[@]}"; do [[ "$l" == "$id" ]] || kept+=("$l"); done
+  GROUPS_LOCK_IDS=("${kept[@]}")
+}
+
+start_groups_leg() {
+  log "groups: OIDC double on $IDP_ISSUER; restarting the Control Plane with OIDC enabled"
+  local D="$WORKDIR/groups" user fingerprint body headers
+  start_idp_double
+  groups_cp_flags ""
+  GROUPS_CP_LOG="$WORKDIR/cp-groups.log"
+  restart_cp "$GROUPS_CP_LOG"
+  # The verification page answers 404 while OIDC is off, and its CSP lets the code form
+  # submit towards the IdP's origin only once the Control Plane has read the IdP's
+  # discovery document: a 200 naming the double's origin is "enabled, and reading the double".
+  headers="$(curl -s -D - -o /dev/null "$CP_REST/v1/auth/verify")"
+  grep -q '^HTTP/[0-9.]* 200' <<<"$headers" && grep -qi "form-action 'self' $IDP_ISSUER" <<<"$headers" \
+    || die "the Control Plane's device-flow verification page is not enabled against the OIDC double:\n$headers\n$(groups_diagnostics)"
+
+  create_groups_rule groups-allow-sre allow '{"groups": ["sre"]}'
+  create_groups_rule groups-allow-named allow "$(python3 -c '
+import json, sys
+print(json.dumps({"identities": sys.argv[1:]}))' "$(groups_identity bob)" "$(groups_identity dave)")"
+  for user in alice bob carol dave erin; do
+    rm -f "$D/$user-key" "$D/$user-key.pub"; ssh-keygen -t ed25519 -N '' -f "$D/$user-key" -q
+    fingerprint="$(ssh-keygen -lf "$D/$user-key.pub" | awk '{print $2}')"
+    body="$(json fingerprint "$fingerprint" identity "$(groups_identity "$user")" \
+      principals "%$(json_list "$NODE_LOGIN")" ttlSeconds %3600)"
+    api_ok POST /v1/pins "$body" >/dev/null
+  done
+  ok "groups: the Control Plane takes ID tokens from the OIDC double; group allow, allow-by-name and pins for alice, bob, carol, dave and erin in place"
+}
+
+# A pin login as one of the leg's users ($1), each with a key of its own; $3, if given,
+# names the client container.
+groups_ssh() {
+  local user="$1" cmd="$2" name_args=()
+  [[ -n "${3:-}" ]] && name_args=(--name "$3")
+  docker run --rm --network host "${name_args[@]}" -v "$WORKDIR/groups/$user-key:/mnt/client_key:ro" \
+    --entrypoint sh "$CLIENT_IMAGE" -c "cp /mnt/client_key /root/k && chmod 600 /root/k && \
+      ssh -p $FS_GW_SSH_PORT -i /root/k -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
+        -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=25 \
+        '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$cmd'" 2>&1
+}
+
+# Starts a pin login as $1 that prints $2 once it is live and then holds, writing to $3.
+# Sets HOLD_PID and HOLD_CONTAINER.
+groups_hold() {
+  local user="$1" marker="$2" out="$3" deadline
+  HOLD_CONTAINER="sl-fs-$(tr 'A-Z_' 'a-z-' <<<"$marker")"
+  CLIENT_CONTAINERS+=("$HOLD_CONTAINER")
+  groups_ssh "$user" "echo $marker; sleep 600" "$HOLD_CONTAINER" > "$out" 2>&1 &
+  HOLD_PID=$!
+  deadline=$((SECONDS + 60))
+  until grep -q "$marker" "$out" 2>/dev/null; do
+    kill -0 "$HOLD_PID" 2>/dev/null || die "$user's session ended before it was live: $(cat "$out")\n$(groups_diagnostics)"
+    [[ $SECONDS -lt $deadline ]] || die "$user's session never went live: $(cat "$out")\n$(groups_diagnostics)"
+    sleep 1
+  done
+}
+
+# Ends a held session from the client side.
+groups_release() {
+  local pid="$1" container="$2"
+  docker rm -f "$container" >/dev/null 2>&1 || true
+  wait "$pid" 2>/dev/null || true
+}
+
+# Waits for the held session $1 (its client's PID) to end, at most $3 seconds after $2;
+# sets GROUPS_ENDED_AFTER.
+groups_await_end() {
+  local pid="$1" since="$2" limit="$3" what="$4"
+  while kill -0 "$pid" 2>/dev/null; do
+    [[ $((SECONDS - since)) -le $limit ]] \
+      || die "$what: the session was still running $((SECONDS - since))s later, past the ${limit}s bound\n$(groups_diagnostics)"
+    sleep 1
+  done
+  GROUPS_ENDED_AFTER=$((SECONDS - since))
+}
+
+# The end reason the Control Plane recorded for $1's newest session must become $2 ("live"
+# for a session that has not ended).
+await_session_end_reason() {
+  local identity="$1" want="$2" deadline=$((SECONDS + 20)) got
+  while :; do
+    got="$(api_ok GET "/v1/sessions?identity=$identity" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items") or []
+s = max(items, key=lambda s: s["startedAt"]) if items else None
+print("none" if s is None else "live" if s.get("endedAt") is None else (s.get("endReason") or "unset"))')"
+    [[ "$got" == "$want" ]] && return 0
+    [[ $SECONDS -lt $deadline ]] \
+      || die "$identity's newest session is '$got' in GET /v1/sessions, expected '$want'\n$(groups_diagnostics)"
+    sleep 1
+  done
+}
+
+# The newest authz.decision for identity $1 since $2 must have outcome $3 and
+# group_membership $4. $5 names the unknown-membership flag it must carry
+# (group_membership_unknown_deny or _limit); without it, it must carry neither.
+await_decision() {
+  local identity="$1" since="$2" outcome="$3" membership="$4" flag="${5:-}" deadline=$((SECONDS + 15)) verdict
+  while :; do
+    verdict="$(api_ok GET "/v1/audit-events?subject=$identity&action=authz.decision&from=$since&limit=100" \
+      | OUTCOME="$outcome" MEMBERSHIP="$membership" FLAG="$flag" python3 -c '
+import json, os, sys
+items = json.load(sys.stdin).get("items") or []
+if not items:
+    print("none"); sys.exit()
+e = max(items, key=lambda e: (e.get("occurredAt") or "", e.get("seq") or 0))
+d = e.get("detail") or {}
+flags = {k for k in ("group_membership_unknown_deny", "group_membership_unknown_limit") if d.get(k) == "true"}
+want_flags = {os.environ["FLAG"]} if os.environ["FLAG"] else set()
+ok = e.get("outcome") == os.environ["OUTCOME"] and d.get("group_membership") == os.environ["MEMBERSHIP"] and flags == want_flags
+print(("ok " if ok else "mismatch ") + json.dumps({"outcome": e.get("outcome"), **d}, sort_keys=True))')"
+    [[ "$verdict" == ok* ]] && return 0
+    [[ $SECONDS -lt $deadline ]] \
+      || die "no authz.decision for $identity since $since with outcome=$outcome group_membership=$membership${flag:+ $flag=true}: newest is $verdict\n$(groups_diagnostics)"
+    sleep 1
+  done
+}
+
+# The newest groups.snapshot.capture for identity $1 since $2 must be from source $3 with
+# exactly the groups in $4 (comma-separated). Sets GROUPS_ASSERTED_AT, the epoch second the
+# IdP asserted them: the instant freshness is measured from.
+await_snapshot_capture() {
+  local identity="$1" since="$2" source="$3" groups="$4" deadline=$((SECONDS + 15)) verdict
+  while :; do
+    verdict="$(api_ok GET "/v1/audit-events?subject=$identity&action=groups.snapshot.capture&from=$since&limit=100" \
+      | SOURCE="$source" WANT_GROUPS="$groups" python3 -c '
+import datetime, json, os, sys
+items = [e for e in json.load(sys.stdin).get("items") or [] if e.get("outcome") == "success"]
+if not items:
+    print("none"); sys.exit()
+e = max(items, key=lambda e: (e.get("occurredAt") or "", e.get("seq") or 0))
+d = e.get("detail") or {}
+got = set(filter(None, (d.get("groups") or "").split(",")))
+ok = d.get("source") == os.environ["SOURCE"] and got == set(os.environ["WANT_GROUPS"].split(","))
+at = datetime.datetime.fromisoformat(d["asserted_at"].replace("Z", "+00:00")).timestamp() if ok else 0
+print(("ok %d " % at if ok else "mismatch ") + json.dumps(d, sort_keys=True))')"
+    if [[ "$verdict" == ok* ]]; then
+      GROUPS_ASSERTED_AT="$(cut -d' ' -f2 <<<"$verdict")"
+      return 0
+    fi
+    [[ $SECONDS -lt $deadline ]] \
+      || die "no groups.snapshot.capture for $identity since $since from $source with groups [$groups]: newest is $verdict\n$(groups_diagnostics)"
+    sleep 1
+  done
+}
+
+# GET /v1/group-snapshots?identity=$1 must show source $2, state $3 and exactly the groups
+# in $4; "absent" as $2 means no entry at all.
+assert_group_snapshot() {
+  local identity="$1" verdict
+  verdict="$(api_ok GET "/v1/group-snapshots?identity=$identity" \
+    | SOURCE="$2" STATE="${3:-}" WANT_GROUPS="${4:-}" python3 -c '
+import datetime, json, os, sys
+items = json.load(sys.stdin).get("items") or []
+if os.environ["SOURCE"] == "absent":
+    print("ok" if not items else "mismatch " + json.dumps(items)); sys.exit()
+if len(items) != 1:
+    print("mismatch " + json.dumps(items)); sys.exit()
+s = items[0]
+stale_at = datetime.datetime.fromisoformat(s["staleAt"].replace("Z", "+00:00"))
+asserted = datetime.datetime.fromisoformat(s["assertedAt"].replace("Z", "+00:00"))
+ok = (s.get("source") == os.environ["SOURCE"] and s.get("state") == os.environ["STATE"]
+      and set(s.get("groups") or []) == set(os.environ["WANT_GROUPS"].split(",")) and stale_at > asserted)
+print(("ok " if ok else "mismatch ") + json.dumps(s, sort_keys=True))')"
+  [[ "$verdict" == ok* ]] \
+    || die "GET /v1/group-snapshots?identity=$identity is not source=$2 state=${3:-} groups=[${4:-}]: $verdict\n$(groups_diagnostics)"
+}
+
+# Presents a fresh ID token for $1 from the double as a bearer on a REST call. The caller
+# holds no RBAC role, so the call itself is expected to be refused; the capture happens
+# while the token is authenticated, before any refusal. A 401 would mean the token was
+# never accepted.
+present_idp_bearer() {
+  local user="$1" token code
+  token="$(curl -sf "$IDP_ISSUER/mint?user=$user")" || die "the OIDC double minted no token for $user"
+  code="$(curl -s -o "$WORKDIR/groups/bearer-$user.out" -w '%{http_code}' \
+    -H "Authorization: Bearer $token" "$CP_REST/v1/locks")"
+  [[ "$code" == 403 || "$code" == 2?? ]] \
+    || die "an IdP bearer for $user got HTTP $code from GET /v1/locks, expected 403 (authenticated, no role): $(cat "$WORKDIR/groups/bearer-$user.out")\n$(groups_diagnostics)"
+}
+
+# A keyboard-interactive login: an empty one-time passcode starts the device flow, and
+# OpenSSH prints the Gateway's verification URL and code as it prints any
+# keyboard-interactive instruction, so no terminal is needed to read them. Runs $1 on the
+# node; output to $2. Sets DEVICE_PID.
+device_flow_ssh() {
+  local cmd="$1" out="$2" name="$3"
+  CLIENT_CONTAINERS+=("$name")
+  docker run --rm --network host --name "$name" --entrypoint sh "$CLIENT_IMAGE" -c "
+    printf '#!/bin/sh\necho\n' > /askpass.sh && chmod 755 /askpass.sh && \
+    SSH_ASKPASS=/askpass.sh SSH_ASKPASS_REQUIRE=force timeout 120 \
+      ssh -p $FS_GW_SSH_PORT -o PubkeyAuthentication=no -o PreferredAuthentications=keyboard-interactive \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=25 \
+        '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$cmd' < /dev/null" > "$out" 2>&1 &
+  DEVICE_PID=$!
+}
+
+# Waits for the device-flow login writing to $1 to show its code; sets DEVICE_CODE.
+await_device_code() {
+  local out="$1" deadline=$((SECONDS + 60)) uri
+  until DEVICE_CODE="$(sed -n 's/.*and enter code: \([A-Z0-9-]*\).*/\1/p' "$out" | head -1)"; [[ -n "$DEVICE_CODE" ]]; do
+    kill -0 "$DEVICE_PID" 2>/dev/null || die "the device-flow login ended without a code: $(cat "$out")\n$(groups_diagnostics)"
+    [[ $SECONDS -lt $deadline ]] || die "the device-flow login never showed a code: $(cat "$out")\n$(groups_diagnostics)"
+    sleep 1
+  done
+  uri="$(sed -n 's/.*open \([^ ]*\) in a browser.*/\1/p' "$out" | head -1)"
+  [[ "$uri" == "$CP_REST/v1/auth/verify" ]] \
+    || die "the device-flow login names '$uri' to open, not the Control Plane's $CP_REST/v1/auth/verify: $(cat "$out")"
+}
+
+# The browser half of a device-flow login, as curl with one cookie jar: enter the code on
+# the Control Plane's verification page, follow its redirect to the double, which signs in
+# $1 (named by login_hint, as a user would type it), follow the double back to the
+# callback, and approve on the confirmation page that names who is signed in.
+browser_approve() {
+  local user="$1" code="$2" D="$WORKDIR/groups/browser-$1" jar resp authorize callback login token
+  rm -rf "$D"; mkdir -p "$D"; jar="$D/cookies"
+  resp="$(curl -s -c "$jar" -b "$jar" -o "$D/verify.html" -w '%{http_code} %{redirect_url}' \
+    --data-urlencode "user_code=$code" "$CP_REST/v1/auth/verify")"
+  authorize="${resp#* }"
+  [[ "${resp%% *}" == 303 && "$authorize" == "$IDP_ISSUER/authorize?"* ]] \
+    || die "entering code $code did not redirect to the IdP ($resp): $(cat "$D/verify.html")\n$(groups_diagnostics)"
+  resp="$(curl -s -c "$jar" -b "$jar" -o "$D/authorize.out" -w '%{http_code} %{redirect_url}' \
+    "$authorize&login_hint=$user")"
+  callback="${resp#* }"
+  [[ "${resp%% *}" == 302 && "$callback" == "$CP_REST/v1/auth/callback?"* ]] \
+    || die "the OIDC double did not send $user back to the callback ($resp): $(cat "$D/authorize.out")\n$(groups_diagnostics)"
+  resp="$(curl -s -c "$jar" -b "$jar" -o "$D/confirm.html" -w '%{http_code}' "$callback")"
+  [[ "$resp" == 200 ]] && grep -q "signed in as <strong>$(groups_identity "$user")</strong>" "$D/confirm.html" \
+    || die "the callback did not show $user a confirmation page (HTTP $resp): $(cat "$D/confirm.html")\n$(groups_diagnostics)"
+  login="$(sed -n 's/.*name="login" value="\([^"]*\)".*/\1/p' "$D/confirm.html" | head -1)"
+  token="$(sed -n 's/.*name="confirm_token" value="\([^"]*\)".*/\1/p' "$D/confirm.html" | head -1)"
+  [[ -n "$login" && -n "$token" ]] || die "the confirmation page carries no login or token: $(cat "$D/confirm.html")"
+  resp="$(curl -s -c "$jar" -b "$jar" -o "$D/decided.html" -w '%{http_code}' --data-urlencode "login=$login" \
+    --data-urlencode "confirm_token=$token" --data-urlencode decision=approve "$CP_REST/v1/auth/verify/confirm")"
+  [[ "$resp" == 200 ]] && grep -q Approved "$D/decided.html" \
+    || die "approving $user's device-flow login was refused (HTTP $resp): $(cat "$D/decided.html")\n$(groups_diagnostics)"
+}
+
+# Waits up to $1 seconds for the device-flow login to end; sets DEVICE_RC.
+await_device_login_end() {
+  local limit="$1" out="$2" since=$SECONDS
+  while kill -0 "$DEVICE_PID" 2>/dev/null; do
+    [[ $((SECONDS - since)) -le $limit ]] \
+      || die "the device-flow login was still running ${limit}s after its approval: $(cat "$out")\n$(groups_diagnostics)"
+    sleep 1
+  done
+  DEVICE_RC=0
+  wait "$DEVICE_PID" || DEVICE_RC=$?
+}
+
+assert_groups_device_flow_allow() {
+  log "groups 1/6: alice signs in through the device flow; her IdP group sre is allowed"
+  local D="$WORKDIR/groups" alice since approved
+  alice="$(groups_identity alice)"
+  mint_admin_token
+  since="$(utc_now)"
+  device_flow_ssh "echo GROUPS_DEVICE_OK_$$" "$D/device-alice.out" "sl-fs-groups-device-alice-$$"
+  await_device_code "$D/device-alice.out"
+  approved=$SECONDS
+  browser_approve alice "$DEVICE_CODE"
+  await_device_login_end 60 "$D/device-alice.out"
+  [[ $DEVICE_RC -eq 0 ]] && grep -q "GROUPS_DEVICE_OK_$$" "$D/device-alice.out" \
+    || die "alice's approved device-flow login did not run its command (rc=$DEVICE_RC): $(cat "$D/device-alice.out")\n$(groups_diagnostics)"
+  GROUPS_DEVICE_ALLOW_SECS=$((SECONDS - approved))
+  await_snapshot_capture "$alice" "$since" device_flow sre
+  await_decision "$alice" "$since" success fresh
+  assert_group_snapshot "$alice" device_flow fresh sre
+  ok "groups 1/6: the device-flow sign-in captured alice's groups [sre] (source device_flow) and the login ran ${GROUPS_DEVICE_ALLOW_SECS}s after approval, decided on fresh membership"
+}
+
+assert_groups_device_flow_deny() {
+  log "groups 2/6: mallory signs in through the device flow; her IdP group contractors is denied"
+  local D="$WORKDIR/groups" mallory since deny_rule
+  mallory="$(groups_identity mallory)"
+  mint_admin_token
+  create_groups_rule groups-deny-contractors deny '{"groups": ["contractors"]}'
+  deny_rule="$GROUPS_RULE_ID"
+  since="$(utc_now)"
+  device_flow_ssh "echo GROUPS_DEVICE_SHOULD_NOT_RUN_$$" "$D/device-mallory.out" "sl-fs-groups-device-mallory-$$"
+  await_device_code "$D/device-mallory.out"
+  browser_approve mallory "$DEVICE_CODE"
+  await_device_login_end 60 "$D/device-mallory.out"
+  [[ $DEVICE_RC -ne 0 ]] || die "mallory's login SUCCEEDED despite the contractors deny: $(cat "$D/device-mallory.out")"
+  ! grep -q "GROUPS_DEVICE_SHOULD_NOT_RUN_$$" "$D/device-mallory.out" \
+    || die "the command RAN for mallory despite the contractors deny: $(cat "$D/device-mallory.out")"
+  grep -q "access denied by policy" "$D/device-mallory.out" \
+    || die "mallory was not shown the generic denial: $(cat "$D/device-mallory.out")\n$(groups_diagnostics)"
+  await_snapshot_capture "$mallory" "$since" device_flow contractors,sre
+  await_decision "$mallory" "$since" denied fresh
+  assert_group_snapshot "$mallory" device_flow fresh contractors,sre
+  delete_groups_rule "$deny_rule"
+  ok "groups 2/6: mallory's device-flow sign-in captured [contractors, sre]; the group deny refused her with the generic denial, decided on fresh membership"
+}
+
+assert_groups_bearer_capture() {
+  log "groups 3/6: carol's pin login is refused while her membership is missing and allowed once an IdP bearer is presented for her"
+  local carol bob since out rc=0
+  carol="$(groups_identity carol)"; bob="$(groups_identity bob)"
+  mint_admin_token
+  since="$(utc_now)"
+  out="$(groups_ssh carol 'echo GROUPS_CAROL_SHOULD_NOT_RUN')" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q GROUPS_CAROL_SHOULD_NOT_RUN <<<"$out" \
+    || die "carol's pin login SUCCEEDED before she ever signed in (rc=$rc): $out"
+  await_decision "$carol" "$since" denied missing
+  [[ -z "$(api_ok GET "/v1/audit-events?subject=$carol&action=groups.snapshot.capture" \
+    | python3 -c 'import json,sys;print(len(json.load(sys.stdin).get("items") or []) or "")')" ]] \
+    || die "a group snapshot was captured for carol before any sign-in\n$(groups_diagnostics)"
+  assert_group_snapshot "$carol" absent
+
+  since="$(utc_now)"
+  present_idp_bearer carol
+  await_snapshot_capture "$carol" "$since" rest_bearer sre
+  assert_group_snapshot "$carol" rest_bearer fresh sre
+  out="$(groups_ssh carol 'echo GROUPS_CAROL_OK')" && grep -q GROUPS_CAROL_OK <<<"$out" \
+    || die "carol's pin login was refused after her IdP bearer was captured: $out\n$(groups_diagnostics)"
+  await_decision "$carol" "$since" success fresh
+
+  # bob signs in the same way here: steps 4 and 5 need him known to be outside the locked
+  # groups, which a missing membership is not.
+  present_idp_bearer bob
+  await_snapshot_capture "$bob" "$since" rest_bearer dev
+  ok "groups 3/6: carol was refused with membership missing and no snapshot; an IdP bearer captured [sre] (source rest_bearer) and the same pin login then ran on fresh membership"
+}
+
+assert_groups_lock_precision() {
+  log "groups 4/6: a lock on group sre ends alice's live shell and not bob's (dev)"
+  local D="$WORKDIR/groups" alice bob alice_pid alice_box bob_pid bob_box since
+  alice="$(groups_identity alice)"; bob="$(groups_identity bob)"
+  mint_admin_token
+  groups_hold alice "GROUPS_LOCK_ALICE_$$" "$D/lock-alice.out"; alice_pid=$HOLD_PID; alice_box=$HOLD_CONTAINER
+  groups_hold bob "GROUPS_LOCK_BOB_$$" "$D/lock-bob.out"; bob_pid=$HOLD_PID; bob_box=$HOLD_CONTAINER
+  since=$SECONDS
+  create_group_lock sre "fullstack: lock group sre"
+  groups_await_end "$alice_pid" "$since" $((GROUPS_RESYNC_SECS + GROUPS_TEARDOWN_MARGIN_SECS)) "lock on group sre"
+  GROUPS_LOCK_TEARDOWN_SECS=$GROUPS_ENDED_AFTER
+  await_session_end_reason "$alice" locked
+  # The precision check outlasts a resync after the lock: the add and every resync carry
+  # the lock re-expanded to its members, so a wrong expansion has had both chances.
+  while [[ $((SECONDS - since)) -le $((GROUPS_RESYNC_SECS + 3)) ]]; do sleep 1; done
+  kill -0 "$bob_pid" 2>/dev/null || die "bob's shell ended under the lock on sre, a group he is not in: $(cat "$D/lock-bob.out")\n$(groups_diagnostics)"
+  await_session_end_reason "$bob" live
+  delete_group_lock "$GROUPS_LOCK_ID"
+  groups_release "$bob_pid" "$bob_box"
+  groups_release "$alice_pid" "$alice_box"
+  ok "groups 4/6: the lock on sre ended alice's live shell in ${GROUPS_LOCK_TEARDOWN_SECS}s (endReason=locked); bob's (dev) was still live $((SECONDS - since))s after it"
+}
+
+assert_groups_unknown_membership() {
+  log "groups 5/6: a lock on a group nobody is in ends dave's shell (never signed in) and not bob's"
+  local D="$WORKDIR/groups" dave bob dave_pid dave_box bob_pid bob_box since stamp out rc=0
+  dave="$(groups_identity dave)"; bob="$(groups_identity bob)"
+  mint_admin_token
+  stamp="$(utc_now)"
+  groups_hold dave "GROUPS_UNKNOWN_DAVE_$$" "$D/unknown-dave.out"; dave_pid=$HOLD_PID; dave_box=$HOLD_CONTAINER
+  await_decision "$dave" "$stamp" success missing
+  groups_hold bob "GROUPS_UNKNOWN_BOB_$$" "$D/unknown-bob.out"; bob_pid=$HOLD_PID; bob_box=$HOLD_CONTAINER
+  since=$SECONDS
+  create_group_lock unrelated "fullstack: lock a group nobody is in"
+  groups_await_end "$dave_pid" "$since" $((GROUPS_RESYNC_SECS + GROUPS_TEARDOWN_MARGIN_SECS)) "lock on group unrelated"
+  GROUPS_UNKNOWN_TEARDOWN_SECS=$GROUPS_ENDED_AFTER
+  await_session_end_reason "$dave" locked
+  while [[ $((SECONDS - since)) -le $((GROUPS_RESYNC_SECS + 3)) ]]; do sleep 1; done
+  kill -0 "$bob_pid" 2>/dev/null || die "bob's shell ended under the lock on a group he is known not to be in: $(cat "$D/unknown-bob.out")\n$(groups_diagnostics)"
+  await_session_end_reason "$bob" live
+
+  stamp="$(utc_now)"
+  out="$(groups_ssh dave 'echo GROUPS_DAVE_SHOULD_NOT_RUN')" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q GROUPS_DAVE_SHOULD_NOT_RUN <<<"$out" \
+    || die "a new login by dave SUCCEEDED under the lock his unknown membership falls under (rc=$rc): $out"
+  await_decision "$dave" "$stamp" denied missing group_membership_unknown_deny
+  delete_group_lock "$GROUPS_LOCK_ID"
+  groups_release "$bob_pid" "$bob_box"
+  groups_release "$dave_pid" "$dave_box"
+  ok "groups 5/6: the lock on 'unrelated' ended dave's shell in ${GROUPS_UNKNOWN_TEARDOWN_SECS}s (membership missing, endReason=locked) and refused his next login with group_membership_unknown_deny; bob (fresh, dev) stayed live"
+}
+
+assert_groups_stale_snapshot() {
+  log "groups 6/6: with a one-minute snapshot TTL, erin's snapshot going stale ends her shell under an existing lock and refuses her until she signs in again"
+  local D="$WORKDIR/groups" erin since stamp erin_pid erin_box lock_id stale_at locks out rc=0
+  erin="$(groups_identity erin)"
+  groups_cp_flags PT1M
+  GROUPS_CP_LOG="$WORKDIR/cp-groups-stale.log"
+  restart_cp "$GROUPS_CP_LOG"
+
+  stamp="$(utc_now)"
+  present_idp_bearer erin
+  await_snapshot_capture "$erin" "$stamp" rest_bearer sre
+  stale_at=$((GROUPS_ASSERTED_AT + 60))
+  assert_group_snapshot "$erin" rest_bearer fresh sre
+  groups_hold erin "GROUPS_STALE_ERIN_$$" "$D/stale-erin.out"; erin_pid=$HOLD_PID; erin_box=$HOLD_CONTAINER
+  await_decision "$erin" "$stamp" success fresh
+
+  since=$SECONDS
+  create_group_lock contractors "fullstack: lock group contractors"
+  lock_id="$GROUPS_LOCK_ID"
+  while [[ $((SECONDS - since)) -le $((GROUPS_RESYNC_SECS + 3)) ]]; do sleep 1; done
+  kill -0 "$erin_pid" 2>/dev/null || die "erin's shell ended under the lock on contractors while she was fresh and not in it: $(cat "$D/stale-erin.out")\n$(groups_diagnostics)"
+  await_session_end_reason "$erin" live
+  [[ $(( $(date +%s) + 2 )) -lt $stale_at ]] \
+    || die "erin's snapshot was within 2s of going stale before her survival under the lock was established; the steps before it took too long to tell the two apart"
+
+  # Up to just before the TTL runs out she must still be live: whatever ends her after it
+  # is the snapshot going stale, since nothing else changes.
+  while [[ $(date +%s) -lt $((stale_at - 1)) ]]; do sleep 1; done
+  kill -0 "$erin_pid" 2>/dev/null || die "erin's shell ended before her snapshot went stale: $(cat "$D/stale-erin.out")\n$(groups_diagnostics)"
+  while [[ $(date +%s) -lt $stale_at ]]; do sleep 0.2; done
+  since=$SECONDS
+  groups_await_end "$erin_pid" "$since" $((GROUPS_RESYNC_SECS + GROUPS_TEARDOWN_MARGIN_SECS)) "erin's snapshot gone stale under the lock on contractors"
+  GROUPS_STALE_TEARDOWN_SECS=$GROUPS_ENDED_AFTER
+  await_session_end_reason "$erin" locked
+  assert_group_snapshot "$erin" rest_bearer stale sre
+  locks="$(api_ok GET /v1/locks | python3 -c 'import json,sys;print(" ".join(sorted(l["id"] for l in json.load(sys.stdin).get("locks") or [])))')"
+  [[ "$locks" == "$lock_id" ]] \
+    || die "the locks in force are [$locks], not just the lock on contractors ($lock_id): the teardown cannot be put down to the stale snapshot alone"
+
+  stamp="$(utc_now)"
+  out="$(groups_ssh erin 'echo GROUPS_ERIN_SHOULD_NOT_RUN')" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q GROUPS_ERIN_SHOULD_NOT_RUN <<<"$out" \
+    || die "a new login by erin SUCCEEDED on a stale snapshot (rc=$rc): $out"
+  await_decision "$erin" "$stamp" denied stale group_membership_unknown_deny
+
+  stamp="$(utc_now)"
+  present_idp_bearer erin
+  await_snapshot_capture "$erin" "$stamp" rest_bearer sre
+  assert_group_snapshot "$erin" rest_bearer fresh sre
+  out="$(groups_ssh erin 'echo GROUPS_ERIN_FRESH_AGAIN')" && grep -q GROUPS_ERIN_FRESH_AGAIN <<<"$out" \
+    || die "erin's pin login was refused after a fresh IdP bearer: $out\n$(groups_diagnostics)"
+  await_decision "$erin" "$stamp" success fresh
+  delete_group_lock "$lock_id"
+  groups_release "$erin_pid" "$erin_box"
+  ok "groups 6/6: erin survived the lock on contractors while fresh; ${GROUPS_STALE_TEARDOWN_SECS}s after her snapshot's TTL ran out it ended her shell (endReason=locked, no new lock); a new login was refused on stale membership and allowed after a fresh bearer"
+}
+
+# Restarts the Control Plane exactly as every other leg runs it, removes the leg's rules,
+# stops the double, and proves the run's own identity still logs in.
+end_groups_leg() {
+  local id
+  mint_admin_token
+  for id in "${GROUPS_RULE_IDS[@]}"; do delete_groups_rule "$id"; done
+  CP_EXTRA_FLAGS=()
+  GROUPS_CP_LOG=""
+  restart_cp "$WORKDIR/cp.log"
+  kill "$IDP_PID" 2>/dev/null || true
+  await_new_session_allowed "the Control Plane restarted without OIDC" 30
+  ok "groups: the Control Plane is back on the configuration every other leg runs against, and $CLIENT_IDENTITY logs in"
+}
+
 # ── FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
 # SIGTERM the Gateway while a session is still running. With the shipped drain settings
 # (pre-drain grace 5s, deadline 30s) the session must end at the deadline, not before it
@@ -2527,6 +3176,12 @@ $(printf '\033[32m========================================================\033[0
   User cert     : user-facing CA moved onto Vault over REST; a key the user signed in Vault
                   logged in as $CLIENT_IDENTITY; refused before the move and from another mount
   Recording     : exported over REST and opened with the offline customer private key
+  IdP groups    : membership from the CP's own snapshot of an OIDC double's tokens: a
+                  device-flow sign-in let alice in (${GROUPS_DEVICE_ALLOW_SECS}s after approval) and
+                  denied mallory; a pin refused on missing membership passed after an IdP
+                  bearer; a group lock ended a member's shell in ${GROUPS_LOCK_TEARDOWN_SECS}s and spared
+                  a non-member's; unknown membership fell under it in ${GROUPS_UNKNOWN_TEARDOWN_SECS}s; a
+                  snapshot gone stale ended a shell ${GROUPS_STALE_TEARDOWN_SECS}s after its TTL, no new lock
   Key Vault     : session CA rotated onto $KEYVAULT_URL over REST; a second session was
                   signed there (fail-closed proven with the vault stopped)
   AWS KMS       : session CA rotated on again, off Key Vault onto a key in local-kms
@@ -2543,7 +3198,8 @@ $(printf '\033[32m========================================================\033[0
   Drain         : SIGTERM with a live session: it ended ${DRAIN_SESSION_ENDED}s after the
                   signal, the process exited at ${DRAIN_PROCESS_EXITED}s, and its recording
                   was finalized and decrypted; the Gateway restarted on its identity
-  Logs          : $WORKDIR/{cp,gateway}.log, kms/kms.env
+  Logs          : $WORKDIR/{cp,cp-groups,cp-groups-stale,gateway}.log, groups/idp-requests.log,
+                  kms/kms.env
 EOF
 }
 
@@ -3184,6 +3840,15 @@ main() {
   assert_deny_closed
   assert_otp_login
   assert_vault_user_cert_login
+
+  start_groups_leg
+  assert_groups_device_flow_allow
+  assert_groups_device_flow_deny
+  assert_groups_bearer_capture
+  assert_groups_lock_precision
+  assert_groups_unknown_membership
+  assert_groups_stale_snapshot
+  end_groups_leg
 
   assert_keyvault_untouched_before_rotation
   adopt_session_ca_onto_keyvault
