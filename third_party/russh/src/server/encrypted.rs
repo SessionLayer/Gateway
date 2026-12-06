@@ -589,9 +589,14 @@ mod tests {
                 0,
                 1,
             );
-            let (handler, accepted) = run_accept_all(packet).await;
+            // A label whose decoder rejects the length (ssh-ed25519 takes exactly 64
+            // bytes) ends the connection with an error instead; both are refusals.
+            let mut session = test_auth_session();
+            let mut handler = AcceptAll { seen: None };
+            let mut packet = BytesMut::from(packet.as_slice());
+            let _ = session.process_packet(&mut handler, &mut packet).await;
             assert_eq!(handler.seen, None, "{name}: the handler is never reached");
-            assert!(!accepted, "{name}: refused");
+            assert!(!authenticated(&session), "{name}: refused");
         }
         // Positive control: the same flags under the honest label do reach a
         // handler that accepts anything, with the assertion attached.
