@@ -724,13 +724,37 @@ pub struct RecorderFactoryImpl {
 }
 
 impl RecorderFactoryImpl {
+    /// Runs at startup, so a store the Gateway could never upload to fails the start instead
+    /// of every recording at session end. There is no implicit root store: an https store is
+    /// trusted only through `upload_ca_pem_path`.
     pub fn new(cpauth: Arc<CpAuthClient>, config: RecorderConfig) -> io::Result<Self> {
         let tls = match &config.upload_ca_pem_path {
             Some(path) => {
-                let pem = std::fs::read(path)?;
-                Some(upload::build_upload_tls(&pem).map_err(io::Error::other)?)
+                let pem = std::fs::read(path).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "reading ssh.recorder.upload_ca_pem_path {}: {e}",
+                            path.display()
+                        ),
+                    )
+                })?;
+                Some(upload::build_upload_tls(&pem).map_err(|e| {
+                    io::Error::other(format!(
+                        "ssh.recorder.upload_ca_pem_path {}: {e}",
+                        path.display()
+                    ))
+                })?)
             }
-            None => None,
+            None if config.require_https => {
+                return Err(io::Error::other(
+                    "ssh.recorder.require_https is set but ssh.recorder.upload_ca_pem_path is not, so every recording upload would fail its TLS handshake; set upload_ca_pem_path to the PEM CA certificate(s) the object store's https certificate chains to",
+                ));
+            }
+            None => {
+                tracing::warn!("ssh.recorder.upload_ca_pem_path is unset: recordings upload to a plain-http object store only, and an https upload URL fails");
+                None
+            }
         };
         let uploader = Arc::new(HttpUploader::new(
             std::time::Duration::from_secs(config.upload_timeout_secs),
@@ -1484,6 +1508,71 @@ mod tests {
         v.extend_from_slice(s);
         v
     }
+    fn factory(config: RecorderConfig) -> io::Result<RecorderFactoryImpl> {
+        crate::tls::install_ring_provider();
+        let cpauth = Arc::new(crate::cpauth::CpAuthClient::new(
+            Arc::new(crate::cpauth::CpChannelFactory::fixed(
+                crate::mtls::ChannelParams {
+                    endpoint: "https://127.0.0.1:1".into(),
+                    server_name: "x".into(),
+                    connect_timeout: std::time::Duration::from_millis(1),
+                    rpc_timeout: std::time::Duration::from_millis(1),
+                },
+                dummy_identity(),
+                Vec::new(),
+            )),
+            std::time::Duration::from_millis(1),
+        ));
+        RecorderFactoryImpl::new(cpauth, config)
+    }
+
+    #[test]
+    fn an_https_store_without_a_ca_fails_the_start() {
+        let err = factory(RecorderConfig::default())
+            .err()
+            .expect("require_https with no upload CA must refuse to start");
+        assert!(
+            err.to_string().contains("upload_ca_pem_path"),
+            "the refusal must name the missing key: {err}"
+        );
+
+        factory(RecorderConfig {
+            require_https: false,
+            ..RecorderConfig::default()
+        })
+        .expect("a plain-http development store needs no CA");
+    }
+
+    #[test]
+    fn the_upload_ca_is_read_and_checked_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_ca = |path: std::path::PathBuf| {
+            factory(RecorderConfig {
+                upload_ca_pem_path: Some(path),
+                ..RecorderConfig::default()
+            })
+        };
+
+        let ca_path = dir.path().join("store-ca.pem");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        std::fs::write(&ca_path, params.self_signed(&key).unwrap().pem()).unwrap();
+        with_ca(ca_path).expect("an https store with a readable CA starts");
+
+        let garbage = dir.path().join("garbage.pem");
+        std::fs::write(&garbage, b"not a certificate").unwrap();
+        assert!(
+            with_ca(garbage).is_err(),
+            "a CA file with no certificate in it must fail the start"
+        );
+
+        let err = with_ca(dir.path().join("missing.pem"))
+            .err()
+            .expect("an unreadable CA file must fail the start");
+        assert!(err.to_string().contains("missing.pem"), "{err}");
+    }
+
     fn dummy_identity() -> crate::mtls::ClientIdentity {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let params = rcgen::CertificateParams::new(vec!["gw".to_string()]).unwrap();

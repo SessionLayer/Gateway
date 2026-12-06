@@ -64,6 +64,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default (printf "https://controlplane.%s.svc:9443" .Release.Namespace) .Values.controlPlane.mtlsEndpoint -}}
 {{- end }}
 
+{{/* Where the recording object store's CA is projected, beside the config file. */}}
+{{- define "sessionlayer-gateway.recorderUploadCaPath" -}}
+/etc/sessionlayer/recorder-upload-ca.pem
+{{- end }}
+
 {{- define "sessionlayer-gateway.agentAdvertiseUrl" -}}
 {{- default (printf "wss://%s.%s.svc:%d" (include "sessionlayer-gateway.fullname" .) .Release.Namespace (int .Values.ssh.agent.listenPort)) .Values.ssh.agent.advertiseUrl -}}
 {{- end }}
@@ -114,6 +119,9 @@ whole file in a Secret of their own.
           "read_write_paths" .Values.hardening.landlock.readWritePaths)
         "seccomp" (dict "mode" .Values.hardening.seccomp.mode))
 -}}
+{{- if .Values.ssh.recorder.uploadCa.existingConfigMap -}}
+{{- $_ := set $ssh "recorder" (dict "upload_ca_pem_path" (include "sessionlayer-gateway.recorderUploadCaPath" .)) -}}
+{{- end -}}
 {{- if .Values.bootstrap.enabled -}}
 {{- $_ := set $cfg "bootstrap" (dict
       "enrollment_token" (required "sessionlayer-gateway: set bootstrap.enrollmentToken to a token from POST /v1/gateway-enrollment-tokens, or set config.existingSecret to a Secret holding the whole gateway.json, or set bootstrap.enabled=false for an already-enrolled Gateway with a persistent data dir." .Values.bootstrap.enrollmentToken)
@@ -141,6 +149,15 @@ accepts SSH from every source address.
 {{- end -}}
 {{- if not $allow -}}
 {{- fail "sessionlayer-gateway: ssh.sourceIpAllowlist is empty, which accepts SSH from every source address. Name the client networks that may reach the front door." -}}
+{{- end -}}
+{{- /*
+The Gateway refuses to start with require_https on (its default) and no upload
+CA, because every recording upload would then fail its TLS handshake. Refused
+here first, after the overrides, so the reason is named at install time.
+*/ -}}
+{{- $recorder := dig "ssh" "recorder" (dict) $cfg -}}
+{{- if and (dig "require_https" true $recorder) (not (dig "upload_ca_pem_path" "" $recorder)) -}}
+{{- fail "sessionlayer-gateway: set ssh.recorder.uploadCa.existingConfigMap to a ConfigMap holding the CA certificate the recording object store's HTTPS certificate chains to. Recordings upload over HTTPS only and the Gateway trusts no built-in root store, so it refuses to start without one." -}}
 {{- end -}}
 {{- toPrettyJson $cfg -}}
 {{- end }}

@@ -260,6 +260,16 @@ jobs:
           grep -q '"lb_cidrs"' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
             || { echo "::error::ssh.proxy.lbCidrs did not reach the rendered gateway.json"; exit 1; }
 
+          # The recording store's CA has to land where the config says it is, in
+          # both configuration paths: a path with no file behind it fails the
+          # Gateway's start exactly as a missing path does.
+          grep -q '"upload_ca_pem_path": "/etc/sessionlayer/recorder-upload-ca.pem"' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
+            || { echo "::error::ssh.recorder.uploadCa did not reach the rendered gateway.json"; exit 1; }
+          for name in rendered-config-values production-values; do
+            grep -q '^                      path: recorder-upload-ca.pem$' "$RUNNER_TEMP/$name.rendered.yaml" \
+              || { echo "::error::$name does not project the recording store's CA to recorder-upload-ca.pem"; exit 1; }
+          done
+
           ref=$(helm template chart-ci "$CHART" -f "$CHART"/ci/production-values.yaml \
                   --set image.tag=v9.9.9 --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
                 | grep -m1 -oE 'image: ghcr\.io/sessionlayer/gateway[@:][^ ]+')
@@ -325,6 +335,15 @@ jobs:
           printf 'config:\n  overrides:\n    ssh:\n      source_ip_allowlist: []\n' > "$RUNNER_TEMP/empty-override.yaml"
           refuse "sourceIpAllowlist is empty" \
             helm template chart-ci "$CHART" -f "$rendered" -f "$RUNNER_TEMP/empty-override.yaml"
+
+          # The Gateway refuses to start with an https recording store and no CA
+          # to verify it by, so the chart refuses first and names the value.
+          refuse "set ssh.recorder.uploadCa.existingConfigMap" \
+            helm template chart-ci "$CHART" -f "$rendered" --set ssh.recorder.uploadCa.existingConfigMap=
+          printf 'config:\n  overrides:\n    ssh:\n      recorder:\n        require_https: false\n' > "$RUNNER_TEMP/plain-http-store.yaml"
+          renders "a plain-http development store needs no upload CA" \
+            helm template chart-ci "$CHART" -f "$rendered" --set ssh.recorder.uploadCa.existingConfigMap= \
+              -f "$RUNNER_TEMP/plain-http-store.yaml"
 
           refuse "not above the drain budget" \
             helm template chart-ci "$CHART" -f "$rendered" --set ha.drain.deadlineSecs=60

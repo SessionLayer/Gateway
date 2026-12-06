@@ -27,6 +27,10 @@ ssh:
   agent:
     listenPort: 9444
     advertiseUrl: "wss://gw-a.example.com:9444"
+  recorder:
+    uploadCa:
+      existingConfigMap: sessionlayer-worm-ca
+      key: ca.pem
 
 ha:
   mode: ha

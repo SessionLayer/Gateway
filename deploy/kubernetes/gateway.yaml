@@ -31,6 +31,9 @@ stringData:
         "agent": {
           "listen_addr": "0.0.0.0:9444",
           "advertise_url": "wss://sessionlayer-gateway.sessionlayer.svc:9444"
+        },
+        "recorder": {
+          "upload_ca_pem_path": "/etc/sessionlayer/recorder-upload-ca.pem"
         }
       },
       "ha": {
@@ -58,7 +61,10 @@ stringData:
 # The anchor `bootstrap.ca_cert_path` names. Both this ConfigMap and the config Secret must
 # be projected into /etc/sessionlayer: project only one and the path resolves to nothing,
 # enrollment fails the no-TOFU check, and the failure looks like a Control Plane problem.
-# Fill it with the CA served by `GET /v1/cas/mtls/public-key`.
+# Fill `ca.pem` with the CA served by `GET /v1/cas/mtls/public-key`, and
+# `recorder-upload-ca.pem` with the CA the recording object store's HTTPS certificate
+# chains to: recordings upload over HTTPS only, the Gateway trusts no built-in root store,
+# and it refuses to start without the file `ssh.recorder.upload_ca_pem_path` names.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -67,6 +73,8 @@ metadata:
 data:
   ca.pem: |
     REPLACE_WITH_CONTROL_PLANE_MTLS_CA_PEM
+  recorder-upload-ca.pem: |
+    REPLACE_WITH_OBJECT_STORE_CA_PEM
 ---
 apiVersion: apps/v1
 kind: Deployment

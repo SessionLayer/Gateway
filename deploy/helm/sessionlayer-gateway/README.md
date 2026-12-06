@@ -18,11 +18,13 @@ renders no configuration of its own, so the enrollment token never passes
 through a values file, through your shell history, or through Helm's release
 storage. The chart still cannot read that file, so `ssh.listenPort`,
 `ssh.agent.listenPort` and `ha.drain.readyzPort` must match what it says, or the
-probes and the Service point at ports nothing listens on.
+probes and the Service point at ports nothing listens on. Likewise, with
+`ssh.recorder.uploadCa` set, the file's `ssh.recorder.upload_ca_pem_path` must
+be `/etc/sessionlayer/recorder-upload-ca.pem`, where the chart projects it.
 
 **The chart renders the file.** Leave `config.existingSecret` empty and set
-`bootstrap.enrollmentToken`, `bootstrap.gatewayName`, `trustAnchor` and
-`ssh.sourceIpAllowlist`. `config.overrides` merges any other key from the
+`bootstrap.enrollmentToken`, `bootstrap.gatewayName`, `trustAnchor`,
+`ssh.sourceIpAllowlist` and `ssh.recorder.uploadCa`. `config.overrides` merges any other key from the
 Gateway's own configuration schema over the result. The Gateway rejects unknown
 keys, so a typo there stops the process at start with the offending key named,
 rather than being ignored:
@@ -48,10 +50,12 @@ Error: parsing gateway config /etc/sessionlayer/gateway.json: unknown field
 
 ```bash
 kubectl -n sessionlayer create configmap sessionlayer-bootstrap-ca --from-file=ca.pem=cp-ca.pem
+kubectl -n sessionlayer create configmap sessionlayer-worm-ca --from-file=ca.pem=object-store-ca.pem
 
 helm install gw deploy/helm/sessionlayer-gateway \
   --namespace sessionlayer \
   --set trustAnchor.existingConfigMap=sessionlayer-bootstrap-ca \
+  --set ssh.recorder.uploadCa.existingConfigMap=sessionlayer-worm-ca \
   --set bootstrap.gatewayName=gw-a \
   --set bootstrap.enrollmentToken="$TOKEN" \
   --set 'ssh.sourceIpAllowlist={10.0.0.0/8}' \
@@ -59,7 +63,8 @@ helm install gw deploy/helm/sessionlayer-gateway \
 ```
 
 `$TOKEN` is one token from `POST /v1/gateway-enrollment-tokens`, minted for the
-name in `bootstrap.gatewayName`. Replace `<the digest you verified>` with the
+name in `bootstrap.gatewayName`. `object-store-ca.pem` is the CA certificate the
+recording object store's HTTPS certificate chains to. Replace `<the digest you verified>` with the
 digest `cosign verify` reported for `ghcr.io/sessionlayer/gateway`. This form
 puts the token where the warning above says it goes; for a production install,
 build the Secret and use `config.existingSecret` instead:
@@ -87,6 +92,7 @@ schema-checked against.
 | `bootstrap.enabled` with no `gatewayName` | Identity in HA follows the Gateway's name. |
 | `bootstrap.enabled` with no `trustAnchor.existingConfigMap` | The Gateway pins the Control Plane's CA and performs no trust-on-first-use. |
 | `bootstrap.enabled=false` with `persistence.enabled=false` | Without bootstrap the Gateway can only load an identity it already holds, and an `emptyDir` starts empty on every pod, so there is never one to load. |
+| No `ssh.recorder.uploadCa.existingConfigMap` while `ssh.recorder.require_https` is on | Recordings upload over HTTPS only, and the Gateway trusts no built-in root store, so it would refuse to start. Checked after `config.overrides` merges; turning `require_https` off there, for a plain-HTTP development store, lifts it. |
 | `terminationGracePeriodSeconds` at or below the drain budget | The kubelet would SIGKILL mid-drain, and live sessions would lose their finalized recordings. |
 | `replicaCount` above 1 | One release deploys one Gateway. Every pod reads the same configuration, so they enroll with the same single-use token and all but the first crash-loop on `UNAUTHENTICATED`; with `persistence.enabled` they instead share one data dir, and one identity used twice reads to the Control Plane as a clone, which auto-locks it. |
 | `podDisruptionBudget.minAvailable` not below `replicaCount` | Such a budget refuses every voluntary eviction and hangs a node drain. At one replica that is every budget above 0. |
@@ -129,6 +135,8 @@ schema-checked against.
 | `ssh.proxy.lbCidrs` | `[]` | The load balancer's own ranges, which turns PROXY protocol v2 on. See below. |
 | `ssh.agent.listenPort` | `9444` | Where Agents dial in and peer Gateways relay bytes. |
 | `ssh.agent.advertiseUrl` | `""` | Empty derives the in-cluster Service address, which is right only when your nodes are in this cluster. A fleet outside it needs the load balancer's address. |
+| `ssh.recorder.uploadCa.existingConfigMap` | `""` | ConfigMap holding the CA certificate the recording object store's HTTPS certificate chains to. Projected to `/etc/sessionlayer/recorder-upload-ca.pem` and set as `ssh.recorder.upload_ca_pem_path`. Required unless `ssh.recorder.require_https` is turned off. |
+| `ssh.recorder.uploadCa.key` | `ca.pem` | |
 | `service.type` | `LoadBalancer` | |
 | `service.sshPort` | `22` | |
 | `service.agentPort` | `9444` | |
