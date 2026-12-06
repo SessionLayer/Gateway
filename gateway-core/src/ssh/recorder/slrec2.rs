@@ -92,12 +92,14 @@ pub fn decode_customer_key(spki_der: &[u8]) -> Result<PublicKey, Slrec2Error> {
     PublicKey::from_public_key_der(spki_der).map_err(|_| Slrec2Error::CustomerKey)
 }
 
-/// `nonce(index, type) = 00 00 00 || u64(index) || u8(type)` (spec 7.3).
+/// `nonce(index, type) = 00 00 00 || u64(index) || u8(type)` (spec 7.3): read as an
+/// RFC 5116 Section 3.2 nonce, a 3-byte zero Fixed field and a 9-byte Counter of value
+/// `256 * index + type`, so it is the low 12 bytes of that counter.
 pub fn nonce(index: u64, frame_type: u8) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[3..11].copy_from_slice(&index.to_be_bytes());
-    n[11] = frame_type;
-    n
+    let counter = (u128::from(index) << 8) | u128::from(frame_type);
+    counter.to_be_bytes()[4..]
+        .try_into()
+        .expect("the low 12 bytes of a u128")
 }
 
 /// `aad(index, type) = u64(index) || u8(type)` (spec 7.3).

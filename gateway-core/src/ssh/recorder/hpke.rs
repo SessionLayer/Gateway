@@ -55,24 +55,34 @@ impl Context {
         Aes256Gcm::new_from_slice(&self.key[..]).expect("HPKE key is 32 bytes")
     }
 
-    /// `Seal` at sequence number 0, whose nonce is `base_nonce` itself.
+    /// `ComputeNonce(seq) = xor(base_nonce, I2OSP(seq, Nn))` (RFC 9180 Section 5.2).
+    fn compute_nonce(&self, seq: u64) -> [u8; N_N] {
+        let mut seq_bytes = [0u8; N_N];
+        seq_bytes[N_N - 8..].copy_from_slice(&seq.to_be_bytes());
+        core::array::from_fn(|i| self.base_nonce[i] ^ seq_bytes[i])
+    }
+
+    /// `Seal` of the context's one message, at sequence number 0.
     pub fn seal(&self, aad: &[u8], pt: &[u8]) -> Result<Vec<u8>, HpkeError> {
         self.aead()
-            .encrypt(&self.base_nonce.into(), Payload { msg: pt, aad })
+            .encrypt(&self.compute_nonce(0).into(), Payload { msg: pt, aad })
             .map_err(|_| HpkeError::Seal)
     }
 
     /// `Open` at sequence number 0.
     pub fn open(&self, aad: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
         self.aead()
-            .decrypt(&self.base_nonce.into(), Payload { msg: ct, aad })
+            .decrypt(&self.compute_nonce(0).into(), Payload { msg: ct, aad })
             .map(Zeroizing::new)
             .map_err(|_| HpkeError::Open)
     }
 }
 
-fn labeled_extract(suite_id: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> Hkdf<Sha256> {
-    let mut ex = HkdfExtract::<Sha256>::new(Some(salt));
+/// `LabeledExtract(salt, label, ikm)`. RFC 9180's empty salt is HKDF's absent salt,
+/// `None`: RFC 5869 sets an absent salt to HashLen zero bytes, which HMAC treats exactly
+/// as an empty key.
+fn labeled_extract(suite_id: &[u8], salt: Option<&[u8]>, label: &[u8], ikm: &[u8]) -> Hkdf<Sha256> {
+    let mut ex = HkdfExtract::<Sha256>::new(salt);
     ex.input_ikm(VERSION_LABEL);
     ex.input_ikm(suite_id);
     ex.input_ikm(label);
@@ -109,7 +119,7 @@ pub fn deserialize_public_key(enc: &[u8]) -> Result<PublicKey, HpkeError> {
 
 /// `DeriveKeyPair` for `DHKEM(P-256, HKDF-SHA256)` (RFC 9180 Section 7.1.3).
 pub fn derive_key_pair(ikm: &[u8]) -> Result<SecretKey, HpkeError> {
-    let dkp_prk = labeled_extract(KEM_SUITE_ID, b"", b"dkp_prk", ikm);
+    let dkp_prk = labeled_extract(KEM_SUITE_ID, None, b"dkp_prk", ikm);
     for counter in 0u8..=255 {
         let mut candidate = Zeroizing::new([0u8; N_SK]);
         labeled_expand(
@@ -136,7 +146,7 @@ fn dh(sk: &SecretKey, pk: &PublicKey) -> Zeroizing<[u8; 32]> {
 }
 
 fn extract_and_expand(dh: &[u8], kem_context: &[&[u8]]) -> Zeroizing<[u8; N_SECRET]> {
-    let eae_prk = labeled_extract(KEM_SUITE_ID, b"", b"eae_prk", dh);
+    let eae_prk = labeled_extract(KEM_SUITE_ID, None, b"eae_prk", dh);
     let context: Vec<u8> = kem_context.concat();
     let mut shared_secret = Zeroizing::new([0u8; N_SECRET]);
     labeled_expand(
@@ -159,7 +169,7 @@ fn key_schedule_base(shared_secret: Zeroizing<[u8; N_SECRET]>, info: &[u8]) -> C
     ctx[1..33].copy_from_slice(&psk_id_hash);
     ctx[33..].copy_from_slice(&info_hash);
 
-    let secret = labeled_extract(HPKE_SUITE_ID, &shared_secret[..], b"secret", b"");
+    let secret = labeled_extract(HPKE_SUITE_ID, Some(&shared_secret[..]), b"secret", b"");
     let mut key = Zeroizing::new([0u8; N_K]);
     labeled_expand(&secret, HPKE_SUITE_ID, b"key", &ctx, &mut key[..]);
     let mut base_nonce = [0u8; N_N];
@@ -174,7 +184,7 @@ fn key_schedule_base(shared_secret: Zeroizing<[u8; N_SECRET]>, info: &[u8]) -> C
 /// `LabeledExtract` returning the PRK bytes themselves (for `psk_id_hash` and
 /// `info_hash`, which RFC 9180 uses as values, not as HKDF keys).
 fn extract_prk(suite_id: &[u8], label: &[u8], ikm: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut ex = HkdfExtract::<Sha256>::new(Some(b""));
+    let mut ex = HkdfExtract::<Sha256>::new(None);
     ex.input_ikm(VERSION_LABEL);
     ex.input_ikm(suite_id);
     ex.input_ikm(label);
