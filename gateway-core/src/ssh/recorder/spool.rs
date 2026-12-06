@@ -47,7 +47,54 @@ pub enum AdmitRefusal {
     IdentityCap,
     /// The aggregate cap is exhausted, by the combined use of several identities.
     AggregateCap,
+    /// The spool volume itself lacks the room for the new session's share and one more
+    /// kept free.
+    Volume,
 }
+
+/// Bytes an unprivileged writer can still use on the volume that holds `dir`, or
+/// `None` where that cannot be read.
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let s = rustix::fs::statvfs(dir).ok()?;
+        Some(s.f_bavail.saturating_mul(s.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// The caps in force on a spool volume with `free` bytes available (spec 9.7: `S`
+/// SHOULD leave headroom below the free space). One guaranteed share always stays free
+/// for everything else on the volume, such as the Gateway's identity, so `S` is at most
+/// `free - G_min` and `P` at most half of that. Refuses a volume too small for two
+/// shares plus the one kept free.
+pub fn caps_for_volume(caps: SpoolCaps, free: Option<u64>) -> Result<SpoolCaps, String> {
+    let Some(free) = free else {
+        return Ok(caps);
+    };
+    let room = free.saturating_sub(caps.guaranteed);
+    if room >= caps.aggregate {
+        return Ok(caps);
+    }
+    let per_identity = caps.per_identity.min(room / 2);
+    if per_identity < caps.guaranteed {
+        return Err(format!(
+            "the recording spool volume has {free} bytes free; it needs at least {} (three times spool_guaranteed_bytes)",
+            caps.guaranteed.saturating_mul(3)
+        ));
+    }
+    Ok(SpoolCaps {
+        aggregate: room,
+        per_identity,
+        guaranteed: caps.guaranteed,
+    })
+}
+
+type FreeSpace = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 #[derive(Default)]
 struct PoolState {
@@ -59,6 +106,7 @@ struct PoolState {
 pub struct SpoolPool {
     caps: SpoolCaps,
     state: Mutex<PoolState>,
+    free_space: Option<FreeSpace>,
 }
 
 impl SpoolPool {
@@ -66,6 +114,21 @@ impl SpoolPool {
         Arc::new(Self {
             caps,
             state: Mutex::new(PoolState::default()),
+            free_space: None,
+        })
+    }
+
+    /// As `new`, and admission also needs `free_space()` to show room on the volume for
+    /// the new session's share plus one more kept free. Accounting alone cannot see
+    /// what else uses the volume.
+    pub fn with_free_space(
+        caps: SpoolCaps,
+        free_space: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            caps,
+            state: Mutex::new(PoolState::default()),
+            free_space: Some(Box::new(free_space)),
         })
     }
 
@@ -82,6 +145,11 @@ impl SpoolPool {
     /// Reserves the guaranteed share for a new recording of `identity`, or refuses.
     pub fn admit(self: &Arc<Self>, identity: &str) -> Result<Reservation, AdmitRefusal> {
         let g = self.caps.guaranteed;
+        if let Some(free) = self.free_space.as_ref().and_then(|f| f()) {
+            if free < g.saturating_mul(2) {
+                return Err(AdmitRefusal::Volume);
+            }
+        }
         let mut s = self.state.lock().expect("spool pool lock");
         let mine = s.by_identity.get(identity).copied().unwrap_or(0);
         if mine + g > self.caps.per_identity {
@@ -716,6 +784,60 @@ mod tests {
         let mut d = pool.admit("d").unwrap();
         assert_eq!(pool.admit("e").err(), Some(AdmitRefusal::AggregateCap));
         assert_eq!(d.grant(1).err(), Some(GrantRefusal::AggregateCap));
+    }
+
+    #[test]
+    fn the_caps_shrink_to_the_volume_and_keep_one_share_free() {
+        let caps = SpoolCaps {
+            aggregate: 16 << 30,
+            per_identity: 4 << 30,
+            guaranteed: MIB,
+        };
+        assert_eq!(
+            caps_for_volume(caps, None),
+            Ok(caps),
+            "unknown: as configured"
+        );
+        assert_eq!(
+            caps_for_volume(caps, Some(64 << 30)),
+            Ok(caps),
+            "room enough"
+        );
+        // The chart's 1 GiB volume: S = free - G_min, P = S / 2.
+        let one_gib = caps_for_volume(caps, Some(1 << 30)).unwrap();
+        assert_eq!(one_gib.aggregate, (1 << 30) - MIB);
+        assert_eq!(one_gib.per_identity, ((1 << 30) - MIB) / 2);
+        assert_eq!(one_gib.guaranteed, MIB);
+        assert!(caps_for_volume(caps, Some(3 * MIB - 1)).is_err());
+        let tight = caps_for_volume(caps, Some(3 * MIB)).unwrap();
+        assert_eq!((tight.aggregate, tight.per_identity), (2 * MIB, MIB));
+    }
+
+    #[test]
+    fn admission_fails_closed_without_room_on_the_volume() {
+        let free = Arc::new(AtomicU64::new(2 * MIB));
+        let seen = free.clone();
+        let pool = SpoolPool::with_free_space(
+            SpoolCaps {
+                aggregate: 64 * MIB,
+                per_identity: 32 * MIB,
+                guaranteed: MIB,
+            },
+            move || Some(seen.load(Ordering::SeqCst)),
+        );
+        let held = pool.admit("alice").unwrap();
+        free.store(2 * MIB - 1, Ordering::SeqCst);
+        assert_eq!(pool.admit("bob").err(), Some(AdmitRefusal::Volume));
+        assert_eq!(pool.usage("bob"), (MIB, 0), "a refusal reserves nothing");
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_free_space_of_a_real_volume_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_bytes(dir.path()).is_some_and(|b| b > 0));
+        assert_eq!(free_bytes(&dir.path().join("missing")), None);
     }
 
     #[test]

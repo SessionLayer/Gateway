@@ -442,7 +442,7 @@ fn spool_exhausted_alert(session_id: &str, what: &'static str) {
                 .build()
         })
         .add(1, &[opentelemetry::KeyValue::new("what", what)]);
-    tracing::error!(session_id = %session_id, alert = "recording_spool_exhausted", what, "the aggregate recording spool cap is exhausted (several identities together); raise ssh.recorder.spool_capacity_bytes or add spool space");
+    tracing::error!(session_id = %session_id, alert = "recording_spool_exhausted", what, "the recording spool is exhausted (the aggregate cap, reached by several identities together, or the spool volume itself); add spool space and raise ssh.recorder.spool_capacity_bytes");
 }
 
 pub struct Recorder {
@@ -816,11 +816,28 @@ impl RecorderFactoryImpl {
         if let Some(dir) = &config.spool_dir {
             spool::sweep(dir);
         }
-        let pool = SpoolPool::new(SpoolCaps {
+        // The caps also have to fit the volume the spool is on: a cap above its free
+        // space would let recordings fill the disk (and whatever else lives on it, such
+        // as the Gateway's identity) before any cap is reached (spec 9.7).
+        let spool_dir = config.spool_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let configured = SpoolCaps {
             aggregate: config.spool_capacity_bytes,
             per_identity: config.spool_identity_cap_bytes,
             guaranteed: config.spool_guaranteed_bytes,
-        });
+        };
+        let caps =
+            spool::caps_for_volume(configured, spool::free_bytes(&spool_dir)).map_err(|e| {
+                io::Error::other(format!("ssh.recorder spool {}: {e}", spool_dir.display()))
+            })?;
+        if caps != configured {
+            tracing::warn!(
+                spool_dir = %spool_dir.display(),
+                spool_capacity_bytes = caps.aggregate,
+                spool_identity_cap_bytes = caps.per_identity,
+                "the recording spool caps are lowered to fit the free space of the spool volume; give the spool a larger volume to raise them"
+            );
+        }
+        let pool = SpoolPool::with_free_space(caps, move || spool::free_bytes(&spool_dir));
         let writers = SpoolWriters::start(spool::SPOOL_THREADS, spool::SPOOL_QUEUE_JOBS)?;
         // Without a hedge key the hedge secret comes from the CSPRNG at start-up, the
         // weaker form spec 6.2 allows; the Gateway binary installs a hedge key.
@@ -858,6 +875,7 @@ impl RecorderFactory for RecorderFactoryImpl {
                 match r {
                     AdmitRefusal::IdentityCap => tracing::warn!(session_id = %params.session_id, outcome = "recording_unavailable", reason = "spool_identity_cap", "refusing the session: its identity's recordings already hold their share of the spool"),
                     AdmitRefusal::AggregateCap => spool_exhausted_alert(&params.session_id, "refused"),
+                    AdmitRefusal::Volume => spool_exhausted_alert(&params.session_id, "volume_full"),
                 }
                 RecorderError::SpoolAdmission
             })?;
