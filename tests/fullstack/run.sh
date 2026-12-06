@@ -9,8 +9,7 @@ GW_REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 TOPOLOGY="${TOPOLOGY:-core}"
 FS_PG_PORT="${FS_PG_PORT:-55432}"
-FS_MINIO_PORT="${FS_MINIO_PORT:-59000}"
-FS_MINIO_CONSOLE_PORT="${FS_MINIO_CONSOLE_PORT:-59001}"
+FS_S3_PORT="${FS_S3_PORT:-59000}"
 FS_CP_MTLS_PORT="${FS_CP_MTLS_PORT:-19443}"
 FS_CP_REST_PORT="${FS_CP_REST_PORT:-18080}"
 FS_GW_SSH_PORT="${FS_GW_SSH_PORT:-12201}"
@@ -61,12 +60,15 @@ KEYVAULT_HOSTNAME="${KEYVAULT_HOSTNAME:-sl.vault.azure.net}"
 KEYVAULT_HOSTS_LOCK="/tmp/sl-fullstack-keyvault-hosts.lock"
 KEYVAULT_HOSTS_REFS_DIR="/tmp/sl-fullstack-keyvault-hosts.refs"
 KEYVAULT_FAULT_MODE_ARMED=""
-KMS_IMAGE="${KMS_IMAGE:-localstack/localstack:4}"
+KMS_IMAGE="${KMS_IMAGE:-nsmithuk/local-kms:3@sha256:360d7377b6f3687c89a622236791e4fa3f7316366267b437829edbdfa8a5fc60}"
 KMS_CONTAINER="sl-fs-kms"
-# A FIXED port, unlike the Key Vault double's OS-assigned one. The Control Plane's
+# FIXED ports, unlike the Key Vault double's OS-assigned one. The Control Plane's
 # endpoint-override is bound at CP boot, and assert_kms_fail_closed stops and restarts
-# this container - which is exactly when docker hands a `0` host port a different number.
+# KMS - which is exactly when docker hands a `0` host port a different number.
+# FS_KMS_PORT is the endpoint the Control Plane is given: the request log
+# (kms/request_log_proxy.py) in front of local-kms, which listens on FS_KMS_BACKEND_PORT.
 FS_KMS_PORT="${FS_KMS_PORT:-14566}"
+FS_KMS_BACKEND_PORT="${FS_KMS_BACKEND_PORT:-14567}"
 KMS_REGION="${KMS_REGION:-us-east-1}"
 KMS_ACCOUNT_ID="${KMS_ACCOUNT_ID:-000000000000}"
 KMS_ENDPOINT="http://127.0.0.1:${FS_KMS_PORT}"
@@ -74,17 +76,20 @@ KMS_ACCESS_KEY_ID="${KMS_ACCESS_KEY_ID:-test}"
 KMS_SECRET_ACCESS_KEY="${KMS_SECRET_ACCESS_KEY:-test}"
 KMS_BASELINE_GETPUBKEY=0
 KMS_PUBKEYS_BEFORE_ADOPTION=0
-KMS_LOG_SNAPSHOT=""
+KMS_REQUEST_LOG=""
+KMS_PROXY_PID=""
 # preflight does `rm -rf "$WORKDIR"`, so a run pointed at a fixed WORKDIR via
 # SL_FS_WORKDIR can delete a prior run's logs before anyone reads them. The
 # timestamp+PID suffix makes the evidence path unique per run regardless of how
 # SL_FS_EVIDENCE_DIR is overridden, so two runs can never collide.
 EVIDENCE_DIR="${SL_FS_EVIDENCE_DIR:-/tmp/sl-fullstack-evidence}/$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
-MINIO_ENDPOINT="http://127.0.0.1:${FS_MINIO_PORT}"
+# The Control Plane's default WORM bucket and credentials (sessionlayer.recording.worm.*),
+# which seaweedfs/s3.json grants.
+S3_ENDPOINT="http://127.0.0.1:${FS_S3_PORT}"
 WORM_BUCKET="sessionlayer-recordings"
-MINIO_USER="sessionlayer"
-MINIO_PASS="sessionlayer-dev-secret"
+S3_ACCESS_KEY="sessionlayer"
+S3_SECRET_KEY="sessionlayer-dev-secret"
 
 # 127.0.0.1 rather than `localhost`: the Basic escape hatch is CIDR-gated on the peer
 # address, so a `localhost` that resolved to ::1 would be judged against a rule the
@@ -99,11 +104,10 @@ BOOTSTRAP_PASSWORD_HASH=""
 
 NODE_IMAGE="sessionlayer-gw-fullstack-node:test"
 CLIENT_IMAGE="sessionlayer-gw-fullstack-client:test"
-MINIO_IMAGE="minio/minio:RELEASE.2025-04-08T15-41-24Z"
 NODE_CONTAINER="sl-fs-node"
 
 COMPOSE=(docker compose -f "$SCRIPT_DIR/infra-compose.yml")
-export FS_PG_PORT FS_MINIO_PORT FS_MINIO_CONSOLE_PORT   # consumed by infra-compose.yml
+export FS_PG_PORT FS_S3_PORT   # consumed by infra-compose.yml
 
 log()  { printf '\033[36m[fs-e2e]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m[fs-e2e] OK:\033[0m %s\n' "$*"; }
@@ -122,12 +126,12 @@ preserve_evidence() {
   mkdir -p "$EVIDENCE_DIR" 2>/dev/null || return 0
   cp -p "$WORKDIR"/cp.log "$WORKDIR"/gateway.log "$EVIDENCE_DIR/" 2>/dev/null || true
   cp -p "$WORKDIR"/keyvault/requests.log "$WORKDIR"/keyvault/double.log "$EVIDENCE_DIR/" 2>/dev/null || true
-  cp -p "$WORKDIR"/kms/kms.env "$WORKDIR"/kms/cp-insecure-endpoint.log "$WORKDIR"/kms/cp-endpoint-override-refused.log "$WORKDIR"/kms/localstack-at-stop.log "$EVIDENCE_DIR/" 2>/dev/null || true
-  # KMS's request log - the counter every assertion in that leg is judged against - lives
-  # inside the container, so it has to be pulled out before teardown removes it. The
-  # explicit PATH is not decoration: a die() inside a rest-only operator step leaves the
-  # docker stub on PATH, and this runs before cleanup restores it.
-  PATH="$PATH_ORIGINAL" docker logs "$KMS_CONTAINER" > "$EVIDENCE_DIR/localstack-kms.log" 2>&1 || true
+  cp -p "$WORKDIR"/kms/kms.env "$WORKDIR"/kms/cp-insecure-endpoint.log "$WORKDIR"/kms/cp-endpoint-override-refused.log "$EVIDENCE_DIR/" 2>/dev/null || true
+  cp -p "$WORKDIR"/kms/requests.log "$EVIDENCE_DIR/kms-requests.log" 2>/dev/null || true
+  # local-kms's own output lives inside the container, so it has to be pulled out before
+  # teardown removes it. The explicit PATH is not decoration: a die() inside a rest-only
+  # operator step leaves the docker stub on PATH, and this runs before cleanup restores it.
+  PATH="$PATH_ORIGINAL" docker logs "$KMS_CONTAINER" > "$EVIDENCE_DIR/local-kms.log" 2>&1 || true
   echo "$rc" > "$EVIDENCE_DIR/exit-code.txt"
   log "evidence preserved (rc=$rc): $EVIDENCE_DIR"
 }
@@ -325,7 +329,7 @@ build_image_once() {
 }
 
 start_infra() {
-  log "starting infra (Postgres :$FS_PG_PORT + MinIO :$FS_MINIO_PORT)"
+  log "starting infra (Postgres :$FS_PG_PORT + SeaweedFS S3 :$FS_S3_PORT)"
   "${COMPOSE[@]}" up -d --wait || die "infra failed to become healthy"
   ok "infra healthy"
 }
@@ -448,85 +452,123 @@ start_keyvault_double() {
   ok "Key Vault double up: $KEYVAULT_URL (key=$KEY_ID); managed-identity endpoint: $MSI_ENDPOINT"
 }
 
-start_kms_localstack() {
-  log "starting LocalStack KMS on 127.0.0.1:$FS_KMS_PORT (real P-256 key generation, real ECDSA signing, real AWS protocol)"
+# The AWS KMS leg runs against local-kms (nsmithuk/local-kms): real P-256 key generation
+# and real ECDSA_SHA_256 DIGEST signing over the real AWS JSON protocol, so the Control
+# Plane's genuine SDK path is exercised. local-kms does not authenticate requests, so the
+# harness drives it with plain JSON calls; the Control Plane still signs each of its own
+# with SigV4, as the SDK always does.
+#
+# Every call - the Control Plane's and the harness's - goes through kms/request_log_proxy.py
+# on FS_KMS_PORT, which logs one `<target> => <status>` line per request to
+# $KMS_REQUEST_LOG. That file is the counter every assertion in this leg is judged against;
+# local-kms's own output cannot be, because it logs nothing for a successful GetPublicKey.
+start_kms() {
+  log "starting local-kms on 127.0.0.1:$FS_KMS_PORT (real P-256 key generation, real ECDSA signing, real AWS protocol)"
   mkdir -p "$WORKDIR/kms"
+  KMS_REQUEST_LOG="$WORKDIR/kms/requests.log"
+  : > "$KMS_REQUEST_LOG"
   kms_run_container
+  kms_proxy_start
   kms_wait_ready
   kms_create_key
   # Reading the baseline through kms_await_count also proves the counter mechanism itself
-  # on every run: the harness has just made a GetPublicKey call, so if LocalStack's
-  # request-log line ever stops matching, this dies here naming that, rather than every
-  # later assertion silently counting zero forever.
+  # on every run: the harness has just made a GetPublicKey call, so if the request log ever
+  # stops recording it, this dies here naming that, rather than every later assertion
+  # silently counting zero forever.
   KMS_BASELINE_GETPUBKEY="$(kms_await_count kms_get_public_key_count 1)" \
-    || die "LocalStack's request log did not record the harness's own GetPublicKey - its log is not a usable call counter, so this leg cannot prove what signed anything"
-  ok "LocalStack KMS up with a P-256 SIGN_VERIFY CA key ($KMS_BASELINE_GETPUBKEY GetPublicKey baseline, all the harness's own)"
+    || die "the KMS request log did not record the harness's own GetPublicKey - it is not a usable call counter, so this leg cannot prove what signed anything"
+  ok "local-kms up with a P-256 SIGN_VERIFY CA key ($KMS_BASELINE_GETPUBKEY GetPublicKey baseline, all the harness's own)"
 }
 
+# A fresh container has an empty key store. Given a seed file, local-kms imports the keys
+# in it at startup - which is how assert_kms_wrong_key_rejected puts different key material
+# behind a key id that already exists.
 kms_run_container() {
+  local seed=()
+  [[ -n "${1:-}" ]] && seed=(-v "$1:/init/seed.yaml:ro")
   docker rm -f "$KMS_CONTAINER" >/dev/null 2>&1 || true
-  # DNS_ADDRESS=0 / SKIP_SSL_CERT_DOWNLOAD=1 / DISABLE_EVENTS=1 turn off the three things
-  # LocalStack does on startup that reach the internet: its own DNS server, a certificate
-  # fetch from api.localstack.cloud, and telemetry. None is used by anything here, and on a
-  # host that cannot resolve those names they do not fail fast - startup went from 12
-  # seconds to over seven minutes waiting on them, which reads as a hung container rather
-  # than as a network the test was never entitled to.
-  docker run -d --name "$KMS_CONTAINER" -p "127.0.0.1:${FS_KMS_PORT}:4566" \
-    -e SERVICES=kms -e DNS_ADDRESS=0 -e SKIP_SSL_CERT_DOWNLOAD=1 -e DISABLE_EVENTS=1 \
+  docker run -d --name "$KMS_CONTAINER" -p "127.0.0.1:${FS_KMS_BACKEND_PORT}:8080" \
+    -e KMS_REGION="$KMS_REGION" -e KMS_ACCOUNT_ID="$KMS_ACCOUNT_ID" "${seed[@]}" \
     "$KMS_IMAGE" >/dev/null \
-    || die "could not start the LocalStack KMS container ($KMS_IMAGE) on 127.0.0.1:$FS_KMS_PORT"
+    || die "could not start the local-kms container ($KMS_IMAGE) on 127.0.0.1:$FS_KMS_BACKEND_PORT"
+}
+
+kms_proxy_start() {
+  python3 "$SCRIPT_DIR/kms/request_log_proxy.py" "$FS_KMS_PORT" "$FS_KMS_BACKEND_PORT" "$KMS_REQUEST_LOG" \
+    >> "$WORKDIR/kms/proxy.log" 2>&1 &
+  KMS_PROXY_PID=$!; PIDS+=("$KMS_PROXY_PID")
+}
+
+# KMS down means the Control Plane's endpoint refuses connections outright, so the SDK gets
+# a connection refused rather than a slow timeout: the request log in front goes down with
+# the container. Its file stays, so every count keeps reading true while KMS is down.
+kms_stop() {
+  if [[ -n "$KMS_PROXY_PID" ]]; then
+    kill "$KMS_PROXY_PID" 2>/dev/null || true
+    wait "$KMS_PROXY_PID" 2>/dev/null || true
+    KMS_PROXY_PID=""
+  fi
+  docker stop "$KMS_CONTAINER" >/dev/null || die "could not stop the local-kms container"
 }
 
 # Bring KMS back after a deliberate stop. `docker start` cannot revive a container that has
 # been removed, and one stopped on purpose is a prime candidate for a prune, so a fresh
-# container is the fallback. Either way the caller must re-create its key: a restarted
-# LocalStack has lost every key it was holding.
+# container is the fallback - one that has lost every key the old one held. Callers create
+# a fresh key either way.
 kms_restart() {
   docker start "$KMS_CONTAINER" >/dev/null 2>&1 \
     || { log "the stopped KMS container no longer exists - re-creating it"; kms_run_container; }
+  [[ -n "$KMS_PROXY_PID" ]] || kms_proxy_start
   kms_wait_ready
 }
 
-# Readiness is LocalStack's own health endpoint reporting the service, never a sleep: the
-# edge port answers well before KMS is loadable, and a create-key against it in that window
-# fails in a way that reads like a broken image. `available` is the loaded-on-demand state
-# and `running` is what it becomes after the first call, so a restart mid-run satisfies
-# either.
+# One KMS API call through the request log. Prints the response body; fails on non-200.
+kms_call() {
+  local out code
+  out="$(curl -s -w $'\n%{http_code}' -X POST "$KMS_ENDPOINT/" \
+    -H "X-Amz-Target: TrentService.$1" -H 'Content-Type: application/x-amz-json-1.1' -d "$2")" || return 1
+  code="$(printf %s "$out" | tail -1)"
+  printf %s "$out" | sed '$d'
+  [[ "$code" == 200 ]]
+}
+
+# Readiness is a real KMS call answered through the request log, never a sleep: it needs
+# both the proxy listening and local-kms serving behind it.
 kms_wait_ready() {
-  local deadline=$((SECONDS + WAIT_SECS)) state=""
-  until state="$(curl -s "$KMS_ENDPOINT/_localstack/health" 2>/dev/null | python3 -c '
-import json, sys
-try:
-    print((json.load(sys.stdin).get("services") or {}).get("kms", ""))
-except Exception:
-    print("")')"; [[ "$state" == available || "$state" == running ]]; do
+  local deadline=$((SECONDS + WAIT_SECS))
+  until kms_call ListKeys '{}' >/dev/null 2>&1; do
     docker ps -q --filter "name=$KMS_CONTAINER" | grep -q . \
-      || { docker logs "$KMS_CONTAINER" 2>&1 | tail -40 >&2; die "the LocalStack KMS container exited during startup"; }
+      || { docker logs "$KMS_CONTAINER" 2>&1 | tail -40 >&2; die "the local-kms container exited during startup"; }
+    [[ -z "$KMS_PROXY_PID" ]] || kill -0 "$KMS_PROXY_PID" 2>/dev/null \
+      || { tail -40 "$WORKDIR/kms/proxy.log" >&2; die "the KMS request log proxy exited during startup"; }
     [[ $SECONDS -lt $deadline ]] \
-      || { docker logs "$KMS_CONTAINER" 2>&1 | tail -40 >&2; die "LocalStack never reported kms ready (last state '$state')"; }
-    sleep 2
+      || { docker logs "$KMS_CONTAINER" 2>&1 | tail -40 >&2; die "local-kms never answered ListKeys on $KMS_ENDPOINT"; }
+    sleep 1
   done
 }
 
 kms_create_key() {
-  local created public tag=()
-  [[ -n "${1:-}" ]] && tag=(--tags "TagKey=_custom_id_,TagValue=$1")
-  created="$(docker exec -e AWS_DEFAULT_REGION="$KMS_REGION" "$KMS_CONTAINER" \
-    awslocal kms create-key --key-spec ECC_NIST_P256 --key-usage SIGN_VERIFY "${tag[@]}" 2>&1)" \
-    || die "kms create-key failed: $created"
+  local created
+  created="$(kms_call CreateKey '{"KeySpec":"ECC_NIST_P256","KeyUsage":"SIGN_VERIFY"}' 2>&1)" \
+    || die "kms CreateKey failed: $created"
   KMS_KEY_ARN="$(printf %s "$created" | python3 -c 'import json,sys;print(json.load(sys.stdin)["KeyMetadata"]["Arn"])')" \
-    || die "could not read a key ARN out of the create-key response: $created"
-  public="$(docker exec -e AWS_DEFAULT_REGION="$KMS_REGION" "$KMS_CONTAINER" \
-    awslocal kms get-public-key --key-id "$KMS_KEY_ARN" 2>&1)" \
-    || die "kms get-public-key failed: $public"
+    || die "could not read a key ARN out of the CreateKey response: $created"
+  kms_read_public_key
+}
+
+# Reads KMS_KEY_ARN's public half as KMS reports it, and records the pair. Recorded from
+# here rather than from the caller so that EVERY key this run adopts is kept: a run that
+# recovers from a KMS outage adopts a second one, and which ARN each session was signed
+# under is the whole point of keeping this - the same scraping discipline the Key Vault
+# double's KEY=value banner gets.
+kms_read_public_key() {
+  local public
+  public="$(kms_call GetPublicKey "$(json KeyId "$KMS_KEY_ARN")" 2>&1)" \
+    || die "kms GetPublicKey failed: $public"
   KMS_PUBKEY_SPKI_B64="$(printf %s "$public" | python3 -c 'import json,sys;print(json.load(sys.stdin)["PublicKey"])')" \
-    || die "could not read a public key out of the get-public-key response: $public"
+    || die "could not read a public key out of the GetPublicKey response: $public"
   [[ "$KMS_KEY_ARN" == "arn:aws:kms:$KMS_REGION:$KMS_ACCOUNT_ID:key/"* ]] \
-    || die "the created key's ARN is outside the region/account the Control Plane is anchored to: $KMS_KEY_ARN"
-  # The same scraping discipline the Key Vault double's KEY=value banner gets, written from
-  # here rather than from the caller so that EVERY key this run adopts is recorded: a run
-  # that recovers from a KMS outage adopts a second one, and which ARN each session was
-  # signed under is the whole point of keeping this.
+    || die "the key's ARN is outside the region/account the Control Plane is anchored to: $KMS_KEY_ARN"
   printf 'KMS_ENDPOINT=%s\nKMS_KEY_ARN=%s\nKMS_PUBKEY_SPKI_B64=%s\n' \
     "$KMS_ENDPOINT" "$KMS_KEY_ARN" "$KMS_PUBKEY_SPKI_B64" >> "$WORKDIR/kms/kms.env"
   log "KMS_ENDPOINT=$KMS_ENDPOINT"
@@ -539,27 +581,17 @@ kms_restart_with_fresh_key() {
   kms_create_key
 }
 
-# LocalStack logs one line per AWS API call it serves, and `docker logs` keeps serving
-# those lines after the container is STOPPED - which is what makes this usable as the
-# independent counter assert_kms_fail_closed needs. The `=> 200` is not decoration: a
-# refused Sign (a wrong-length digest earns a ValidationException) logs the same operation
-# name with a 4xx, and counting it would read as a signature that never happened.
-#
-# A stopped container is not the same as a surviving one, though: pruning stopped
-# containers is routine on shared boxes and CI runners, and a pruned container serves no
-# log at all - every count would silently read zero, which is indistinguishable from "KMS
-# was never reached" and would turn the fail-closed scenario into a pass for the wrong
-# reason. assert_kms_fail_closed therefore snapshots the log to disk the moment it stops
-# the container, and these fall back to that snapshot.
-kms_request_log() { docker logs "$KMS_CONTAINER" 2>/dev/null || cat "${KMS_LOG_SNAPSHOT:-/dev/null}" 2>/dev/null; }
-kms_sign_count()           { kms_request_log | grep -cE 'AWS kms\.Sign => 200' || true; }
-kms_get_public_key_count() { kms_request_log | grep -cE 'AWS kms\.GetPublicKey => 200' || true; }
+# The `=> 200` is not decoration: a refused Sign (a wrong-length digest earns a
+# ValidationException) is logged with the same target and a 4xx, and counting it would
+# read as a signature that never happened.
+kms_request_log() { cat "$KMS_REQUEST_LOG" 2>/dev/null; }
+kms_sign_count()           { kms_request_log | grep -cE ' TrentService\.Sign => 200$' || true; }
+kms_get_public_key_count() { kms_request_log | grep -cE ' TrentService\.GetPublicKey => 200$' || true; }
 
-# LocalStack appends its request-log line after the response is already on the wire, so a
-# count read the instant an API call returns can legitimately miss it. Poll to a deadline
-# rather than read once: a false negative here would be indistinguishable from the Control
-# Plane never having reached KMS at all, which is exactly the finding this leg exists to
-# make trustworthy.
+# The request log is written before each response is relayed, so a call that has returned
+# is already counted. The poll stays as a bound rather than a single read regardless: a
+# false negative here would be indistinguishable from the Control Plane never having
+# reached KMS at all, which is exactly the finding this leg exists to make trustworthy.
 kms_await_count() {
   local deadline=$((SECONDS + 20)) n
   while :; do
@@ -606,7 +638,7 @@ kms_boot_must_fail() {
   SESSIONLAYER_CA_LOCAL_ALLOW_DEV_KEK=true \
   SESSIONLAYER_MTLS_SERVER_PORT="$FS_CP_MTLS_PORT" \
   SERVER_PORT="$FS_CP_REST_PORT" \
-  SESSIONLAYER_RECORDING_WORM_ENDPOINT="$MINIO_ENDPOINT" \
+  SESSIONLAYER_RECORDING_WORM_ENDPOINT="$S3_ENDPOINT" \
   SPRING_R2DBC_URL="r2dbc:postgresql://localhost:${FS_PG_PORT}/sessionlayer" \
   SPRING_R2DBC_USERNAME="sessionlayer" SPRING_R2DBC_PASSWORD="sessionlayer" \
   SPRING_FLYWAY_URL="jdbc:postgresql://localhost:${FS_PG_PORT}/sessionlayer" \
@@ -692,7 +724,7 @@ start_cp() {
   # aws.* is set unconditionally from boot for the same reason azure.* is, and there is no
   # credential property to set: the SDK's default chain resolves the AWS_* variables below,
   # which is the one place a credential belongs. allow-insecure-endpoint is the deliberate
-  # opt-in a plaintext LocalStack endpoint requires - assert_cp_refuses_insecure_kms_endpoint
+  # opt-in a plaintext local KMS endpoint requires - assert_cp_refuses_insecure_kms_endpoint
   # has already proven, against this same jar, that omitting it refuses the boot.
   arm_bootstrap_escape_hatch
   local ca_flags=() jvm_flags=()
@@ -704,7 +736,7 @@ start_cp() {
   SESSIONLAYER_CA_LOCAL_ALLOW_DEV_KEK=true \
   SESSIONLAYER_MTLS_SERVER_PORT="$FS_CP_MTLS_PORT" \
   SERVER_PORT="$FS_CP_REST_PORT" \
-  SESSIONLAYER_RECORDING_WORM_ENDPOINT="$MINIO_ENDPOINT" \
+  SESSIONLAYER_RECORDING_WORM_ENDPOINT="$S3_ENDPOINT" \
   SPRING_R2DBC_URL="r2dbc:postgresql://localhost:${FS_PG_PORT}/sessionlayer" \
   SPRING_R2DBC_USERNAME="sessionlayer" SPRING_R2DBC_PASSWORD="sessionlayer" \
   SPRING_FLYWAY_URL="jdbc:postgresql://localhost:${FS_PG_PORT}/sessionlayer" \
@@ -1170,13 +1202,56 @@ assert_recording_store_integrity() {
   [[ "$computed" == "$digest" ]] || die "the exported object's sha256 $computed is not the recorded content_digest $digest"
 
   rm -f "$WORKDIR/retention.txt"
-  docker run --rm --network host -v "$WORKDIR:/out" --entrypoint sh "$MINIO_IMAGE" -c "
-     mc alias set fs '$MINIO_ENDPOINT' '$MINIO_USER' '$MINIO_PASS' >/dev/null 2>&1 &&
-     mc stat 'fs/$WORM_BUCKET/$object_key' > /out/retention.txt 2>&1" \
-    || die "could not stat the recording object in the WORM store"
-  grep -qi "COMPLIANCE" "$WORKDIR/retention.txt" \
-    || die "the WORM object is not COMPLIANCE object-locked; mc stat:\n$(cat "$WORKDIR/retention.txt")"
+  s3_object_retention "$object_key" > "$WORKDIR/retention.txt" \
+    || die "could not read the recording object's retention from the WORM store:\n$(cat "$WORKDIR/retention.txt")"
+  python3 - "$WORKDIR/retention.txt" <<'PY' \
+    || die "the WORM object is not COMPLIANCE object-locked into the future; GetObjectRetention:\n$(cat "$WORKDIR/retention.txt")"
+import datetime, sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+mode = root.findtext("s3:Mode", namespaces=ns) or root.findtext("Mode")
+until = root.findtext("s3:RetainUntilDate", namespaces=ns) or root.findtext("RetainUntilDate")
+assert mode == "COMPLIANCE", mode
+until = datetime.datetime.fromisoformat(until.replace("Z", "+00:00"))
+assert until > datetime.datetime.now(datetime.timezone.utc), until
+PY
   ok "the exported object matches the recorded content digest and is COMPLIANCE object-locked"
+}
+
+# GetObjectRetention on one object, as a SigV4-signed request built with the Python
+# standard library, so the check needs no S3 client image or host tooling. Prints the
+# response body; fails on anything but 200.
+s3_object_retention() {
+  S3_ENDPOINT="$S3_ENDPOINT" S3_BUCKET="$WORM_BUCKET" S3_KEY="$1" \
+  S3_ACCESS_KEY="$S3_ACCESS_KEY" S3_SECRET_KEY="$S3_SECRET_KEY" python3 - <<'PY'
+import datetime, hashlib, hmac, os, sys, urllib.error, urllib.parse, urllib.request
+endpoint, region = os.environ["S3_ENDPOINT"], "us-east-1"
+host = urllib.parse.urlsplit(endpoint).netloc
+path = "/" + urllib.parse.quote(os.environ["S3_BUCKET"] + "/" + os.environ["S3_KEY"], safe="/-_.~")
+now = datetime.datetime.now(datetime.timezone.utc)
+amz_date, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+payload = hashlib.sha256(b"").hexdigest()
+signed = "host;x-amz-content-sha256;x-amz-date"
+canonical = "\n".join(["GET", path, "retention=",
+                       f"host:{host}", f"x-amz-content-sha256:{payload}", f"x-amz-date:{amz_date}", "",
+                       signed, payload])
+scope = f"{day}/{region}/s3/aws4_request"
+to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+key = ("AWS4" + os.environ["S3_SECRET_KEY"]).encode()
+for part in (day, region, "s3", "aws4_request"):
+    key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+request = urllib.request.Request(endpoint + path + "?retention=", headers={
+    "x-amz-content-sha256": payload, "x-amz-date": amz_date,
+    "Authorization": f"AWS4-HMAC-SHA256 Credential={os.environ['S3_ACCESS_KEY']}/{scope}, "
+                     f"SignedHeaders={signed}, Signature={signature}"})
+try:
+    with urllib.request.urlopen(request, timeout=30) as response:
+        sys.stdout.write(response.read().decode())
+except urllib.error.HTTPError as e:
+    sys.stdout.write(f"HTTP {e.code}: {e.read().decode(errors='replace')}")
+    sys.exit(1)
+PY
 }
 
 # ── The connect/authorize audit event carries + is searchable by all 5 dimensions ──
@@ -1637,8 +1712,8 @@ redistribute_trust_for_kms_ca() {
 #
 # Success alone is not the proof - a Control Plane that quietly kept signing with a key it
 # already held would look identical from the client's side - so the load-bearing assertions
-# are two counters read from KMS's OWN request log: the adoption GetPublicKey (the single
-# read this seam performs) and a successful Sign across the session.
+# are two counters read from the request log of the KMS endpoint itself: the adoption
+# GetPublicKey (the single read this seam performs) and a successful Sign across the session.
 #
 # There is a second, weaker argument available here - the Key Vault double is already
 # stopped by the time this runs, so a session that succeeds cannot be vault-signed - and it
@@ -1653,7 +1728,7 @@ assert_kms_backed_session() {
   before="$(kms_sign_count)"
   run_session
   after="$(kms_await_count kms_sign_count $((before + 1)))" \
-    || die "KMS's own request log records no successful Sign across the session ($before -> $after) - the inner-leg certificate was not signed in KMS"
+    || die "the KMS request log records no successful Sign across the session ($before -> $after) - the inner-leg certificate was not signed in KMS"
   ok "KMS-backed session ran on the real node; KMS's sign count increased ($before -> $after) and its adoption read is recorded ($KMS_PUBKEYS_BEFORE_ADOPTION -> $pubkeys)"
 }
 
@@ -1664,9 +1739,10 @@ assert_kms_backed_session() {
 # over a mocked client - the Azure backend's equivalent is permanent for the same reason,
 # and the two guards protect the same property.
 #
-# The fault is injected with LocalStack's `_custom_id_` tag: the pinned ARN is re-created
-# from a DIFFERENT keypair, so the reference the CA is anchored to resolves, and answers,
-# and signs - with the wrong key. Against real KMS this is the shape an alias repoint
+# The fault is injected by re-creating local-kms with a seed file that imports a freshly
+# generated keypair under the pinned key id: the pinned ARN now names a DIFFERENT keypair,
+# so the reference the CA is anchored to resolves, and answers, and signs - with the wrong
+# key. Against real KMS this is the shape an alias repoint
 # produces, which is why the key-reference grammar refuses aliases outright; here it is the
 # nearest faithful reproduction, because KMS asymmetric key material never rotates in place.
 #
@@ -1679,23 +1755,28 @@ assert_kms_wrong_key_rejected() {
   log "flipping the pinned KMS ARN onto different key material; a NEW session must be refused and no certificate issued"
   local pinned_arn="$KMS_KEY_ARN" pinned_spki="$KMS_PUBKEY_SPKI_B64" key_id="${KMS_KEY_ARN##*/}"
 
-  # Stopping is how LocalStack is made to forget the real key so the ARN can be rebuilt on
-  # top of it; the snapshot is taken for the same reason it is in assert_kms_fail_closed,
-  # since the container is a prune candidate for as long as it is down.
-  docker stop "$KMS_CONTAINER" >/dev/null || die "could not stop KMS to swap the key material"
-  KMS_LOG_SNAPSHOT="$WORKDIR/kms/localstack-at-keyswap.log"
-  docker logs "$KMS_CONTAINER" > "$KMS_LOG_SNAPSHOT" 2>&1 \
-    || die "could not snapshot KMS's request log before swapping the key material"
-  kms_restart
-  kms_create_key "$key_id"
+  # A new container starts with an empty key store, so the seed is the only key it holds.
+  # The request log in front of it is untouched by the swap.
+  local seed="$WORKDIR/kms/impostor-seed.yaml"
+  openssl ecparam -name prime256v1 -genkey -noout -out "$WORKDIR/kms/impostor.pem" 2>/dev/null \
+    || die "could not generate the impostor P-256 key"
+  {
+    printf 'Keys:\n  Asymmetric:\n    Ecc:\n      - Metadata:\n'
+    printf '          KeyId: %s\n          KeyUsage: SIGN_VERIFY\n' "$key_id"
+    printf '          Description: impostor for the pinned-key check\n        PrivateKeyPem: |\n'
+    sed 's/^/          /' "$WORKDIR/kms/impostor.pem"
+  } > "$seed"
+  kms_run_container "$seed"
+  kms_wait_ready
+  kms_read_public_key
 
   [[ "$KMS_KEY_ARN" == "$pinned_arn" ]] \
     || die "the impostor key did not take the pinned ARN ($KMS_KEY_ARN vs $pinned_arn) - the CA is no longer pointed at it, so this scenario would prove nothing"
   [[ "$KMS_PUBKEY_SPKI_B64" != "$pinned_spki" ]] \
     || die "the re-created key carries the SAME public key as the pinned one - no fault was injected and this scenario would prove nothing"
 
-  # Read after the restart so both counts are on the same log, whether the container was
-  # restarted or replaced.
+  # Read after the swap, so the count below can only move for a Sign made against the
+  # impostor.
   local before_signs after_signs before_sessions out rc=0
   before_signs="$(kms_sign_count)"
   mint_admin_token
@@ -1736,11 +1817,11 @@ assert_kms_wrong_key_rejected() {
 }
 
 # The most important behavioural requirement of the KMS backend: an unreachable KMS must
-# NEVER fall back to local signing. The container is stopped outright, so the SDK gets a
+# NEVER fall back to local signing. KMS is stopped outright (kms_stop), so the SDK gets a
 # connection refused rather than a slow timeout. A bare rc!=0 is not what this scenario
 # turns on - an ungranted login or a wrong node name produces one too - the two checks
-# below are, and each is judged against a party other than the ssh client: KMS's own
-# counter, which cannot move while its container is stopped, and whether a certificate was
+# below are, and each is judged against a party other than the ssh client: KMS's request
+# log, whose sign count cannot move while KMS is down, and whether a certificate was
 # actually issued for the session the attempt created (see certificate_issued_for_session;
 # NOT "did a recording appear", which happens regardless of the inner leg's outcome).
 assert_kms_fail_closed() {
@@ -1750,16 +1831,11 @@ assert_kms_fail_closed() {
   mint_admin_token
   before_sessions="$(session_ids)"
 
-  docker stop "$KMS_CONTAINER" >/dev/null || die "could not stop the LocalStack KMS container"
-  # Snapshotted the instant it is stopped, because from here on nothing guarantees the
-  # container still exists: pruning stopped containers is routine, and it takes the request
-  # log - the thing this whole scenario is judged on - with it. Taken here, at a point where
-  # die() still ends the run, rather than lazily inside a counter, where a command
-  # substitution would swallow the exit.
-  KMS_LOG_SNAPSHOT="$WORKDIR/kms/localstack-at-stop.log"
-  docker logs "$KMS_CONTAINER" > "$KMS_LOG_SNAPSHOT" 2>&1 \
-    || die "could not snapshot KMS's request log before the fail-closed attempt - the counter below would have nothing to read"
-  [[ -s "$KMS_LOG_SNAPSHOT" ]] || die "the snapshotted KMS request log is empty"
+  kms_stop
+  # The request log is a file on the host, so it outlives the stopped (or pruned)
+  # container. It must already hold this run's earlier calls, or the flat count below
+  # would be reading nothing rather than reading no new signature.
+  [[ -s "$KMS_REQUEST_LOG" ]] || die "the KMS request log is empty - the counter below would have nothing to read"
 
   out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo KMSDOWN_SHOULD_NOT_RUN')" || rc=$?
   [[ $rc -ne 0 ]] || die "a session SUCCEEDED with KMS stopped (fail-OPEN): $out"
@@ -1788,10 +1864,10 @@ assert_kms_fail_closed() {
 # is the same reason the Key Vault leg restores its double and runs a session immediately
 # after faulting it.
 #
-# LocalStack community holds its keys in memory, so restarting the container necessarily
-# produces a DIFFERENT key: recovery here is a second adoption, which is also what the loss
-# of a real KMS key would force an operator to perform. Every assertion is the same
-# function the first adoption used, so a recovery that only half worked fails identically.
+# Recovery here is a second adoption onto a fresh key, which is what the loss of a real KMS
+# key would force an operator to perform - and what a pruned container, re-created with an
+# empty key store, forces here. Every assertion is the same function the first adoption
+# used, so a recovery that only half worked fails identically.
 restore_kms_and_run_a_session() {
   log "restarting KMS and re-adopting: this leg has to end able to run a normal session, or the failure above proves nothing"
   kms_restart_with_fresh_key
@@ -1833,8 +1909,8 @@ $(printf '\033[32m========================================================\033[0
   Recording     : exported over REST and opened with the offline customer private key
   Key Vault     : session CA rotated onto $KEYVAULT_URL over REST; a second session was
                   signed there (fail-closed proven with the vault stopped)
-  AWS KMS       : session CA rotated on again, off Key Vault onto a key in LocalStack
-                  KMS at $KMS_ENDPOINT; a session ran on a certificate signed there;
+  AWS KMS       : session CA rotated on again, off Key Vault onto a key in local-kms
+                  at $KMS_ENDPOINT; a session ran on a certificate signed there;
                   fail-closed proven with KMS stopped, then a fresh key adopted and a
                   normal session proven on it ($KMS_KEY_ARN)
   Logs          : $WORKDIR/{cp,gateway}.log, kms/kms.env
@@ -2148,7 +2224,7 @@ main() {
   build_artifacts
   start_infra
   start_keyvault_double
-  start_kms_localstack
+  start_kms
   assert_cp_refuses_insecure_kms_endpoint
   start_cp
 

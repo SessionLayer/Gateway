@@ -1,7 +1,8 @@
 # Self-contained infra for the full-stack cross-repo E2E. The parent SessionLayer/
 # compose is NOT in any git repo, so CI (which checks out this repo alone, plus CP +
 # Agent) cannot rely on it; this file bundles the only infra the single-instance
-# topologies need, with images pinned to the parent stack's versions.
+# topologies need. Every image is pinned by digest, so a tag that is moved or deleted
+# upstream cannot change or break what CI runs.
 #
 # Ports are ENV-overridable and default HIGH so a run can coexist with a developer's
 # already-running parent dev stack on the standard 5432/9000.
@@ -9,7 +10,7 @@ name: sl-fullstack
 
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     environment:
       POSTGRES_USER: sessionlayer
       POSTGRES_PASSWORD: sessionlayer
@@ -26,17 +27,26 @@ services:
       retries: 20
       start_period: 5s
 
-  minio:
-    image: minio/minio:RELEASE.2025-04-08T15-41-24Z
-    command: ["server", "/data", "--console-address", ":9001"]
-    environment:
-      MINIO_ROOT_USER: sessionlayer
-      MINIO_ROOT_PASSWORD: sessionlayer-dev-secret
+  # The WORM recording store: SeaweedFS (weed 4.56) serving S3 with object lock. The
+  # Control Plane creates the object-lock bucket itself and presigns each upload; its
+  # default WORM credentials (sessionlayer / sessionlayer-dev-secret) are the one
+  # identity in seaweedfs/s3.json.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+    command:
+      - server
+      - -s3
+      - -s3.config=/etc/s3.json
+      - -master.volumeSizeLimitMB=64
+      - -volume.max=20
+    volumes:
+      - ./seaweedfs/s3.json:/etc/s3.json:ro
     ports:
-      - "${FS_MINIO_PORT:-59000}:9000"
-      - "${FS_MINIO_CONSOLE_PORT:-59001}:9001"
+      - "${FS_S3_PORT:-59000}:8333"
+    # No unauthenticated health endpoint on the S3 port: an anonymous GET / is refused
+    # with 403 once the gateway is serving with its identities loaded.
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8333/ | grep -qx 403"]
       interval: 3s
       timeout: 5s
       retries: 20

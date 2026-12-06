@@ -3,7 +3,7 @@
 #
 # `retries = 2`: the Docker/testcontainers integration tests are subject to a
 # transient rootless-Docker infra flake - under parallelism (a 2-core box runs
-# ~2 Docker tests at once, each starting MinIO + a node container) the RootlessKit
+# ~2 Docker tests at once, each starting SeaweedFS + a node container) the RootlessKit
 # port manager races on ephemeral host ports and returns
 # `AddPort(): bind: address already in use`, failing container startup for a
 # random test. A retry re-attempts the container on a fresh port and passes.

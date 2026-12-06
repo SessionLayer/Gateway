@@ -12,6 +12,7 @@ use gateway_core::ssh::recorder::{chain, seal};
 use p256::pkcs8::EncodePublicKey;
 use rand_core::OsRng;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
+use support::docker::start_seaweedfs;
 use support::sigv4::{self, S3Target};
 use support::{MockCp, RecorderChoice};
 use testcontainers::core::WaitFor;
@@ -23,11 +24,6 @@ const CLIENT_TAG: &str = "test";
 const NODE_IMAGE: &str = "sessionlayer-gw-testnode";
 const NODE_TAG: &str = "test";
 const NODE_ID: &str = "node-e2e";
-const MINIO_IMAGE: &str = "minio/minio";
-const MINIO_TAG: &str = "RELEASE.2025-04-08T15-41-24Z";
-const MINIO_USER: &str = "minioadmin";
-const MINIO_PASS: &str = "minioadmin";
-const BUCKET: &str = "recordings";
 
 fn ensure_docker_host() {
     if std::env::var_os("DOCKER_HOST").is_some() {
@@ -125,65 +121,6 @@ async fn start_node(
         .await?;
     let port = node.get_host_port_ipv4(22).await?;
     Ok((node, port))
-}
-
-async fn start_minio() -> anyhow::Result<(ContainerAsync<GenericImage>, S3Target)> {
-    ensure_docker_host();
-    let container = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
-        .with_wait_for(WaitFor::message_on_stderr("API:"))
-        .with_startup_timeout(Duration::from_secs(120))
-        .with_env_var("MINIO_ROOT_USER", MINIO_USER)
-        .with_env_var("MINIO_ROOT_PASSWORD", MINIO_PASS)
-        .with_cmd(["server", "/data"])
-        .start()
-        .await?;
-    let port = container.get_host_port_ipv4(9000).await?;
-    let s3 = S3Target {
-        endpoint: format!("127.0.0.1:{port}"),
-        access_key: MINIO_USER.to_string(),
-        secret_key: MINIO_PASS.to_string(),
-        region: "us-east-1".to_string(),
-        bucket: BUCKET.to_string(),
-    };
-    wait_minio_ready(&s3).await?;
-    create_bucket_with_lock(&s3).await?;
-    Ok((container, s3))
-}
-
-async fn wait_minio_ready(s3: &S3Target) -> anyhow::Result<()> {
-    let url = format!("http://{}/minio/health/live", s3.endpoint);
-    for _ in 0..120 {
-        if let Ok((status, _)) = sigv4::http_send("GET", &url, &[], Vec::new()).await {
-            if status == 200 {
-                return Ok(());
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    anyhow::bail!("MinIO did not become ready");
-}
-
-async fn create_bucket_with_lock(s3: &S3Target) -> anyhow::Result<()> {
-    let path = format!("/{}", s3.bucket);
-    let (url, headers) = sigv4::presign(
-        s3,
-        "PUT",
-        &path,
-        &[],
-        &[("x-amz-bucket-object-lock-enabled", "true")],
-        900,
-    );
-    let hdrs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let (status, body) = sigv4::http_send("PUT", &url, &hdrs, Vec::new()).await?;
-    anyhow::ensure!(
-        status == 200,
-        "create bucket failed ({status}): {}",
-        String::from_utf8_lossy(&body)
-    );
-    Ok(())
 }
 
 async fn get_object(s3: &S3Target, object_key: &str) -> anyhow::Result<(u16, Vec<u8>)> {
@@ -312,7 +249,7 @@ async fn await_finalized(cp: &MockCp) -> gateway_core::pb::FinalizeRecordingRequ
 async fn terminal_session_is_recorded_encrypted_and_worm_locked() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3.clone());
     let (cust_pub_der, cust_secret) = customer_keypair();
     cp.set_customer_key(
@@ -357,7 +294,7 @@ async fn terminal_session_is_recorded_encrypted_and_worm_locked() -> anyhow::Res
         "one recording, one object (single-object cred)"
     );
     let (status, object) = get_object(&s3, &object_keys[0]).await?;
-    assert_eq!(status, 200, "the object is present in MinIO");
+    assert_eq!(status, 200, "the object is present in the WORM store");
     assert_eq!(
         object.len() as i64,
         fin.byte_len,
@@ -399,7 +336,7 @@ async fn terminal_session_is_recorded_encrypted_and_worm_locked() -> anyhow::Res
     );
 
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -407,7 +344,7 @@ async fn terminal_session_is_recorded_encrypted_and_worm_locked() -> anyhow::Res
 async fn sftp_transfer_is_audited() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3);
     let (cust_pub_der, _secret) = customer_keypair();
     cp.set_customer_key(
@@ -470,7 +407,7 @@ async fn sftp_transfer_is_audited() -> anyhow::Result<()> {
     assert_eq!(up.sha256, downloads[0].sha256, "same content round-trips");
 
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -478,7 +415,7 @@ async fn sftp_transfer_is_audited() -> anyhow::Result<()> {
 async fn strict_mode_refuses_when_no_customer_key() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3);
     // Deliberately DO NOT configure a customer key (keystroke capture is always on).
 
@@ -511,7 +448,7 @@ async fn strict_mode_refuses_when_no_customer_key() -> anyhow::Result<()> {
     );
 
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -519,7 +456,7 @@ async fn strict_mode_refuses_when_no_customer_key() -> anyhow::Result<()> {
 async fn strict_mode_refuses_when_spool_is_unwritable() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3);
     let (cust_pub_der, _s) = customer_keypair();
     cp.set_customer_key(
@@ -560,7 +497,7 @@ async fn strict_mode_refuses_when_spool_is_unwritable() -> anyhow::Result<()> {
     );
 
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -568,7 +505,7 @@ async fn strict_mode_refuses_when_spool_is_unwritable() -> anyhow::Result<()> {
 async fn long_session_uploads_with_upload_time_credential() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3.clone());
     let (cust_pub_der, _s) = customer_keypair();
     cp.set_customer_key(
@@ -607,7 +544,7 @@ async fn long_session_uploads_with_upload_time_credential() -> anyhow::Result<()
     assert_eq!(status, 200, "the object landed in the WORM bucket");
 
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -615,7 +552,7 @@ async fn long_session_uploads_with_upload_time_credential() -> anyhow::Result<()
 async fn spilled_recording_streams_from_temp_file() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3.clone());
     let (cust_pub_der, cust_secret) = customer_keypair();
     cp.set_customer_key(
@@ -663,7 +600,7 @@ async fn spilled_recording_streams_from_temp_file() -> anyhow::Result<()> {
     assert!(String::from_utf8_lossy(&plaintext).contains("SPILLED_OK"));
 
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -672,7 +609,7 @@ async fn a_lock_tears_down_a_live_recorded_session_and_finalizes_the_recording(
 ) -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3.clone());
     let (cust_pub_der, _cust_secret) = customer_keypair();
     cp.set_customer_key(
@@ -735,12 +672,12 @@ async fn a_lock_tears_down_a_live_recorded_session_and_finalizes_the_recording(
     let (status, _object) = get_object(&s3, &object_keys[0]).await?;
     assert_eq!(
         status, 200,
-        "the finalized recording is present in MinIO WORM"
+        "the finalized recording is present in the WORM store"
     );
 
     drop(client);
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -748,7 +685,7 @@ async fn a_lock_tears_down_a_live_recorded_session_and_finalizes_the_recording(
 async fn a_best_effort_lock_leaves_a_live_session_running_but_denies_new() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3.clone());
     let (cust_pub_der, _s) = customer_keypair();
     cp.set_customer_key(
@@ -818,7 +755,7 @@ async fn a_best_effort_lock_leaves_a_live_session_running_but_denies_new() -> an
 
     drop(client);
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -826,7 +763,7 @@ async fn a_best_effort_lock_leaves_a_live_session_running_but_denies_new() -> an
 async fn a_pushed_lock_denies_a_new_session() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3.clone());
     let (cust_pub_der, _c) = customer_keypair();
     cp.set_customer_key(
@@ -868,6 +805,6 @@ async fn a_pushed_lock_denies_a_new_session() -> anyhow::Result<()> {
 
     drop(client);
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }

@@ -584,7 +584,7 @@ async fn a_session_over_the_agent_path_is_still_recorded() -> anyhow::Result<()>
         KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
     );
 
-    let (_minio, s3) = docker::start_minio().await?;
+    let (_store, s3) = docker::start_seaweedfs().await?;
     cp.set_s3_target(s3.clone());
 
     let gw = start_gateway(&cp, RecorderChoice::Real).await?;

@@ -5,7 +5,9 @@
 # runtime with -e TRUSTED_USER_CA="<openssh public key line>" (or bind-mount
 # /etc/ssh/trusted_user_ca.pub), and the presented user certificate must carry a
 # principal matching the login user (deploy|dba).
-FROM debian:13-slim
+# Same pinned base as the ssh-client fixture: a digest, so a moved or deleted tag cannot
+# change or break what the tests run.
+FROM debian:13-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \

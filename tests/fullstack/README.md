@@ -23,14 +23,14 @@ boot jar and the Agent binary, and invokes `run.sh` with the env interface below
 | `GATEWAY_BIN` | no | prebuilt gateway binary; if unset, `run.sh` runs `cargo build -p gateway` |
 | `TOPOLOGY` | no | `core` · `agent` · `all`. CI runs `core` and `agent` as parallel matrix jobs; a dispatch naming one runs only that one |
 
-Everything else - infra (Postgres + MinIO via `infra-compose.yml`), the node/client
+Everything else - infra (Postgres + SeaweedFS via `infra-compose.yml`), the node/client
 container images (`tests/fixtures/{sshd,ssh-client}`), CP launch, provisioning, and the
 real Gateway/Agent launch - the harness stands up itself.
 
 Ports default **high** and are all env-overridable, so a run coexists with a developer's
-already-running parent dev stack: `FS_PG_PORT` (55432), `FS_MINIO_PORT` (59000),
+already-running parent dev stack: `FS_PG_PORT` (55432), `FS_S3_PORT` (59000),
 `FS_CP_MTLS_PORT` (19443), `FS_CP_REST_PORT` (18080), `FS_GW_SSH_PORT` (12201),
-`FS_KMS_PORT` (14566). Scratch
+`FS_KMS_PORT` (14566), `FS_KMS_BACKEND_PORT` (14567). Scratch
 lives in `SL_FS_WORKDIR` (`/tmp/sl-fullstack`) - a fixed, shared path, so a second run's
 `preflight` (`rm -rf "$WORKDIR"`) can delete a prior run's logs on a box where more than
 one of these runs. `cleanup` therefore copies `cp.log`, `gateway.log` and the Key Vault
@@ -69,10 +69,12 @@ certificate and the real SDK's challenge-resource check both require it to be se
 from a hostname, never an IP - see `keyvault/README.md`. If `sudo -n` fails, the run
 dies naming that reason rather than silently degrading.
 
-The AWS KMS leg (row 14) needs no host tooling at all beyond `docker`: it runs
-`localstack/localstack:4` with `SERVICES=kms` and drives it with the `awslocal` bundled
-inside that image, so neither an AWS CLI nor an AWS account is involved. Set `KMS_IMAGE`
-to pin a different tag.
+The AWS KMS leg (row 14) needs no host tooling beyond `docker`, `curl`, `openssl` and
+`python3`: it runs `nsmithuk/local-kms` and drives it with plain JSON calls, so neither an
+AWS CLI nor an AWS account is involved. Set `KMS_IMAGE` to use a different image.
+
+Every image the harness pulls - Postgres, SeaweedFS, local-kms, and the Debian base of the
+node and client fixtures - is pinned by digest.
 
 ## The first install, and what the no-database guard actually proves
 
@@ -121,17 +123,17 @@ Two details that are subtler than they look:
   `ssh-keygen -l` agrees with the fingerprint the API served.
 - **Recording is mandatory and fails closed** without a customer key, so a Control Plane
   with none refuses every session - which is what made this the step that used to force an
-  operator to hold a database credential. The MinIO WORM store needs only
+  operator to hold a database credential. The SeaweedFS WORM store needs only
   `SESSIONLAYER_RECORDING_WORM_ENDPOINT`; the CP auto-creates the object-lock bucket.
 
 ## What still uses the database
 
 One function, outside the guarded region, and it is an assertion rather than a step:
 `assert_recording_store_integrity`. It reads `content_digest`, which has no API projection
-by design - internal tamper-evidence, not something an operator acts on - and it runs
-`mc stat` against the object store, because the object lock is a property of the store
-rather than of the Control Plane's metadata, so no endpoint could report it. Both reasons
-are recorded at the call site.
+by design - internal tamper-evidence, not something an operator acts on - and it reads
+the object's retention (S3 `GetObjectRetention`) straight from the object store, because
+the object lock is a property of the store rather than of the Control Plane's metadata, so
+no endpoint could report it. Both reasons are recorded at the call site.
 
 Freeing a Gateway name before re-enrolment used to be the harness's other database call.
 It is now `GET /v1/gateways?name=…` followed by `DELETE /v1/gateways/{id}?force=true`,
@@ -195,49 +197,50 @@ double's own App Service managed-identity endpoint - no Control Plane code chang
 the credential documented as the production recommendation. See `keyvault/README.md` for
 the verified transcript.
 
-### The AWS KMS CA leg (row 14) runs against LocalStack, not a double
+### The AWS KMS CA leg (row 14) runs against local-kms, not a double of our own
 
-There is no hand-written KMS double in this repo. `localstack/localstack:4` performs real
-P-256 key generation and real ECDSA signing over the real AWS protocol, so the leg
-exercises the Control Plane's genuine SDK path - request signing, endpoint resolution, the
-credential chain, the DER `SEQUENCE{r,s}` response - rather than a double of our own
-interface. The key is created with the `awslocal` inside the container, and the ARN and
-SPKI it reports are what every later assertion is judged against.
+There is no hand-written KMS double in this repo. `nsmithuk/local-kms` (pinned by digest)
+performs real P-256 key generation and real `ECDSA_SHA_256` DIGEST signing over the real
+AWS JSON protocol, so the leg exercises the Control Plane's genuine SDK path - request
+signing, endpoint resolution, the credential chain, the DER `SEQUENCE{r,s}` response -
+rather than a double of our own interface. local-kms does not authenticate requests, so the
+harness creates keys with plain JSON calls; the ARN and SPKI it reports are what every
+later assertion is judged against.
 
-Three things about this leg are easy to get wrong:
+Four things about this leg are easy to get wrong:
 
-- **The counter is LocalStack's request log**, read with `docker logs` and matched as
-  `AWS kms.Sign => 200`. The `=> 200` is load-bearing: a refused `Sign` logs the same
-  operation name with a 4xx, and counting it would read as a signature that never
-  happened. `start_kms_localstack` reads the baseline through the same polling helper the
-  assertions use, so a run where the log line stops matching dies there naming it, instead
-  of every later check silently counting zero.
-- **A stopped container is not a surviving one.** `docker logs` keeps serving a stopped
-  container's output, but pruning stopped containers is routine on shared boxes and CI
-  runners, and a pruned container serves no log at all - every count would read zero,
-  which is indistinguishable from "KMS was never reached" and would turn the fail-closed
-  scenario into a pass for the wrong reason. `assert_kms_fail_closed` therefore snapshots
-  the log to disk the moment it stops the container and the counters fall back to that
-  snapshot, and the recovery re-creates the container when it cannot be restarted. Both
-  paths are exercised: the snapshot fallback was checked by pruning the container out from
-  under a live harness and confirming the counter still read its true value.
-- **The port is fixed** (`FS_KMS_PORT`), unlike the Key Vault double's OS-assigned one.
-  The Control Plane's `endpoint-override` is bound at boot, and the fail-closed scenario
-  restarts the container - which is exactly when docker hands a `0` host port a different
-  number.
-- **Recovery is a second adoption, not a restart.** LocalStack community holds its keys in
-  memory, so a restarted container has lost the CA key; `restore_kms_and_run_a_session`
-  therefore creates a fresh key, rotates onto it and runs a real session, reusing the same
-  functions the first adoption used. That is also what the loss of a real KMS key would
-  force an operator to do.
+- **The counter is a request log in front of KMS, not KMS's own output.** local-kms logs a
+  successful `Sign` but nothing for a successful `GetPublicKey`, and this leg counts both.
+  So the Control Plane is pointed at `kms/request_log_proxy.py` on `FS_KMS_PORT`, which
+  relays every request to local-kms (on `FS_KMS_BACKEND_PORT`) unchanged and appends one
+  `<target> => <status>` line per request to `kms/requests.log`, flushed before the
+  response is relayed. Counts match `TrentService.Sign => 200`; the `=> 200` is
+  load-bearing, because a refused `Sign` is logged with the same target and a 4xx, and
+  counting it would read as a signature that never happened. `start_kms` reads the
+  baseline through the same polling helper the assertions use, so a run where the log
+  stops recording dies there naming it, instead of every later check silently counting
+  zero.
+- **The log outlives the container.** It is a file on the host, so stopping, pruning or
+  re-creating the local-kms container never takes the counter with it - which is what the
+  fail-closed scenario's flat sign count depends on.
+- **The ports are fixed** (`FS_KMS_PORT`, `FS_KMS_BACKEND_PORT`), unlike the Key Vault
+  double's OS-assigned one. The Control Plane's `endpoint-override` is bound at boot, and
+  the fail-closed scenario restarts KMS - which is exactly when docker hands a `0` host port
+  a different number. "KMS down" stops both the container and the request log in front of
+  it, so the Control Plane gets a connection refused, never a proxy error.
+- **Recovery is a second adoption, not a restart.** `restore_kms_and_run_a_session` creates
+  a fresh key, rotates onto it and runs a real session, reusing the same functions the
+  first adoption used. That is what the loss of a real KMS key would force an operator to
+  do, and what a pruned container - re-created with an empty key store - forces here.
 
-The wrong-key scenario uses LocalStack's `_custom_id_` tag to rebuild the pinned ARN on top
-of a second, unrelated keypair. Against real KMS that is the shape a repointed **alias**
-produces, which is why the key-reference grammar refuses aliases outright; it cannot be
-produced by rotating a real KMS key, because asymmetric key material never rotates in
-place. The scenario asserts the impostor genuinely differs from the pinned key before
-trusting anything it concludes - if LocalStack ever returned the same ARN with the same
-material, every later assertion would pass while testing nothing.
+The wrong-key scenario re-creates local-kms from a seed file that imports a freshly
+generated keypair under the pinned key id, so the pinned ARN now names a second, unrelated
+keypair. Against real KMS that is the shape a repointed **alias** produces, which is why
+the key-reference grammar refuses aliases outright; it cannot be produced by rotating a real
+KMS key, because asymmetric key material never rotates in place. The scenario asserts the
+impostor genuinely differs from the pinned key before trusting anything it concludes - if
+the seed ever left the same ARN with the same material, every later assertion would pass
+while testing nothing.
 
 The rotation is deliberately sequenced **after** the Key Vault leg rather than instead of
 it: the session CA is already on Key Vault when this starts, so it is a
