@@ -15,10 +15,39 @@ its own recordings.
 ## Build and test
 
 ```bash
-cargo build --release -p gateway   # Rust 1.97 (pinned) + protoc
+cargo build --release -p gateway   # Rust 1.97 (pinned) + protoc; builds target/release/sessionlayer-gateway
 cargo nextest run --all-features   # unit + integration tests (Docker for the E2Es)
 cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
 cargo audit -D warnings && cargo deny check
+```
+
+## Command line
+
+The binary is `sessionlayer-gateway`. With no subcommand it runs the daemon.
+
+| Invocation | Output |
+|---|---|
+| `sessionlayer-gateway --config <PATH>` | Runs the daemon with the given JSON config; without `--config`, the path in `SL_GATEWAY_CONFIG` |
+| `sessionlayer-gateway --version` | The version, then the component name and both protocol ranges |
+| `sessionlayer-gateway --version-json` | The version descriptor as JSON, in the shape of the Control Plane's `GET /v1/version` |
+| `sessionlayer-gateway health` | A static JSON self-report (component, version, protocol range, `"status": "ok"`). It does not contact a running Gateway, so it is not a liveness or readiness probe |
+
+```console
+$ sessionlayer-gateway --version-json
+{
+  "component": "SessionLayer Gateway",
+  "version": "0.0.2",
+  "protocols": {
+    "controlPlaneGatewayGrpc": {
+      "min": "1.0",
+      "max": "1.1"
+    },
+    "agentGatewayWire": {
+      "min": "1.0",
+      "max": "1.0"
+    }
+  }
+}
 ```
 
 ## Documentation

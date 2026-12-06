@@ -45,7 +45,7 @@ stringData:
             "/etc/resolv.conf",
             "/etc/hosts",
             "/etc/nsswitch.conf",
-            "/usr/local/bin/gateway",
+            "/usr/local/bin/sessionlayer-gateway",
             "/lib", "/lib64", "/usr/lib",
             "/dev", "/proc"
           ],

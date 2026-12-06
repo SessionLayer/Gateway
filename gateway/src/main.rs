@@ -4,32 +4,42 @@ use gateway_core::{
     agent,
     asyncio::{self, IoBackend},
     config::{CoordinationConfig, GatewayConfig, HaConfig},
-    cpauth, ha, handshake, health, identity, mtls, ssh, tls,
+    cpauth, ha, handshake, health, identity, mtls, ssh, tls, version,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-const VERSION: &str = concat!(
+const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    " (SessionLayer Gateway; CP<->GW protocol 1.0-1.1)"
+    "\ncomponent:      SessionLayer Gateway",
+    "\ngrpc-protocol:  1.0 - 1.1  (sessionlayer.controlplane.v1)",
+    "\nwire-protocol:  1.0 - 1.0  (contracts/wire/agent-gateway-v1.md)"
 );
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "gateway",
-    version = VERSION,
+    name = "sessionlayer-gateway",
+    version = env!("CARGO_PKG_VERSION"),
+    long_version = LONG_VERSION,
     about = "SessionLayer Gateway daemon: policy-enforced SSH proxy with session recording"
 )]
 struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
+    /// Print the version descriptor as JSON (the shape of the Control Plane's
+    /// `GET /v1/version`) and exit.
+    #[arg(long, global = true)]
+    version_json: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Print a static self-report (component, version, protocol range) as JSON
+    /// and exit. It does not contact a running Gateway, so it is not a liveness
+    /// or readiness check.
     Health,
     IoBackend {
         #[arg(long, value_enum, default_value_t = BackendArg::Epoll)]
@@ -54,6 +64,13 @@ impl From<BackendArg> for IoBackend {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.version_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&version::version_info())?
+        );
+        return Ok(());
+    }
     match cli.command {
         // The daemon path installs its subscriber (with the optional OTel layer)
         // inside the runtime via `telemetry::init`; the print-and-exit subcommands

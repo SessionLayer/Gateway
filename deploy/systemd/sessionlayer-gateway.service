@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/gateway --config /etc/sessionlayer/gateway.json
+ExecStart=/usr/local/bin/sessionlayer-gateway --config /etc/sessionlayer/gateway.json
 Restart=on-failure
 RestartSec=2s
 

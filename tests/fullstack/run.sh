@@ -303,7 +303,7 @@ build_artifacts() {
     log "building the Gateway binary (cargo build -p gateway)"
     ( cd "$GW_REPO" && CARGO_INCREMENTAL=0 cargo build -p gateway >/dev/null 2>&1 ) \
       || die "gateway build failed (run 'cargo build -p gateway' to see why)"
-    GATEWAY_BIN="$GW_REPO/target/debug/gateway"
+    GATEWAY_BIN="$GW_REPO/target/debug/sessionlayer-gateway"
   fi
   [[ -x "$GATEWAY_BIN" ]] || die "GATEWAY_BIN not executable: $GATEWAY_BIN"
 
