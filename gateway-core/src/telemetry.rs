@@ -19,7 +19,7 @@ pub mod attr {
 
 const OTLP_ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const SERVICE_NAME_ENV: &str = "OTEL_SERVICE_NAME";
-const DEFAULT_SERVICE_NAME: &str = "sessionlayer-gateway";
+pub(crate) const DEFAULT_SERVICE_NAME: &str = "sessionlayer-gateway";
 
 pub type TracedChannel = InterceptedService<Channel, TraceContextInjector>;
 

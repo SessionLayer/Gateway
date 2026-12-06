@@ -9,7 +9,7 @@ use gateway_core::config::{
 };
 use gateway_core::pb::{Capability, KeySealAlgorithm, RecordingStatus};
 use gateway_core::ssh;
-use gateway_core::ssh::recorder::seal;
+use gateway_core::ssh::recorder::reader;
 use getrandom::SysRng;
 use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
@@ -965,10 +965,11 @@ async fn local_forward_records_metadata_only() -> anyhow::Result<()> {
     let (status, object) = get_object(&s3, &keys[0]).await?;
     assert_eq!(status, 200);
 
-    let header = seal::parse_header(&object).unwrap();
-    let key = seal::unseal_data_key(&header, &cust_secret).unwrap();
-    let plaintext = seal::decrypt_frames(&object, &header, &key).unwrap();
-    let text = String::from_utf8_lossy(&plaintext);
+    let mut ring = reader::Keyring::new();
+    ring.insert(cust_secret.clone());
+    let read = reader::read(&object, &ring, None);
+    assert_eq!(read.structure, reader::Structure::Complete);
+    let text = String::from_utf8_lossy(&read.payload);
     assert!(
         text.contains("port_forward.opened"),
         "opened marker present"

@@ -102,6 +102,10 @@ pub struct RecordingParams {
     pub session_id: String,
     pub node_id: String,
     pub principal: String,
+    /// The SessionLayer identity the Control Plane authorized the session for
+    /// (`DecisionContext.identity`), not the login on the node. The recording spool's
+    /// per-identity cap is keyed on it.
+    pub identity: String,
     pub teardown: Option<Handle>,
     pub abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Force strict recording for THIS session regardless of the recorder config: it can only tighten, never loosen, the configured strict mode.
@@ -116,6 +120,17 @@ pub enum RecorderError {
     NoCustomerKey,
     #[error("recorder setup failed")]
     Setup,
+    #[error("the recording spool has no room for this session")]
+    SpoolAdmission,
+}
+
+impl RecorderError {
+    /// Refused in strict and non-strict mode alike. A recorded user can exhaust the
+    /// spool on purpose, so admitting the session unrecorded would let output switch
+    /// recording off (SLREC2 spec 9.7).
+    pub fn fails_closed(&self) -> bool {
+        matches!(self, RecorderError::SpoolAdmission)
+    }
 }
 
 pub trait SessionRecorder: RecorderTap {

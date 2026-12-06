@@ -1174,6 +1174,7 @@ dependencies = [
 name = "gateway-core"
 version = "1.0.0-alpha.1"
 dependencies = [
+ "aes",
  "aes-gcm",
  "anyhow",
  "base64 0.23.1",

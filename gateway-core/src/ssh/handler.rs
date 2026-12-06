@@ -880,6 +880,7 @@ impl SshHandler {
             session_id: self.session_id.clone(),
             node_id: authz.node.node_id.clone(),
             principal: authz.node.principal.clone(),
+            identity: authz.context.identity.clone(),
             teardown: Some(session.handle()),
             abort: self
                 .session_abort
@@ -893,8 +894,8 @@ impl SshHandler {
                 self.recorder = Some(r);
                 Ok(())
             }
-            Err(e) if strict => {
-                tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, error = %e, break_glass = force_strict, outcome = "recording_unavailable", "strict-mode recording setup failed; refusing the session");
+            Err(e) if strict || e.fails_closed() => {
+                tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, error = %e, break_glass = force_strict, strict, outcome = "recording_unavailable", "recording setup failed; refusing the session");
                 self.recorder_failed = Some(SshOutcome::RecordingUnavailable);
                 Err(SshOutcome::RecordingUnavailable)
             }

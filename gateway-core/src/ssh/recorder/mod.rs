@@ -1,23 +1,26 @@
 pub mod asciicast;
 mod audit_list;
 pub mod chain;
+pub mod hedge;
+pub mod hpke;
+pub mod reader;
 pub mod scp;
-pub mod seal;
 pub mod sftp;
+pub mod slrec2;
+pub mod spool;
 pub mod upload;
+pub mod writer;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use russh::server::Handle;
 use russh::ChannelId;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::config::RecorderConfig;
@@ -34,11 +37,15 @@ use crate::ssh::outcome::RECORDING_UNAVAILABLE;
 
 use asciicast::{EventCode, Utf8Chunker};
 use audit_list::BoundedAuditList;
-use chain::HashChain;
 use scp::ScpDecoder;
-use seal::RecordingCipher;
 use sftp::SftpDecoder;
+use slrec2::{HedgeSecret, STATUS_COMPLETE};
+use spool::{AdmitRefusal, Reservation, SpoolCaps, SpoolPool, SpoolSink, SpoolWriters};
 use upload::HttpUploader;
+use writer::{Finished, GrantRefusal, Randomness, StopCause, Writer};
+
+/// The writer every recording uses: the spool sink, and capacity from the spool pool.
+type RecordingWriter = Writer<SpoolSink, Reservation>;
 
 #[derive(Clone, Default)]
 pub struct FinalizeTracker {
@@ -99,25 +106,19 @@ struct Capture<K: Eq + std::hash::Hash + Copy> {
     started: Instant,
     started_unix: u64,
     header_written: bool,
-    chain: HashChain,
-    sealer: RecordingCipher,
-    spool: CipherSpool,
-    frame_index: u64,
-    frame_size: usize,
-    pending_pt: Zeroizing<Vec<u8>>,
+    recording_id: String,
+    session_id: String,
+    writer: Option<RecordingWriter>,
     channels: HashMap<K, ChannelRec>,
     sftp_audit: BoundedAuditList<FileTransferAudit>,
     tunnel_audit: BoundedAuditList<TunnelAudit>,
-    failed: Option<String>,
+    /// The writer's stop, once the recorder has acted on it.
+    stop_reported: bool,
     finalized: bool,
 }
 
-struct FinalizedObject {
-    source: ClosedSpool,
-    capture_failed: bool,
-    chain_head: String,
-    content_digest: String,
-    byte_len: i64,
+struct PreparedObject {
+    writer: Option<RecordingWriter>,
     audits: Vec<FileTransferAudit>,
     audits_omitted: u64,
     tunnel_audits: Vec<TunnelAudit>,
@@ -125,54 +126,62 @@ struct FinalizedObject {
 }
 
 impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
-    fn new(
-        sealer: RecordingCipher,
-        config: &RecorderConfig,
-        spool_file: SpoolFile,
-    ) -> io::Result<Self> {
-        let mut spool = CipherSpool::new(
-            spool_file,
-            config.spool_memory_threshold_bytes,
-            config.max_object_bytes,
-        );
-        spool.write_all(sealer.header())?;
+    fn new(writer: RecordingWriter, recording_id: &str, session_id: &str) -> Self {
         let started_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        Ok(Self {
+        Self {
             started: Instant::now(),
             started_unix,
             header_written: false,
-            chain: HashChain::new(),
-            sealer,
-            spool,
-            frame_index: 0,
-            frame_size: config.frame_plaintext_bytes.max(1),
-            pending_pt: Zeroizing::new(Vec::new()),
+            recording_id: recording_id.to_owned(),
+            session_id: session_id.to_owned(),
+            writer: Some(writer),
             channels: HashMap::new(),
             sftp_audit: BoundedAuditList::sftp(),
             tunnel_audit: BoundedAuditList::tunnel(),
-            failed: None,
+            stop_reported: false,
             finalized: false,
-        })
+        }
     }
 
     fn elapsed(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
 
-    fn ensure_header(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+    /// The writer stopped since the last call: why. Reported once.
+    fn take_new_stop(&mut self) -> Option<StopCause> {
+        if self.stop_reported {
+            return None;
+        }
+        let cause = self.writer.as_ref()?.stop_cause()?;
+        self.stop_reported = true;
+        Some(cause)
+    }
+
+    fn stopped(&self) -> bool {
+        self.writer.as_ref().is_none_or(|w| w.is_stopped())
+    }
+
+    fn ensure_header(&mut self, cols: u16, rows: u16) {
         if self.header_written {
-            return Ok(());
+            return;
         }
         self.header_written = true;
         let w = if cols == 0 { 80 } else { cols };
         let h = if rows == 0 { 24 } else { rows };
-        self.push_asciicast(&asciicast::header_line(w, h, self.started_unix))
+        let line = asciicast::header_line(
+            w,
+            h,
+            self.started_unix,
+            &self.recording_id,
+            &self.session_id,
+        );
+        self.push_asciicast(&line);
     }
 
-    fn open_channel(&mut self, channel: K, kind: RecChannelKind) -> Result<(), String> {
+    fn open_channel(&mut self, channel: K, kind: RecChannelKind) {
         match kind {
             RecChannelKind::Terminal {
                 command,
@@ -180,7 +189,7 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
                 cols,
                 rows,
             } => {
-                self.ensure_header(cols, rows)?;
+                self.ensure_header(cols, rows);
                 self.channels.insert(
                     channel,
                     ChannelRec::Terminal {
@@ -195,11 +204,11 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
                     // command may itself be sensitive, so the transient copy scrubs.
                     let text = Zeroizing::new(String::from_utf8_lossy(&cmd).into_owned());
                     let line = asciicast::event_line(self.elapsed(), EventCode::Input, &text);
-                    self.push_asciicast(&line)?;
+                    self.push_asciicast(&line);
                 }
             }
             RecChannelKind::Sftp => {
-                self.ensure_header(0, 0)?;
+                self.ensure_header(0, 0);
                 self.channels
                     .insert(channel, ChannelRec::Sftp(SftpDecoder::new()));
             }
@@ -211,10 +220,10 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
                 // Metadata-only: emit a `<family>.opened` marker into the
                 // sealed stream - target, direction, capability, correlation id - but
                 // NEVER the forwarded bytes (arbitrary/binary, no universal decode).
-                self.ensure_header(0, 0)?;
+                self.ensure_header(0, 0);
                 let label = tunnel_marker_open(direction, &target);
                 let line = asciicast::event_line(self.elapsed(), EventCode::Marker, &label);
-                self.push_asciicast(&line)?;
+                self.push_asciicast(&line);
                 self.channels.insert(
                     channel,
                     ChannelRec::Tunnel {
@@ -226,16 +235,9 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
                 );
             }
         }
-        Ok(())
     }
 
-    fn tap(
-        &mut self,
-        channel: K,
-        direction: TapDirection,
-        ext: Option<u32>,
-        data: &[u8],
-    ) -> Result<(), String> {
+    fn tap(&mut self, channel: K, direction: TapDirection, ext: Option<u32>, data: &[u8]) {
         let elapsed = self.elapsed();
         let (lines, audits) = match self.channels.get_mut(&channel) {
             Some(ChannelRec::Terminal { out, inp, scp }) => {
@@ -267,24 +269,22 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
             None => (Vec::new(), Vec::new()),
         };
         for l in lines {
-            self.push_asciicast(&l)?;
+            self.push_asciicast(&l);
         }
         for a in audits {
-            self.push_audit(a)?;
+            self.push_audit(a);
         }
-        Ok(())
     }
 
-    fn resize(&mut self, channel: K, cols: u16, rows: u16) -> Result<(), String> {
+    fn resize(&mut self, channel: K, cols: u16, rows: u16) {
         if matches!(
             self.channels.get(&channel),
             Some(ChannelRec::Terminal { .. })
         ) {
             let data = format!("{cols}x{rows}");
             let line = asciicast::event_line(self.elapsed(), EventCode::Resize, &data);
-            self.push_asciicast(&line)?;
+            self.push_asciicast(&line);
         }
-        Ok(())
     }
 
     fn drain_channel(&mut self, ch: ChannelRec) {
@@ -296,26 +296,20 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
                 scp,
             } => {
                 if let Some(t) = out.flush() {
-                    let r =
-                        self.push_asciicast(&asciicast::event_line(elapsed, EventCode::Output, &t));
-                    self.note_push(r);
+                    self.push_asciicast(&asciicast::event_line(elapsed, EventCode::Output, &t));
                 }
                 if let Some(t) = inp.flush() {
-                    let r =
-                        self.push_asciicast(&asciicast::event_line(elapsed, EventCode::Input, &t));
-                    self.note_push(r);
+                    self.push_asciicast(&asciicast::event_line(elapsed, EventCode::Input, &t));
                 }
                 if let Some(mut d) = scp {
                     for a in d.finish() {
-                        let r = self.push_audit(a);
-                        self.note_push(r);
+                        self.push_audit(a);
                     }
                 }
             }
             ChannelRec::Sftp(mut d) => {
                 for a in d.finish() {
-                    let r = self.push_audit(a);
-                    self.note_push(r);
+                    self.push_audit(a);
                 }
             }
             ChannelRec::Tunnel {
@@ -328,9 +322,7 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
                 let bytes_out = counters.bytes_out.load(Ordering::Relaxed);
                 let duration = opened_at.elapsed().as_secs_f64();
                 let label = tunnel_marker_close(direction, &target, bytes_in, bytes_out, duration);
-                let r =
-                    self.push_asciicast(&asciicast::event_line(elapsed, EventCode::Marker, &label));
-                self.note_push(r);
+                self.push_asciicast(&asciicast::event_line(elapsed, EventCode::Marker, &label));
                 self.tunnel_audit.push(TunnelAudit {
                     capability: direction.capability_label().to_string(),
                     direction: direction.direction_label().to_string(),
@@ -349,23 +341,19 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
         }
     }
 
-    fn finalize_object(&mut self) -> FinalizedObject {
+    /// Ends capture: writes the header if no channel ever did, drains every channel,
+    /// and hands the writer over to be finished off the executor.
+    fn finalize_object(&mut self) -> PreparedObject {
         self.finalized = true;
-        let r = self.ensure_header(0, 0);
-        self.note_push(r);
+        self.ensure_header(0, 0);
         let channels = std::mem::take(&mut self.channels);
         for (_id, ch) in channels {
             self.drain_channel(ch);
         }
-        let capture_failed = self.failed.is_some() || self.seal_remaining().is_err();
         let (audits, audits_omitted) = self.sftp_audit.take();
         let (tunnel_audits, tunnel_audits_omitted) = self.tunnel_audit.take();
-        FinalizedObject {
-            source: self.spool.close(),
-            capture_failed,
-            chain_head: self.chain.head_hex(),
-            content_digest: self.spool.content_digest_hex(),
-            byte_len: self.spool.len() as i64,
+        PreparedObject {
+            writer: self.writer.take(),
             audits,
             audits_omitted,
             tunnel_audits,
@@ -373,55 +361,23 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
         }
     }
 
-    fn push_asciicast(&mut self, line: &[u8]) -> Result<(), String> {
-        self.chain.extend(line);
-        self.pending_pt.extend_from_slice(line);
-        self.seal_ready_frames()
-    }
-
-    fn note_push(&mut self, r: Result<(), String>) {
-        if let Err(e) = r {
-            self.failed.get_or_insert(e);
+    fn push_asciicast(&mut self, line: &[u8]) {
+        if let Some(w) = self.writer.as_mut() {
+            w.push(line);
         }
     }
 
-    fn push_audit(&mut self, a: FileTransferAudit) -> Result<(), String> {
+    fn push_audit(&mut self, a: FileTransferAudit) {
         let label = audit_marker_label(&a);
         let line = asciicast::event_line(self.elapsed(), EventCode::Marker, &label);
-        self.push_asciicast(&line)?;
+        self.push_asciicast(&line);
         self.sftp_audit.push(a);
-        Ok(())
     }
 
-    fn seal_ready_frames(&mut self) -> Result<(), String> {
-        while self.pending_pt.len() >= self.frame_size {
-            let frame = Zeroizing::new(
-                self.pending_pt
-                    .drain(..self.frame_size)
-                    .collect::<Vec<u8>>(),
-            );
-            self.seal_and_spool(&frame)?;
+    fn timer_flush(&mut self) {
+        if let Some(w) = self.writer.as_mut() {
+            w.timer_flush();
         }
-        Ok(())
-    }
-
-    fn seal_remaining(&mut self) -> Result<(), String> {
-        self.seal_ready_frames()?;
-        if !self.pending_pt.is_empty() {
-            let frame = std::mem::take(&mut self.pending_pt);
-            self.seal_and_spool(&frame)?;
-        }
-        Ok(())
-    }
-
-    fn seal_and_spool(&mut self, frame_pt: &[u8]) -> Result<(), String> {
-        let framed = self
-            .sealer
-            .seal_frame(self.frame_index, frame_pt)
-            .map_err(|e| e.to_string())?;
-        self.frame_index += 1;
-        self.spool.write_all(&framed).map_err(|e| e.to_string())?;
-        Ok(())
     }
 }
 
@@ -469,6 +425,24 @@ fn tunnel_marker_close(
         "duration_secs": duration_secs,
     }))
     .expect("tunnel marker serializes")
+}
+
+/// Raises the operator alert of spec 9.7: the aggregate spool cap is exhausted, which
+/// takes the combined use of several identities.
+fn spool_exhausted_alert(session_id: &str, what: &'static str) {
+    static ALERTS: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
+        std::sync::OnceLock::new();
+    ALERTS
+        .get_or_init(|| {
+            opentelemetry::global::meter(crate::telemetry::DEFAULT_SERVICE_NAME)
+                .u64_counter("sessionlayer.gateway.recording_spool_exhausted")
+                .with_description(
+                    "Recordings refused or truncated because the aggregate recording spool cap was exhausted.",
+                )
+                .build()
+        })
+        .add(1, &[opentelemetry::KeyValue::new("what", what)]);
+    tracing::error!(session_id = %session_id, alert = "recording_spool_exhausted", what, "the aggregate recording spool cap is exhausted (several identities together); raise ssh.recorder.spool_capacity_bytes or add spool space");
 }
 
 pub struct Recorder {
@@ -550,6 +524,63 @@ impl Recorder {
         }
     }
 
+    /// Acts on the writer having stopped (spec 9.3, 9.7 "Degradation"). A limit the
+    /// session's own user can reach at will ends the session even in non-strict mode;
+    /// otherwise the user could switch recording off whenever they chose.
+    fn on_stop(&self, cause: StopCause) {
+        match cause {
+            StopCause::Budget | StopCause::Spool(GrantRefusal::IdentityCap) => {
+                let limit = if cause == StopCause::Budget {
+                    "max_object_bytes"
+                } else {
+                    "spool_identity_cap_bytes"
+                };
+                tracing::warn!(session_id = %self.session_id, recording_id = %self.recording_id, outcome = "recording_truncated", limit, "the recording reached a limit of this session's own identity; ending the session");
+                self.trigger_teardown();
+            }
+            StopCause::Spool(GrantRefusal::AggregateCap) => {
+                spool_exhausted_alert(&self.session_id, "truncated");
+                self.on_capture_failure();
+            }
+            StopCause::SinkFailure | StopCause::CaptureFailure => self.on_capture_failure(),
+        }
+    }
+
+    /// Runs `f` on the capture unless it is finalized or already stopped, then acts on
+    /// a stop it caused.
+    fn with_capture(&self, f: impl FnOnce(&mut Capture<ChannelId>)) {
+        let stop = {
+            let mut cap = self.cap.lock().unwrap();
+            if cap.finalized || cap.stopped() {
+                return;
+            }
+            f(&mut cap);
+            cap.take_new_stop()
+        };
+        if let Some(cause) = stop {
+            self.on_stop(cause);
+        }
+    }
+
+    /// The timer flush (W13). Returns `false` once the recording is finalized.
+    fn timer_flush(&self) -> bool {
+        let stop = {
+            let mut cap = self.cap.lock().unwrap();
+            if cap.finalized {
+                return false;
+            }
+            if cap.stopped() {
+                return true;
+            }
+            cap.timer_flush();
+            cap.take_new_stop()
+        };
+        if let Some(cause) = stop {
+            self.on_stop(cause);
+        }
+        true
+    }
+
     fn trigger_teardown(&self) {
         if self.torn.swap(true, Ordering::SeqCst) {
             return;
@@ -570,22 +601,7 @@ impl Recorder {
 
 impl RecorderTap for Recorder {
     fn tap(&self, channel: ChannelId, direction: TapDirection, ext: Option<u32>, data: &[u8]) {
-        let failed = {
-            let mut cap = self.cap.lock().unwrap();
-            if cap.finalized || cap.failed.is_some() {
-                return;
-            }
-            match cap.tap(channel, direction, ext, data) {
-                Ok(()) => false,
-                Err(e) => {
-                    cap.failed = Some(e);
-                    true
-                }
-            }
-        };
-        if failed {
-            self.on_capture_failure();
-        }
+        self.with_capture(|cap| cap.tap(channel, direction, ext, data));
     }
 
     fn should_abort(&self) -> bool {
@@ -593,51 +609,27 @@ impl RecorderTap for Recorder {
     }
 
     fn resize(&self, channel: ChannelId, cols: u16, rows: u16) {
-        let failed = {
-            let mut cap = self.cap.lock().unwrap();
-            if cap.finalized || cap.failed.is_some() {
-                return;
-            }
-            match cap.resize(channel, cols, rows) {
-                Ok(()) => false,
-                Err(e) => {
-                    cap.failed = Some(e);
-                    true
-                }
-            }
-        };
-        if failed {
-            self.on_capture_failure();
-        }
+        self.with_capture(|cap| cap.resize(channel, cols, rows));
     }
 }
 
 impl SessionRecorder for Recorder {
     fn open_channel(&self, channel: ChannelId, kind: RecChannelKind) {
-        let failed = {
-            let mut cap = self.cap.lock().unwrap();
-            if cap.finalized || cap.failed.is_some() {
-                return;
-            }
-            match cap.open_channel(channel, kind) {
-                Ok(()) => false,
-                Err(e) => {
-                    cap.failed = Some(e);
-                    true
-                }
-            }
-        };
-        if failed {
-            self.on_capture_failure();
-        }
+        self.with_capture(|cap| cap.open_channel(channel, kind));
     }
 
     fn close_channel(&self, channel: ChannelId) {
-        let mut cap = self.cap.lock().unwrap();
-        if cap.finalized {
-            return;
+        let stop = {
+            let mut cap = self.cap.lock().unwrap();
+            if cap.finalized {
+                return;
+            }
+            cap.close_channel(channel);
+            cap.take_new_stop()
+        };
+        if let Some(cause) = stop {
+            self.on_stop(cause);
         }
-        cap.close_channel(channel);
     }
 
     fn is_torn_down(&self) -> bool {
@@ -653,71 +645,99 @@ impl SessionRecorder for Recorder {
                 }
                 cap.finalize_object()
             };
+            let Some(writer) = prepared.writer else {
+                return;
+            };
 
-            // Upload the (possibly partial but hash-chained) ciphertext object with
-            // a FRESH short-lived credential fetched now (at session end) - a
-            // session-long begin-time credential would expire before a long
-            // session's PUT. Bounded retry with backoff. Bytes never
-            // traverse the CP.
-            let (upload_ok, object_version_id, spooled) = match prepared.source.resolve().await {
-                Ok(source) => {
-                    let (ok, version) = self.upload_with_retry(&source).await;
-                    let spooled = match source {
-                        upload::UploadSource::File { path, .. } => Some(path),
-                        upload::UploadSource::Mem(_) => None,
+            // Finishing waits for the spool to settle and reads the object back, so it
+            // runs off the executor (spec 9.5 `finish`).
+            let closed = tokio::task::spawn_blocking(move || writer.finish()).await;
+            let (finished, sink, reservation) = match closed {
+                Ok(c) => c,
+                Err(_) => {
+                    tracing::warn!(session_id = %self.session_id, recording_id = %self.recording_id, outcome = "recording_failed", "finishing the recording object panicked");
+                    return;
+                }
+            };
+
+            // Upload with a FRESH short-lived credential fetched now (at session end) -
+            // a session-long begin-time credential would expire before a long session's
+            // PUT. Bounded retry with backoff. Bytes never traverse the CP.
+            let (status, outcome, req) = match finished {
+                Finished::Object(obj) => {
+                    let byte_len = obj.byte_len();
+                    let trailer_complete = obj.status == STATUS_COMPLETE;
+                    let chain_head = slrec2::format_sha256(&obj.chain_head);
+                    let content_digest = slrec2::format_sha256(&obj.content_digest);
+                    let source = upload::UploadSource::new(obj.body, &obj.fin, obj.content_digest);
+                    let (upload_ok, version) = self.upload_with_retry(&source).await;
+                    let status = match (upload_ok, trailer_complete) {
+                        (true, true) => RecordingStatus::Finalized,
+                        (true, false) => RecordingStatus::Truncated,
+                        (false, _) => RecordingStatus::Failed,
                     };
-                    (ok, version, spooled)
+                    let outcome = match status {
+                        RecordingStatus::Finalized => "recording_finalized",
+                        RecordingStatus::Truncated => "recording_truncated",
+                        _ => "recording_upload_failed",
+                    };
+                    // A FAILED upload still reports the object it tried to store: a
+                    // PUT whose response was lost may have landed (spec 9.6).
+                    let req = FinalizeRecordingRequest {
+                        recording_id: self.recording_id.clone(),
+                        status: status as i32,
+                        hash_chain_head: chain_head,
+                        content_digest,
+                        byte_len: byte_len as i64,
+                        sftp_audit: prepared.audits,
+                        tunnel_audit: prepared.tunnel_audits,
+                        object_version_id: version.unwrap_or_default(),
+                        sftp_audit_omitted: prepared.audits_omitted,
+                        tunnel_audit_omitted: prepared.tunnel_audits_omitted,
+                    };
+                    (status, outcome, req)
                 }
-                Err(e) => {
-                    tracing::warn!(session_id = %self.session_id, recording_id = %self.recording_id, error = %e, outcome = "recording_failed", "recording object unavailable (spool error); not uploaded");
-                    (false, None, None)
+                Finished::Failed => {
+                    tracing::warn!(session_id = %self.session_id, recording_id = %self.recording_id, outcome = "recording_failed", "no well-formed recording object could be produced; nothing uploaded");
+                    let req = FinalizeRecordingRequest {
+                        recording_id: self.recording_id.clone(),
+                        status: RecordingStatus::Failed as i32,
+                        hash_chain_head: String::new(),
+                        content_digest: String::new(),
+                        byte_len: 0,
+                        sftp_audit: prepared.audits,
+                        tunnel_audit: prepared.tunnel_audits,
+                        object_version_id: String::new(),
+                        sftp_audit_omitted: prepared.audits_omitted,
+                        tunnel_audit_omitted: prepared.tunnel_audits_omitted,
+                    };
+                    (RecordingStatus::Failed, "recording_failed", req)
                 }
             };
-            if let Some(path) = spooled {
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
-            }
-            let status = match (prepared.capture_failed, upload_ok) {
-                (false, true) => RecordingStatus::Finalized,
-                (true, true) => RecordingStatus::Truncated,
-                (_, false) => RecordingStatus::Failed,
-            };
-            let outcome = match status {
-                RecordingStatus::Finalized => "recording_finalized",
-                RecordingStatus::Truncated => "recording_truncated",
-                _ if prepared.capture_failed => "recording_failed",
-                _ => "recording_upload_failed",
-            };
+            // The spool file is deleted, and only then are its bytes returned to the
+            // spool caps (spec 9.7 "Release").
+            let _ = tokio::task::spawn_blocking(move || drop(sink)).await;
+            drop(reservation);
 
-            let req = FinalizeRecordingRequest {
-                recording_id: self.recording_id.clone(),
-                status: status as i32,
-                hash_chain_head: prepared.chain_head,
-                content_digest: prepared.content_digest,
-                byte_len: prepared.byte_len,
-                sftp_audit: prepared.audits,
-                tunnel_audit: prepared.tunnel_audits,
-                object_version_id: object_version_id.unwrap_or_default(),
-                sftp_audit_omitted: prepared.audits_omitted,
-                tunnel_audit_omitted: prepared.tunnel_audits_omitted,
-            };
-            if prepared.audits_omitted > 0 || prepared.tunnel_audits_omitted > 0 {
+            if req.sftp_audit_omitted > 0 || req.tunnel_audit_omitted > 0 {
                 // The recording still has a marker for every operation; only the per-event
                 // audit rows are incomplete, and the CP records these counts with the finalize.
                 tracing::warn!(
                     session_id = %self.session_id,
                     recording_id = %self.recording_id,
-                    sftp_audit_omitted = prepared.audits_omitted,
-                    tunnel_audit_omitted = prepared.tunnel_audits_omitted,
+                    sftp_audit_omitted = req.sftp_audit_omitted,
+                    tunnel_audit_omitted = req.tunnel_audit_omitted,
                     outcome = "audit_list_truncated",
                     "audit lists reached their bound; the finalize carries the first entries and the omitted counts"
                 );
             }
+            let byte_len = req.byte_len;
             match self.finalize_recording_with_retry(req).await {
                 Ok(_) if status == RecordingStatus::Finalized => tracing::info!(
                     session_id = %self.session_id,
                     recording_id = %self.recording_id,
                     outcome,
-                    byte_len = prepared.byte_len,
+                    byte_len,
                     "recording finalized"
                 ),
                 Ok(_) => tracing::warn!(
@@ -743,13 +763,21 @@ pub struct RecorderFactoryImpl {
     cpauth: Arc<CpAuthClient>,
     uploader: Arc<HttpUploader>,
     config: RecorderConfig,
+    pool: Arc<SpoolPool>,
+    writers: Arc<SpoolWriters>,
+    hedge: Arc<HedgeSecret>,
+    counter: AtomicU64,
 }
 
 impl RecorderFactoryImpl {
     /// Runs at startup, so a store the Gateway could never upload to fails the start instead
     /// of every recording at session end. There is no implicit root store: an https store is
-    /// trusted only through `upload_ca_pem_path`.
+    /// trusted only through `upload_ca_pem_path`. The spool limits are checked here too
+    /// (spec 9.8), and spool files a previous process left behind are removed.
     pub fn new(cpauth: Arc<CpAuthClient>, config: RecorderConfig) -> io::Result<Self> {
+        config
+            .validate()
+            .map_err(|e| io::Error::other(format!("ssh.recorder: {e}")))?;
         let tls = match &config.upload_ca_pem_path {
             Some(path) => {
                 let pem = std::fs::read(path).map_err(|e| {
@@ -783,17 +811,57 @@ impl RecorderFactoryImpl {
             config.require_https,
             tls,
         ));
+        // Only a configured spool directory is swept: the fallback is the shared
+        // temporary directory, where other processes' files may live.
+        if let Some(dir) = &config.spool_dir {
+            spool::sweep(dir);
+        }
+        let pool = SpoolPool::new(SpoolCaps {
+            aggregate: config.spool_capacity_bytes,
+            per_identity: config.spool_identity_cap_bytes,
+            guaranteed: config.spool_guaranteed_bytes,
+        });
+        let writers = SpoolWriters::start(spool::SPOOL_THREADS, spool::SPOOL_QUEUE_JOBS)?;
+        // Without a hedge key the hedge secret comes from the CSPRNG at start-up, the
+        // weaker form spec 6.2 allows; the Gateway binary installs a hedge key.
+        let hedge = HedgeSecret::random()
+            .map_err(|e| io::Error::other(format!("the CSPRNG failed: {e}")))?;
         Ok(Self {
             cpauth,
             uploader,
             config,
+            pool,
+            writers,
+            hedge: Arc::new(hedge),
+            counter: AtomicU64::new(0),
         })
+    }
+
+    /// Uses `hedge` (derived from the Gateway's hedge key) for every recording.
+    pub fn with_hedge_secret(mut self, hedge: HedgeSecret) -> Self {
+        self.hedge = Arc::new(hedge);
+        self
+    }
+
+    /// The spool capacity shared by every recording this factory begins.
+    pub fn spool_pool(&self) -> &Arc<SpoolPool> {
+        &self.pool
     }
 }
 
 impl RecorderFactory for RecorderFactoryImpl {
     fn begin(&self, params: RecordingParams) -> crate::ssh::bridge::BeginFuture<'_> {
         Box::pin(async move {
+            // Admission first (spec 9.7): it fails closed, in strict and non-strict
+            // mode alike, and it creates no Control Plane state when it refuses.
+            let reservation = self.pool.admit(&params.identity).map_err(|r| {
+                match r {
+                    AdmitRefusal::IdentityCap => tracing::warn!(session_id = %params.session_id, outcome = "recording_unavailable", reason = "spool_identity_cap", "refusing the session: its identity's recordings already hold their share of the spool"),
+                    AdmitRefusal::AggregateCap => spool_exhausted_alert(&params.session_id, "refused"),
+                }
+                RecorderError::SpoolAdmission
+            })?;
+
             let request = BeginRecordingRequest {
                 recording_token: params.recording_token,
                 context: Some(RecordingContext {
@@ -812,21 +880,55 @@ impl RecorderFactory for RecorderFactoryImpl {
             if customer_key.public_key.is_empty() {
                 return Err(RecorderError::NoCustomerKey);
             }
-            let algorithm = KeySealAlgorithm::try_from(customer_key.algorithm)
-                .unwrap_or(KeySealAlgorithm::Unspecified);
-            let sealer = RecordingCipher::seal_to_customer(algorithm, &customer_key.public_key)
+            if !matches!(
+                KeySealAlgorithm::try_from(customer_key.algorithm),
+                Ok(KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm)
+            ) {
+                return Err(RecorderError::Setup);
+            }
+            let customer_pk = slrec2::decode_customer_key(&customer_key.public_key)
                 .map_err(|_| RecorderError::Setup)?;
+            let kid = slrec2::hex_lower(&slrec2::kid(&customer_pk));
 
+            let object = writer::Params {
+                frame_pt_max: u32::try_from(self.config.frame_plaintext_bytes)
+                    .map_err(|_| RecorderError::Setup)?,
+                budget: self.config.max_object_bytes,
+            };
+            let counter = self.counter.fetch_add(1, Ordering::Relaxed);
             let spool_dir = self.config.spool_dir.clone();
-            let spool_file = tokio::task::spawn_blocking(move || create_spool_file(spool_dir))
-                .await
-                .map_err(|_| RecorderError::Setup)?
-                .map_err(|_| RecorderError::Setup)?;
-            let cap =
-                Capture::new(sealer, &self.config, spool_file).map_err(|_| RecorderError::Setup)?;
+            let threshold = self.config.spool_memory_threshold_bytes;
+            let writers = self.writers.clone();
+            let hedge = self.hedge.clone();
+            let recording_id = resp.recording_id.clone();
+            // Creating the spool file and handing it the header touch the disk, so they
+            // run off the executor, before the session starts.
+            let writer = tokio::task::spawn_blocking(move || -> io::Result<RecordingWriter> {
+                let (file, path) = spool::create_spool_file(spool_dir)?;
+                let sink = SpoolSink::new(file, path, threshold, writers);
+                Writer::open(
+                    &customer_pk,
+                    &recording_id,
+                    object,
+                    &hedge,
+                    Randomness::Os,
+                    counter,
+                    sink,
+                    reservation,
+                    false,
+                )
+                .map_err(io::Error::other)
+            })
+            .await
+            .map_err(|_| RecorderError::Setup)?
+            .map_err(|e| {
+                tracing::warn!(session_id = %params.session_id, error = %e, "recording setup failed");
+                RecorderError::Setup
+            })?;
+            tracing::info!(session_id = %params.session_id, recording_id = %resp.recording_id, kid = %kid, "recording sealed to the customer key");
 
-            Ok(Arc::new(Recorder {
-                cap: Mutex::new(cap),
+            let recorder = Arc::new(Recorder {
+                cap: Mutex::new(Capture::new(writer, &resp.recording_id, &params.session_id)),
                 strict: self.config.strict || params.force_strict,
                 teardown: params.teardown,
                 torn: AtomicBool::new(false),
@@ -837,196 +939,33 @@ impl RecorderFactory for RecorderFactoryImpl {
                 uploader: self.uploader.clone(),
                 upload_max_attempts: self.config.upload_max_attempts.max(1),
                 finalize_max_attempts: self.config.finalize_max_attempts.max(1),
-            }) as Arc<dyn SessionRecorder>)
+            });
+            if self.config.flush_interval_ms > 0 {
+                spawn_flush_timer(
+                    Arc::downgrade(&recorder),
+                    Duration::from_millis(self.config.flush_interval_ms),
+                );
+            }
+            Ok(recorder as Arc<dyn SessionRecorder>)
         })
     }
 }
 
-/// The spool file, opened **before** the session starts. The tap that drives the
-/// spool is synchronous and runs inline on a runtime worker, so opening a file
-/// there would block the executor for as long as the filesystem takes; opening it
-/// up front also means an unusable spool refuses the session before a byte flows
-/// instead of surfacing mid-stream.
-struct SpoolFile {
-    file: std::fs::File,
-    path: PathBuf,
-}
-
-fn create_spool_file(spool_dir: Option<PathBuf>) -> io::Result<SpoolFile> {
-    let dir = spool_dir.unwrap_or_else(std::env::temp_dir);
-    let path = dir.join(format!("slrec-{}.tmp", random_hex()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&path)?;
-    Ok(SpoolFile { file, path })
-}
-
-struct CipherSpool {
-    digest: Sha256,
-    len: u64,
-    max_bytes: u64,
-    threshold: usize,
-    file: Option<SpoolFile>,
-    path: PathBuf,
-    state: SpoolState,
-}
-
-enum SpoolState {
-    Mem(Vec<u8>),
-    File(FileSink),
-}
-
-struct FileSink {
-    tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
-    handle: Option<std::thread::JoinHandle<io::Result<()>>>,
-    err: Arc<AtomicBool>,
-}
-
-/// A spool whose writer has been told to stop. Draining and flushing it blocks, so
-/// the join is handed back to the caller to run off the executor rather than done
-/// under the capture lock.
-enum ClosedSpool {
-    Mem(bytes::Bytes),
-    Spilled {
-        writer: std::thread::JoinHandle<io::Result<()>>,
-        path: PathBuf,
-        len: u64,
-    },
-    Broken(&'static str),
-}
-
-impl ClosedSpool {
-    async fn resolve(self) -> io::Result<upload::UploadSource> {
-        match self {
-            ClosedSpool::Mem(b) => Ok(upload::UploadSource::Mem(b)),
-            ClosedSpool::Broken(e) => Err(io::Error::other(e)),
-            ClosedSpool::Spilled { writer, path, len } => {
-                tokio::task::spawn_blocking(move || writer.join())
-                    .await
-                    .map_err(|_| io::Error::other("recording spool join failed"))?
-                    .map_err(|_| io::Error::other("recording spool writer panicked"))??;
-                Ok(upload::UploadSource::File { path, len })
+/// Seals buffered output at most once per `every` while the session produces it (W13),
+/// until the recording is finalized or dropped.
+fn spawn_flush_timer(recorder: Weak<Recorder>, every: Duration) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let Some(r) = recorder.upgrade() else { return };
+            if !r.timer_flush() {
+                return;
             }
         }
-    }
-}
-
-impl CipherSpool {
-    fn new(spool_file: SpoolFile, threshold: usize, max_bytes: u64) -> Self {
-        Self {
-            digest: Sha256::new(),
-            len: 0,
-            max_bytes,
-            threshold,
-            path: spool_file.path.clone(),
-            file: Some(spool_file),
-            state: SpoolState::Mem(Vec::new()),
-        }
-    }
-
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let new_len = self.len + bytes.len() as u64;
-        if new_len > self.max_bytes {
-            return Err(io::Error::other("recording exceeds max_object_bytes"));
-        }
-        self.digest.update(bytes);
-        self.len = new_len;
-        match &mut self.state {
-            SpoolState::Mem(buf) => {
-                buf.extend_from_slice(bytes);
-                if buf.len() > self.threshold {
-                    self.spill()?;
-                }
-                Ok(())
-            }
-            SpoolState::File(sink) => {
-                if sink.err.load(Ordering::Relaxed) {
-                    return Err(io::Error::other("recording spool writer failed"));
-                }
-                sink.tx
-                    .as_ref()
-                    .expect("sender live before finalize")
-                    .send(bytes.to_vec())
-                    .map_err(|_| io::Error::other("recording spool writer gone"))
-            }
-        }
-    }
-
-    fn spill(&mut self) -> io::Result<()> {
-        let SpoolFile { file, .. } = self
-            .file
-            .take()
-            .ok_or_else(|| io::Error::other("recording spool file already consumed"))?;
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let err = Arc::new(AtomicBool::new(false));
-        let err_thread = err.clone();
-        let handle = std::thread::Builder::new()
-            .name("slrec-spool".to_string())
-            .spawn(move || -> io::Result<()> {
-                let mut w = io::BufWriter::new(file);
-                while let Ok(chunk) = rx.recv() {
-                    if let Err(e) = w.write_all(&chunk) {
-                        err_thread.store(true, Ordering::Relaxed);
-                        return Err(e);
-                    }
-                }
-                w.flush()
-            })?;
-        if let SpoolState::Mem(buf) = &mut self.state {
-            let buffered = std::mem::take(buf);
-            tx.send(buffered)
-                .map_err(|_| io::Error::other("recording spool writer gone"))?;
-        }
-        self.state = SpoolState::File(FileSink {
-            tx: Some(tx),
-            handle: Some(handle),
-            err,
-        });
-        Ok(())
-    }
-
-    fn close(&mut self) -> ClosedSpool {
-        let len = self.len;
-        let path = self.path.clone();
-        match &mut self.state {
-            SpoolState::Mem(buf) => ClosedSpool::Mem(bytes::Bytes::from(std::mem::take(buf))),
-            SpoolState::File(sink) => {
-                drop(sink.tx.take());
-                match sink.handle.take() {
-                    Some(writer) => ClosedSpool::Spilled { writer, path, len },
-                    None => ClosedSpool::Broken("recording spool already finalized"),
-                }
-            }
-        }
-    }
-
-    fn content_digest_hex(&self) -> String {
-        format!(
-            "sha256:{}",
-            chain::hex_lower(&self.digest.clone().finalize())
-        )
-    }
-
-    fn len(&self) -> u64 {
-        self.len
-    }
-}
-
-impl Drop for CipherSpool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn random_hex() -> String {
-    let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("the OS CSPRNG is available");
-    chain::hex_lower(&b)
+    });
 }
 
 #[cfg(test)]
@@ -1034,6 +973,7 @@ mod tests {
     use super::*;
     use p256::elliptic_curve::Generate;
     use p256::pkcs8::EncodePublicKey;
+    use reader::{Authenticity, CpRecord, Keyring, Structure};
 
     fn customer_keypair() -> (Vec<u8>, p256::SecretKey) {
         let secret = p256::SecretKey::generate();
@@ -1041,42 +981,95 @@ mod tests {
         (der.as_bytes().to_vec(), secret)
     }
 
-    fn capture(config: &RecorderConfig, pub_der: &[u8]) -> Capture<u32> {
-        let sealer = RecordingCipher::seal_to_customer(
-            KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
-            pub_der,
+    fn test_writers() -> Arc<SpoolWriters> {
+        SpoolWriters::start(1, 8).unwrap()
+    }
+
+    fn capture_with<K: Eq + std::hash::Hash + Copy>(
+        config: &RecorderConfig,
+        pub_der: &[u8],
+        pool: &Arc<SpoolPool>,
+        identity: &str,
+    ) -> Capture<K> {
+        let pk = slrec2::decode_customer_key(pub_der).unwrap();
+        let (file, path) = spool::create_spool_file(config.spool_dir.clone()).unwrap();
+        let sink = SpoolSink::new(
+            file,
+            path,
+            config.spool_memory_threshold_bytes,
+            test_writers(),
+        );
+        let w = Writer::open(
+            &pk,
+            "rec-1",
+            writer::Params {
+                frame_pt_max: config.frame_plaintext_bytes as u32,
+                budget: config.max_object_bytes,
+            },
+            &HedgeSecret::from_bytes([3; 32]),
+            Randomness::Os,
+            0,
+            sink,
+            pool.admit(identity).unwrap(),
+            false,
         )
         .unwrap();
-        let spool_file = create_spool_file(config.spool_dir.clone()).unwrap();
-        Capture::new(sealer, config, spool_file).unwrap()
+        Capture::new(w, "rec-1", "sess-1")
     }
 
-    async fn object_bytes(source: ClosedSpool) -> Vec<u8> {
-        match source.resolve().await.unwrap() {
-            upload::UploadSource::Mem(b) => b.to_vec(),
-            upload::UploadSource::File { path, .. } => std::fs::read(path).unwrap(),
-        }
+    fn test_pool() -> Arc<SpoolPool> {
+        SpoolPool::new(SpoolCaps {
+            aggregate: 1 << 34,
+            per_identity: 1 << 33,
+            guaranteed: 1 << 20,
+        })
     }
 
-    fn recompute_chain(plaintext: &[u8]) -> String {
-        let mut c = HashChain::new();
-        let mut start = 0;
-        for i in 0..plaintext.len() {
-            if plaintext[i] == b'\n' {
-                c.extend(&plaintext[start..=i]);
-                start = i + 1;
+    fn capture(config: &RecorderConfig, pub_der: &[u8]) -> Capture<u32> {
+        capture_with(config, pub_der, &test_pool(), "alice")
+    }
+
+    struct Read {
+        outcome: reader::Outcome,
+        object: Vec<u8>,
+        audits: Vec<FileTransferAudit>,
+    }
+
+    fn finish(cap: &mut Capture<u32>, secret: &p256::SecretKey) -> Read {
+        let prepared = cap.finalize_object();
+        let (finished, _sink, _res) = prepared.writer.unwrap().finish();
+        let Finished::Object(o) = finished else {
+            panic!("no object")
+        };
+        let mut object = o.body.to_vec().unwrap();
+        object.extend_from_slice(&o.fin);
+        let record = CpRecord {
+            id: "rec-1".into(),
+            status: if o.status == STATUS_COMPLETE {
+                "finalized"
+            } else {
+                "truncated"
             }
+            .into(),
+            size_bytes: Some(o.byte_len()),
+            content_digest: slrec2::format_sha256(&o.content_digest),
+            hash_chain_head: slrec2::format_sha256(&o.chain_head),
+            kid: String::new(),
+            container_format: Some("slrec2".into()),
+        };
+        let mut ring = Keyring::new();
+        ring.insert(secret.clone());
+        Read {
+            outcome: reader::read(&object, &ring, Some(&record)),
+            object,
+            audits: prepared.audits,
         }
-        if start < plaintext.len() {
-            c.extend(&plaintext[start..]);
-        }
-        c.head_hex()
     }
 
-    fn parse_asciicast(plaintext: &[u8]) -> (String, Vec<(String, String)>) {
+    fn parse_asciicast(plaintext: &[u8]) -> (serde_json::Value, Vec<(String, String)>) {
         let text = String::from_utf8(plaintext.to_vec()).unwrap();
         let mut lines = text.lines();
-        let header = lines.next().unwrap().to_string();
+        let header = serde_json::from_str(lines.next().unwrap()).unwrap();
         let events = lines
             .map(|l| {
                 let v: serde_json::Value = serde_json::from_str(l).unwrap();
@@ -1090,45 +1083,34 @@ mod tests {
         (header, events)
     }
 
-    #[tokio::test]
-    async fn terminal_round_trips_through_seal_and_chain() {
+    fn terminal() -> RecChannelKind {
+        RecChannelKind::Terminal {
+            command: None,
+            scp: None,
+            cols: 0,
+            rows: 0,
+        }
+    }
+
+    #[test]
+    fn terminal_round_trips_through_seal_and_chain() {
         let (pub_der, secret) = customer_keypair();
-        let config = RecorderConfig::default();
-        let mut cap = capture(&config, &pub_der);
-
-        cap.open_channel(
-            1,
-            RecChannelKind::Terminal {
-                command: None,
-                scp: None,
-                cols: 0,
-                rows: 0,
-            },
-        )
-        .unwrap();
-        cap.resize(1, 132, 43).unwrap();
-        cap.tap(1, TapDirection::Input, None, b"echo hi\r").unwrap();
-        cap.tap(1, TapDirection::Output, None, b"hi\r\n").unwrap();
-        cap.tap(1, TapDirection::Output, None, b"user@node:~$ ")
-            .unwrap();
+        let mut cap = capture(&RecorderConfig::default(), &pub_der);
+        cap.open_channel(1, terminal());
+        cap.resize(1, 132, 43);
+        cap.tap(1, TapDirection::Input, None, b"echo hi\r");
+        cap.tap(1, TapDirection::Output, None, b"hi\r\n");
+        cap.tap(1, TapDirection::Output, None, b"user@node:~$ ");
         cap.close_channel(1);
-        let head_before = cap.chain.head_hex();
 
-        let fin = cap.finalize_object();
-        let chain_head = fin.chain_head.clone();
-        let content_digest = fin.content_digest.clone();
-        let byte_len = fin.byte_len;
-        let object = object_bytes(fin.source).await;
-        assert_eq!(chain_head, head_before);
-        assert_eq!(byte_len as usize, object.len());
-        assert_eq!(content_digest, chain::sha256_hex(&object));
-
-        let header = seal::parse_header(&object).unwrap();
-        let key = seal::unseal_data_key(&header, &secret).unwrap();
-        let plaintext = seal::decrypt_frames(&object, &header, &key).unwrap();
-        assert_eq!(recompute_chain(&plaintext), chain_head);
-        let (hdr, events) = parse_asciicast(&plaintext);
-        assert!(hdr.contains("\"version\":2"));
+        let r = finish(&mut cap, &secret);
+        assert_eq!(r.outcome.structure, Structure::Complete);
+        assert_eq!(r.outcome.authenticity, Authenticity::Anchored);
+        assert_eq!(&r.object[..6], b"SLREC2");
+        let (hdr, events) = parse_asciicast(&r.outcome.payload);
+        assert_eq!(hdr["version"], 2);
+        assert_eq!(hdr["sessionlayer"]["recording_id"], "rec-1");
+        assert_eq!(hdr["sessionlayer"]["session_id"], "sess-1");
 
         let out: String = events
             .iter()
@@ -1148,11 +1130,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn scp_classified_exec_still_records_asciicast() {
+    #[test]
+    fn scp_classified_exec_still_records_asciicast() {
         let (pub_der, secret) = customer_keypair();
-        let config = RecorderConfig::default();
-        let mut cap = capture(&config, &pub_der);
+        let mut cap = capture(&RecorderConfig::default(), &pub_der);
         cap.open_channel(
             1,
             RecChannelKind::Terminal {
@@ -1164,16 +1145,12 @@ mod tests {
                 cols: 0,
                 rows: 0,
             },
-        )
-        .unwrap();
-        cap.tap(1, TapDirection::Output, None, b"pwned\n").unwrap();
+        );
+        cap.tap(1, TapDirection::Output, None, b"pwned\n");
         cap.close_channel(1);
 
-        let object = object_bytes(cap.finalize_object().source).await;
-        let header = seal::parse_header(&object).unwrap();
-        let key = seal::unseal_data_key(&header, &secret).unwrap();
-        let plaintext = seal::decrypt_frames(&object, &header, &key).unwrap();
-        let (_h, events) = parse_asciicast(&plaintext);
+        let r = finish(&mut cap, &secret);
+        let (_h, events) = parse_asciicast(&r.outcome.payload);
         let out: String = events
             .iter()
             .filter(|(c, _)| c == "o")
@@ -1194,12 +1171,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn tunnel_channel_records_metadata_only() {
+    #[test]
+    fn tunnel_channel_records_metadata_only() {
         let (pub_der, secret) = customer_keypair();
-        let config = RecorderConfig::default();
-        let mut cap = capture(&config, &pub_der);
-
+        let mut cap = capture(&RecorderConfig::default(), &pub_der);
         let counters = TunnelCounters::default();
         cap.open_channel(
             7,
@@ -1208,22 +1183,15 @@ mod tests {
                 target: "db.internal:5432".to_string(),
                 counters: counters.clone(),
             },
-        )
-        .unwrap();
+        );
         counters.bytes_in.store(4096, Ordering::Relaxed);
         counters.bytes_out.store(8192, Ordering::Relaxed);
-        cap.tap(7, TapDirection::Input, None, b"\x00\x01\x02 binary payload")
-            .unwrap();
-        cap.tap(7, TapDirection::Output, None, b"more opaque bytes")
-            .unwrap();
+        cap.tap(7, TapDirection::Input, None, b"\x00\x01\x02 binary payload");
+        cap.tap(7, TapDirection::Output, None, b"more opaque bytes");
         cap.close_channel(7);
 
-        let object = object_bytes(cap.finalize_object().source).await;
-        let header = seal::parse_header(&object).unwrap();
-        let key = seal::unseal_data_key(&header, &secret).unwrap();
-        let plaintext = seal::decrypt_frames(&object, &header, &key).unwrap();
-        let text = String::from_utf8(plaintext).unwrap();
-
+        let r = finish(&mut cap, &secret);
+        let text = String::from_utf8(r.outcome.payload.to_vec()).unwrap();
         assert!(
             !text.contains("binary payload") && !text.contains("opaque bytes"),
             "forwarded bytes MUST NOT be captured"
@@ -1240,85 +1208,53 @@ mod tests {
 
     #[test]
     fn altering_a_record_changes_the_chain_head() {
-        let (pub_der, _s) = customer_keypair();
-        let config = RecorderConfig::default();
-
-        let mut a = capture(&config, &pub_der);
-        a.open_channel(
-            1,
-            RecChannelKind::Terminal {
-                command: None,
-                scp: None,
-                cols: 0,
-                rows: 0,
-            },
-        )
-        .unwrap();
-        a.tap(1, TapDirection::Output, None, b"secret output")
-            .unwrap();
-        let head_a = a.finalize_object().chain_head;
-
-        let mut b = capture(&config, &pub_der);
-        b.open_channel(
-            1,
-            RecChannelKind::Terminal {
-                command: None,
-                scp: None,
-                cols: 0,
-                rows: 0,
-            },
-        )
-        .unwrap();
-        b.tap(1, TapDirection::Output, None, b"secret 0utput")
-            .unwrap();
-        let head_b = b.finalize_object().chain_head;
-
-        assert_ne!(head_a, head_b, "a changed record must change the head");
-    }
-
-    #[tokio::test]
-    async fn sftp_channel_produces_file_transfer_audit_only() {
         let (pub_der, secret) = customer_keypair();
         let config = RecorderConfig::default();
-        let mut cap = capture(&config, &pub_der);
-        cap.open_channel(2, RecChannelKind::Sftp).unwrap();
+        let head = |data: &[u8]| {
+            let mut c = capture(&config, &pub_der);
+            c.open_channel(1, terminal());
+            c.tap(1, TapDirection::Output, None, data);
+            finish(&mut c, &secret).outcome.chain_head
+        };
+        assert_ne!(
+            head(b"secret output"),
+            head(b"secret 0utput"),
+            "a changed record must change the head"
+        );
+    }
+
+    #[test]
+    fn sftp_channel_produces_file_transfer_audit_only() {
+        let (pub_der, secret) = customer_keypair();
+        let mut cap = capture(&RecorderConfig::default(), &pub_der);
+        cap.open_channel(2, RecChannelKind::Sftp);
 
         let content = b"payload-bytes";
         // OPEN(id1,"f") → HANDLE("h") → WRITE(content) → CLOSE.
         let mut open = 1u32.to_be_bytes().to_vec();
         open.extend_from_slice(&sftp_string(b"f"));
         open.extend_from_slice(&0u32.to_be_bytes());
-        cap.tap(2, TapDirection::Input, None, &sftp_packet(3, &open))
-            .unwrap();
+        cap.tap(2, TapDirection::Input, None, &sftp_packet(3, &open));
         let mut handle = 1u32.to_be_bytes().to_vec();
         handle.extend_from_slice(&sftp_string(b"h"));
-        cap.tap(2, TapDirection::Output, None, &sftp_packet(102, &handle))
-            .unwrap();
+        cap.tap(2, TapDirection::Output, None, &sftp_packet(102, &handle));
         let mut write = 2u32.to_be_bytes().to_vec();
         write.extend_from_slice(&sftp_string(b"h"));
         write.extend_from_slice(&0u64.to_be_bytes());
         write.extend_from_slice(&sftp_string(content));
-        cap.tap(2, TapDirection::Input, None, &sftp_packet(6, &write))
-            .unwrap();
+        cap.tap(2, TapDirection::Input, None, &sftp_packet(6, &write));
         let mut close = 3u32.to_be_bytes().to_vec();
         close.extend_from_slice(&sftp_string(b"h"));
-        cap.tap(2, TapDirection::Input, None, &sftp_packet(4, &close))
-            .unwrap();
+        cap.tap(2, TapDirection::Input, None, &sftp_packet(4, &close));
         cap.close_channel(2);
 
-        let fin = cap.finalize_object();
-        let chain_head = fin.chain_head.clone();
-        assert_eq!(fin.audits.len(), 1);
-        assert_eq!(fin.audits[0].direction, "upload");
-        assert_eq!(fin.audits[0].size, content.len() as i64);
-        assert_eq!(fin.audits[0].sha256, chain::sha256_hex(content));
-
-        let object = object_bytes(fin.source).await;
-        let header = seal::parse_header(&object).unwrap();
-        let key = seal::unseal_data_key(&header, &secret).unwrap();
-        let plaintext = seal::decrypt_frames(&object, &header, &key).unwrap();
-        assert_eq!(recompute_chain(&plaintext), chain_head);
-        let (_hdr, events) = parse_asciicast(&plaintext);
+        let r = finish(&mut cap, &secret);
+        assert_eq!(r.audits.len(), 1);
+        assert_eq!(r.audits[0].direction, "upload");
+        assert_eq!(r.audits[0].size, content.len() as i64);
+        assert_eq!(r.audits[0].sha256, chain::sha256_hex(content));
+        assert_eq!(r.outcome.authenticity, Authenticity::Anchored);
+        let (_hdr, events) = parse_asciicast(&r.outcome.payload);
         assert_eq!(events.len(), 1, "one file-transfer marker, no terminal I/O");
         assert_eq!(events[0].0, "m");
         assert!(events[0].1.contains("upload"), "marker carries the audit");
@@ -1326,15 +1262,17 @@ mod tests {
 
     #[test]
     fn an_unusable_spool_dir_fails_before_the_session_starts() {
-        let err = match create_spool_file(Some(PathBuf::from("/nonexistent/sessionlayer-spill"))) {
+        let err = match spool::create_spool_file(Some(std::path::PathBuf::from(
+            "/nonexistent/sessionlayer-spill",
+        ))) {
             Ok(_) => panic!("an unwritable spool dir must refuse setup"),
             Err(e) => e,
         };
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
-    #[tokio::test]
-    async fn spilling_opens_no_file_because_the_byte_path_may_not_block() {
+    #[test]
+    fn spilling_opens_no_file_because_the_byte_path_may_not_block() {
         let (pub_der, secret) = customer_keypair();
         let base = tempfile::tempdir().unwrap();
         let dir = base.path().join("spool");
@@ -1353,37 +1291,19 @@ mod tests {
             "no file can be created at the spool path now"
         );
 
-        cap.open_channel(
-            1,
-            RecChannelKind::Terminal {
-                command: None,
-                scp: None,
-                cols: 0,
-                rows: 0,
-            },
-        )
-        .unwrap();
+        cap.open_channel(1, terminal());
         let payload = vec![b'x'; 200_000];
-        cap.tap(1, TapDirection::Output, None, &payload)
-            .expect("spilling must not need to open a file");
-
-        let fin = cap.finalize_object();
+        cap.tap(1, TapDirection::Output, None, &payload);
+        assert!(!cap.stopped(), "spilling must not need to open a file");
         assert!(
-            matches!(fin.source, ClosedSpool::Spilled { .. }),
+            cap.writer.as_ref().unwrap().sink().is_spilled(),
             "the payload must have crossed the threshold"
         );
-        fin.source.resolve().await.expect("writer drained cleanly");
 
-        let entries: Vec<_> = std::fs::read_dir(&moved).unwrap().flatten().collect();
-        assert_eq!(entries.len(), 1, "exactly one spool object");
-        let object = std::fs::read(entries[0].path()).unwrap();
-        assert_eq!(object.len() as i64, fin.byte_len);
-        assert_eq!(fin.content_digest, chain::sha256_hex(&object));
-        let header = seal::parse_header(&object).unwrap();
-        let key = seal::unseal_data_key(&header, &secret).unwrap();
-        let plaintext = seal::decrypt_frames(&object, &header, &key).unwrap();
-        assert_eq!(recompute_chain(&plaintext), fin.chain_head);
-        let (_, events) = parse_asciicast(&plaintext);
+        let r = finish(&mut cap, &secret);
+        assert_eq!(r.outcome.structure, Structure::Complete);
+        assert_eq!(r.outcome.authenticity, Authenticity::Anchored);
+        let (_, events) = parse_asciicast(&r.outcome.payload);
         let recorded: String = events
             .iter()
             .filter(|(code, _)| code == "o")
@@ -1396,43 +1316,41 @@ mod tests {
         );
     }
 
-    /// Draining the spool writer blocks until the object is flushed, so it must not
-    /// happen on a runtime worker. The writer here exits only once an async task has
-    /// run: if the join held the thread, that task could never be polled and this
-    /// deadlocks rather than merely being slow.
     #[test]
-    fn draining_the_spool_writer_leaves_the_runtime_free() {
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let writer = std::thread::spawn(move || {
-            let _ = release_rx.recv();
-            Ok(())
+    fn one_identity_at_its_spool_cap_truncates_its_own_recording_only() {
+        let (pub_der, secret) = customer_keypair();
+        let pool = SpoolPool::new(SpoolCaps {
+            aggregate: 8 << 20,
+            per_identity: 2 << 20,
+            guaranteed: 1 << 20,
         });
-        let closed = ClosedSpool::Spilled {
-            writer,
-            path: PathBuf::from("/nonexistent/never-read"),
-            len: 0,
-        };
-
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let resolved = rt.block_on(async move {
-                tokio::spawn(async move {
-                    let _ = release_tx.send(());
-                });
-                closed.resolve().await
-            });
-            let _ = done_tx.send(resolved.is_ok());
-        });
-
+        let config = RecorderConfig::default();
+        let mut hog = capture_with(&config, &pub_der, &pool, "mallory");
+        hog.open_channel(1, terminal());
+        for _ in 0..40 {
+            hog.tap(1, TapDirection::Output, None, &[b'y'; 64 * 1024]);
+        }
         assert_eq!(
-            done_rx.recv_timeout(Duration::from_secs(30)),
-            Ok(true),
-            "the spool join must run off the runtime worker"
+            hog.take_new_stop(),
+            Some(StopCause::Spool(GrantRefusal::IdentityCap))
         );
+        let mut victim = capture_with(&config, &pub_der, &pool, "alice");
+        victim.open_channel(1, terminal());
+        for _ in 0..20 {
+            victim.tap(1, TapDirection::Output, None, &[b'v'; 64 * 1024]);
+        }
+        assert_eq!(
+            victim.take_new_stop(),
+            None,
+            "alice is not limited by mallory"
+        );
+
+        let h = finish(&mut hog, &secret);
+        assert_eq!(h.outcome.structure, Structure::Truncated);
+        assert_eq!(h.outcome.authenticity, Authenticity::Anchored);
+        assert!(h.object.len() as u64 <= 2 << 20);
+        let v = finish(&mut victim, &secret);
+        assert_eq!(v.outcome.structure, Structure::Complete);
     }
 
     #[test]
@@ -1449,19 +1367,36 @@ mod tests {
         );
     }
 
+    /// A limit the user can reach at will ends the session even in non-strict mode
+    /// (spec 9.7); otherwise output could switch recording off.
+    #[test]
+    fn self_inflicted_limits_end_the_session_in_either_mode() {
+        for strict in [true, false] {
+            for cause in [
+                StopCause::Budget,
+                StopCause::Spool(GrantRefusal::IdentityCap),
+            ] {
+                let r = recorder_for_test(strict);
+                r.on_stop(cause);
+                assert!(r.is_torn_down(), "{cause:?} strict={strict}");
+            }
+            let r = recorder_for_test(strict);
+            r.on_stop(StopCause::Spool(GrantRefusal::AggregateCap));
+            assert_eq!(
+                r.is_torn_down(),
+                strict,
+                "the aggregate cap follows the strict policy"
+            );
+        }
+    }
+
     fn recorder_for_test(strict: bool) -> Recorder {
         let (pub_der, _s) = customer_keypair();
         let config = RecorderConfig {
             strict,
             ..RecorderConfig::default()
         };
-        let sealer = RecordingCipher::seal_to_customer(
-            KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
-            &pub_der,
-        )
-        .unwrap();
-        let spool_file = create_spool_file(config.spool_dir.clone()).unwrap();
-        let cap = Capture::new(sealer, &config, spool_file).unwrap();
+        let cap: Capture<ChannelId> = capture_with(&config, &pub_der, &test_pool(), "alice");
         Recorder {
             cap: Mutex::new(cap),
             strict,
@@ -1565,6 +1500,34 @@ mod tests {
             ..RecorderConfig::default()
         })
         .expect("a plain-http development store needs no CA");
+    }
+
+    #[test]
+    fn spool_limits_out_of_bounds_fail_the_start() {
+        let bad = RecorderConfig {
+            require_https: false,
+            spool_identity_cap_bytes: 9 << 30,
+            ..RecorderConfig::default()
+        };
+        let err = factory(bad).err().expect("P > S/2 must refuse to start");
+        assert!(
+            err.to_string().contains("spool_identity_cap_bytes"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_start_sweeps_spool_files_a_previous_process_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, left) = spool::create_spool_file(Some(dir.path().to_path_buf())).unwrap();
+        drop(f);
+        factory(RecorderConfig {
+            require_https: false,
+            spool_dir: Some(dir.path().to_path_buf()),
+            ..RecorderConfig::default()
+        })
+        .unwrap();
+        assert!(!left.exists());
     }
 
     #[test]

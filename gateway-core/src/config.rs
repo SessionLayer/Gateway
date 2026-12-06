@@ -53,6 +53,12 @@ pub enum ConfigError {
         "cannot derive the Control Plane server name from {endpoint:?}; set bootstrap.server_name"
     )]
     CpServerName { endpoint: String },
+    #[error("invalid ssh.recorder in {path}: {source}")]
+    Recorder {
+        path: String,
+        #[source]
+        source: RecorderConfigError,
+    },
 }
 
 impl GatewayConfig {
@@ -71,10 +77,18 @@ impl GatewayConfig {
             path: path.display().to_string(),
             source,
         })?;
-        serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
+        let cfg: Self = serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
             path: path.display().to_string(),
             source,
-        })
+        })?;
+        cfg.ssh
+            .recorder
+            .validate()
+            .map_err(|source| ConfigError::Recorder {
+                path: path.display().to_string(),
+                source,
+            })?;
+        Ok(cfg)
     }
 
     /// The name the Control Plane's mTLS certificate is verified against: `bootstrap.server_name`
@@ -349,13 +363,79 @@ pub struct RecorderConfig {
     pub strict: bool,
     pub spool_dir: Option<PathBuf>,
     pub spool_memory_threshold_bytes: usize,
+    /// The per-recording object budget `B` (SLREC2 spec 9.1).
     pub max_object_bytes: u64,
+    /// `frame_pt_max`: the largest plaintext one sealed frame carries.
     pub frame_plaintext_bytes: usize,
+    /// `S`: the bytes all spooled recordings together may occupy (spec 9.7).
+    pub spool_capacity_bytes: u64,
+    /// `P`: the bytes the live recordings of one identity may occupy. At most `S / 2`.
+    pub spool_identity_cap_bytes: u64,
+    /// `G_min`: the share every recording reserves when its session is admitted.
+    pub spool_guaranteed_bytes: u64,
+    /// Buffered output is sealed at most this often while a session produces it, so a
+    /// crash loses at most one interval. 0 seals only full frames.
+    pub flush_interval_ms: u64,
     pub upload_timeout_secs: u64,
     pub upload_max_attempts: u32,
     pub require_https: bool,
     pub upload_ca_pem_path: Option<PathBuf>,
     pub finalize_max_attempts: u32,
+}
+
+/// An `ssh.recorder` value outside the bounds of SLREC2 spec 9.8.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RecorderConfigError {
+    #[error("frame_plaintext_bytes must be within [4096, 1048576], got {0}")]
+    FramePlaintextBytes(usize),
+    #[error("max_object_bytes must be within [231, 2^38], got {0}")]
+    MaxObjectBytes(u64),
+    #[error("spool_guaranteed_bytes must be at least 231 (a header and a FINAL frame), got {0}")]
+    GuaranteedBytes(u64),
+    #[error("spool_capacity_bytes ({capacity}) must be at least twice spool_guaranteed_bytes ({guaranteed})")]
+    Capacity { capacity: u64, guaranteed: u64 },
+    #[error("spool_identity_cap_bytes ({cap}) must be at least spool_guaranteed_bytes ({guaranteed}) and at most half of spool_capacity_bytes ({capacity})")]
+    IdentityCap {
+        cap: u64,
+        guaranteed: u64,
+        capacity: u64,
+    },
+}
+
+impl RecorderConfig {
+    /// The configuration bounds of SLREC2 spec 9.8, checked when the configuration is
+    /// loaded rather than at the first recording.
+    pub fn validate(&self) -> Result<(), RecorderConfigError> {
+        const MIN_OBJECT_LEN: u64 = 231;
+        if !(4096..=1 << 20).contains(&self.frame_plaintext_bytes) {
+            return Err(RecorderConfigError::FramePlaintextBytes(
+                self.frame_plaintext_bytes,
+            ));
+        }
+        if !(MIN_OBJECT_LEN..=1 << 38).contains(&self.max_object_bytes) {
+            return Err(RecorderConfigError::MaxObjectBytes(self.max_object_bytes));
+        }
+        let g = self.spool_guaranteed_bytes;
+        if g < MIN_OBJECT_LEN {
+            return Err(RecorderConfigError::GuaranteedBytes(g));
+        }
+        if self.spool_capacity_bytes < g.saturating_mul(2) {
+            return Err(RecorderConfigError::Capacity {
+                capacity: self.spool_capacity_bytes,
+                guaranteed: g,
+            });
+        }
+        if self.spool_identity_cap_bytes < g
+            || self.spool_identity_cap_bytes > self.spool_capacity_bytes / 2
+        {
+            return Err(RecorderConfigError::IdentityCap {
+                cap: self.spool_identity_cap_bytes,
+                guaranteed: g,
+                capacity: self.spool_capacity_bytes,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for RecorderConfig {
@@ -366,6 +446,11 @@ impl Default for RecorderConfig {
             spool_memory_threshold_bytes: 8 * 1024 * 1024,
             max_object_bytes: 4 * 1024 * 1024 * 1024,
             frame_plaintext_bytes: 16 * 1024,
+            // P = B, so one session can use its whole budget, and S = 4P (spec 9.7).
+            spool_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            spool_identity_cap_bytes: 4 * 1024 * 1024 * 1024,
+            spool_guaranteed_bytes: 1024 * 1024,
+            flush_interval_ms: 1000,
             upload_timeout_secs: 30,
             upload_max_attempts: 4,
             require_https: true,
@@ -983,6 +1068,68 @@ mod tests {
                 "unknown HA key must be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn recorder_defaults_are_within_the_slrec2_bounds() {
+        RecorderConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn recorder_bounds_are_enforced() {
+        let with = |f: fn(&mut RecorderConfig)| {
+            let mut c = RecorderConfig::default();
+            f(&mut c);
+            c.validate()
+        };
+        assert_eq!(
+            with(|c| c.frame_plaintext_bytes = (1 << 20) + 1),
+            Err(RecorderConfigError::FramePlaintextBytes((1 << 20) + 1))
+        );
+        assert_eq!(
+            with(|c| c.frame_plaintext_bytes = 4095),
+            Err(RecorderConfigError::FramePlaintextBytes(4095))
+        );
+        assert!(with(|c| c.frame_plaintext_bytes = 1 << 20).is_ok());
+        assert_eq!(
+            with(|c| c.max_object_bytes = 230),
+            Err(RecorderConfigError::MaxObjectBytes(230))
+        );
+        assert!(matches!(
+            with(|c| c.max_object_bytes = (1 << 38) + 1),
+            Err(RecorderConfigError::MaxObjectBytes(_))
+        ));
+        assert!(matches!(
+            with(|c| c.spool_guaranteed_bytes = 230),
+            Err(RecorderConfigError::GuaranteedBytes(230))
+        ));
+        assert!(matches!(
+            with(|c| c.spool_capacity_bytes = c.spool_guaranteed_bytes),
+            Err(RecorderConfigError::Capacity { .. })
+        ));
+        assert!(matches!(
+            with(|c| c.spool_identity_cap_bytes = c.spool_capacity_bytes / 2 + 1),
+            Err(RecorderConfigError::IdentityCap { .. })
+        ));
+        assert!(matches!(
+            with(|c| c.spool_identity_cap_bytes = c.spool_guaranteed_bytes - 1),
+            Err(RecorderConfigError::IdentityCap { .. })
+        ));
+    }
+
+    #[test]
+    fn out_of_bounds_recorder_limits_fail_the_load() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("sl-gw-cfg-rec-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"ssh":{"recorder":{"frame_plaintext_bytes":1048577}}}"#,
+        )
+        .unwrap();
+        let err = GatewayConfig::load_from_path(&path).unwrap_err();
+        std::fs::remove_file(&path).ok();
+        assert!(matches!(err, ConfigError::Recorder { .. }), "{err}");
+        assert!(err.to_string().contains("frame_plaintext_bytes"), "{err}");
     }
 
     #[test]

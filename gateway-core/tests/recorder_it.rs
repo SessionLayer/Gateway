@@ -8,7 +8,8 @@ use gateway_core::config::{
 };
 use gateway_core::pb::{Capability, KeySealAlgorithm, RecordingStatus};
 use gateway_core::ssh;
-use gateway_core::ssh::recorder::{chain, seal};
+use gateway_core::ssh::recorder::chain;
+use gateway_core::ssh::recorder::reader::{self, Authenticity, Structure};
 use getrandom::SysRng;
 use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
@@ -101,6 +102,32 @@ fn customer_keypair() -> (Vec<u8>, p256::SecretKey) {
     let secret = p256::SecretKey::generate();
     let der = secret.public_key().to_public_key_der().unwrap();
     (der.as_bytes().to_vec(), secret)
+}
+
+/// Reads an uploaded recording with the Gateway's SLREC2 reader, anchored to what the
+/// Gateway reported at FinalizeRecording.
+fn read_recording(
+    object: &[u8],
+    secret: &p256::SecretKey,
+    fin: &gateway_core::pb::FinalizeRecordingRequest,
+) -> reader::Outcome {
+    let status = match RecordingStatus::try_from(fin.status) {
+        Ok(RecordingStatus::Finalized) => "finalized",
+        Ok(RecordingStatus::Truncated) => "truncated",
+        _ => "failed",
+    };
+    let record = reader::CpRecord {
+        id: fin.recording_id.clone(),
+        status: status.into(),
+        size_bytes: u64::try_from(fin.byte_len).ok(),
+        content_digest: fin.content_digest.clone(),
+        hash_chain_head: fin.hash_chain_head.clone(),
+        kid: String::new(),
+        container_format: Some("slrec2".into()),
+    };
+    let mut ring = reader::Keyring::new();
+    ring.insert(secret.clone());
+    reader::read(object, &ring, Some(&record))
 }
 
 async fn start_node(
@@ -308,19 +335,35 @@ async fn terminal_session_is_recorded_encrypted_and_worm_locked() -> anyhow::Res
         "finalize content_digest is over the uploaded ciphertext"
     );
 
-    let header = seal::parse_header(&object).unwrap();
+    assert_eq!(&object[..6], b"SLREC2");
     let (_other_pub, other_secret) = customer_keypair();
+    let foreign = read_recording(&object, &other_secret, &fin);
     assert!(
-        seal::unseal_data_key(&header, &other_secret).is_err(),
+        matches!(
+            foreign.structure,
+            Structure::Invalid {
+                code: reader::ErrorCode::UnknownKey,
+                ..
+            }
+        ) && foreign.payload.is_empty(),
         "the recording must NOT be decryptable without the customer private key"
     );
 
-    let key = seal::unseal_data_key(&header, &cust_secret).unwrap();
-    let plaintext = seal::decrypt_frames(&object, &header, &key).unwrap();
-    let text = String::from_utf8_lossy(&plaintext);
+    let read = read_recording(&object, &cust_secret, &fin);
+    assert_eq!(read.structure, Structure::Complete);
+    assert_eq!(
+        read.authenticity,
+        Authenticity::Anchored,
+        "the object authenticates against what FinalizeRecording reported"
+    );
+    let text = String::from_utf8_lossy(&read.payload);
     assert!(
         text.contains("\"version\":2"),
         "asciicast v2 header present"
+    );
+    assert!(
+        text.contains(&format!("\"recording_id\":\"{}\"", fin.recording_id)),
+        "the payload header carries the recording ID"
     );
     assert!(
         text.contains("IT_WORKS_RECORDED"),
@@ -677,13 +720,284 @@ async fn spilled_recording_streams_from_temp_file() -> anyhow::Result<()> {
         "streamed len matches finalize"
     );
     assert_eq!(chain::sha256_hex(&object), fin.content_digest);
-    let header = seal::parse_header(&object).unwrap();
-    let key = seal::unseal_data_key(&header, &cust_secret).unwrap();
-    let plaintext = seal::decrypt_frames(&object, &header, &key).unwrap();
-    assert!(String::from_utf8_lossy(&plaintext).contains("SPILLED_OK"));
+    let read = read_recording(&object, &cust_secret, &fin);
+    assert_eq!(read.structure, Structure::Complete);
+    assert_eq!(read.authenticity, Authenticity::Anchored);
+    assert!(String::from_utf8_lossy(&read.payload).contains("SPILLED_OK"));
 
     drop(node);
     drop(store);
+    Ok(())
+}
+
+/// Sets up a node and a store, grants `identities` (one pin each), and returns what a
+/// recorder test needs.
+struct SpoolRig {
+    cp: MockCp,
+    s3: S3Target,
+    secret: p256::SecretKey,
+    pins: Vec<KeyMat>,
+    _node: ContainerAsync<GenericImage>,
+    _store: ContainerAsync<GenericImage>,
+}
+
+async fn spool_rig(identities: &[&str]) -> anyhow::Result<SpoolRig> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let (store, s3) = start_seaweedfs().await?;
+    cp.set_s3_target(s3.clone());
+    let (cust_pub_der, secret) = customer_keypair();
+    cp.set_customer_key(
+        "ck",
+        cust_pub_der,
+        KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
+    );
+    let mut pins = Vec::new();
+    for who in identities {
+        let pin = gen_key(Algorithm::Ed25519);
+        cp.register_pin(&pin.fingerprint, who, &["deploy"]);
+        cp.allow(who, NODE_ID, "deploy");
+        pins.push(pin);
+    }
+    let host_key = gen_key(Algorithm::Ed25519);
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    wire_node(&cp, &host_key, node_port);
+    Ok(SpoolRig {
+        cp,
+        s3,
+        secret,
+        pins,
+        _node: node,
+        _store: store,
+    })
+}
+
+async fn await_finalized_n(
+    cp: &MockCp,
+    n: usize,
+) -> Vec<gateway_core::pb::FinalizeRecordingRequest> {
+    for _ in 0..120 {
+        let fins = cp.finalized_recordings();
+        if fins.len() >= n {
+            return fins;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("fewer than {n} recordings were finalized");
+}
+
+async fn uploaded(
+    s3: &S3Target,
+    cp: &MockCp,
+    fin: &gateway_core::pb::FinalizeRecordingRequest,
+) -> Vec<u8> {
+    let keys = cp.recorded_object_keys();
+    for k in &keys {
+        let (status, object) = get_object(s3, k).await.unwrap();
+        if status == 200 && chain::sha256_hex(&object) == fin.content_digest {
+            return object;
+        }
+    }
+    panic!(
+        "no uploaded object has the finalized digest {}",
+        fin.content_digest
+    );
+}
+
+/// A spool write that fails mid-session no longer costs the whole recording: the writer
+/// restores the spool to the last confirmed frame and seals a TRUNCATED final frame, so
+/// the upload authenticates against FinalizeRecording and covers a prefix.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn a_spool_write_failure_uploads_an_authenticated_truncated_prefix() -> anyhow::Result<()> {
+    let rig = spool_rig(&["alice"]).await?;
+    let spool = tempfile::tempdir()?;
+    // Write 1 is the header, written when the spool spills at once; write 4 is the
+    // third DATA frame: it writes half its bytes and fails.
+    ssh::recorder::spool::fault::arm(spool.path(), 4, ssh::recorder::spool::fault::Mode::Partial);
+    let recorder = RecorderConfig {
+        strict: false,
+        spool_dir: Some(spool.path().to_path_buf()),
+        spool_memory_threshold_bytes: 0,
+        frame_plaintext_bytes: 4096,
+        ..RecorderConfig::default()
+    };
+    let (gw_port, _sd) = start_gateway(&rig.cp, Arc::new(gw_config(recorder))).await;
+    let client = client_container(&rig.pins[0]).await;
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        ssh_cmd(
+            gw_port,
+            &[],
+            "deploy%node-e2e",
+            "seq 1 20000; echo SEQ_DONE",
+        ),
+    )
+    .await;
+    assert_eq!(
+        code,
+        Some(0),
+        "non-strict: the session runs on; stderr={stderr}"
+    );
+    assert!(stdout.contains("SEQ_DONE"));
+
+    let fin = await_finalized(&rig.cp).await;
+    assert_eq!(fin.status, RecordingStatus::Truncated as i32);
+    let object = uploaded(&rig.s3, &rig.cp, &fin).await;
+    let read = read_recording(&object, &rig.secret, &fin);
+    assert_eq!(read.structure, Structure::Truncated);
+    assert_eq!(read.authenticity, Authenticity::Anchored);
+    assert_eq!(
+        read.data_frames, 2,
+        "the frames confirmed before the failure, and no more"
+    );
+    let text = String::from_utf8_lossy(&read.payload);
+    assert!(
+        text.contains("seq 1 20000"),
+        "the committed prefix is readable"
+    );
+    // The command line is itself an input event, so look for late output instead.
+    assert!(
+        !text.contains("19999"),
+        "nothing after the failure was recorded"
+    );
+    assert_eq!(
+        std::fs::read_dir(spool.path())?.count(),
+        0,
+        "the spool file is gone once the object is uploaded"
+    );
+    Ok(())
+}
+
+/// A user who reaches their own spool cap can do so at will, so the session ends even in
+/// non-strict mode, and its recording is a TRUNCATED, authenticated prefix.
+#[tokio::test]
+async fn reaching_the_identity_spool_cap_ends_the_session_with_a_truncated_recording(
+) -> anyhow::Result<()> {
+    let rig = spool_rig(&["alice"]).await?;
+    let recorder = RecorderConfig {
+        strict: false,
+        spool_capacity_bytes: 8 << 20,
+        spool_identity_cap_bytes: 2 << 20,
+        spool_guaranteed_bytes: 1 << 20,
+        ..RecorderConfig::default()
+    };
+    let (gw_port, _sd) = start_gateway(&rig.cp, Arc::new(gw_config(recorder))).await;
+    let client = client_container(&rig.pins[0]).await;
+    let (code, stdout, _stderr) = ssh_exec(
+        &client,
+        ssh_cmd(
+            gw_port,
+            &[],
+            "deploy%node-e2e",
+            "seq 1 1000000; echo SEQ_DONE",
+        ),
+    )
+    .await;
+    assert_ne!(code, Some(0), "the session is ended at the cap");
+    assert!(
+        !stdout.contains("SEQ_DONE"),
+        "the session did not run to its end"
+    );
+
+    let fin = await_finalized(&rig.cp).await;
+    assert_eq!(fin.status, RecordingStatus::Truncated as i32);
+    assert!(
+        fin.byte_len <= 2 << 20,
+        "within the identity cap: {}",
+        fin.byte_len
+    );
+    let object = uploaded(&rig.s3, &rig.cp, &fin).await;
+    let read = read_recording(&object, &rig.secret, &fin);
+    assert_eq!(read.structure, Structure::Truncated);
+    assert_eq!(read.authenticity, Authenticity::Anchored);
+    Ok(())
+}
+
+/// One identity holding its whole share of the spool cannot take capacity from another:
+/// its own next session is refused (fail closed, in non-strict mode too), while a
+/// different identity is admitted and recorded in full.
+#[tokio::test]
+async fn one_identity_cannot_exhaust_the_spool_for_another() -> anyhow::Result<()> {
+    let rig = spool_rig(&["alice", "bob"]).await?;
+    let recorder = RecorderConfig {
+        strict: false,
+        spool_capacity_bytes: 4 << 20,
+        spool_identity_cap_bytes: 2 << 20,
+        spool_guaranteed_bytes: 1 << 20,
+        ..RecorderConfig::default()
+    };
+    let (gw_port, _sd) = start_gateway(&rig.cp, Arc::new(gw_config(recorder))).await;
+    let alice = client_container(&rig.pins[0]).await;
+    let bob = client_container(&rig.pins[1]).await;
+
+    // Alice's two live sessions hold her whole cap (2 x G_min) while the rest runs.
+    let held = async {
+        tokio::join!(
+            ssh_exec(
+                &alice,
+                ssh_cmd(gw_port, &[], "deploy%node-e2e", "echo HELD_0; sleep 20")
+            ),
+            ssh_exec(
+                &alice,
+                ssh_cmd(gw_port, &[], "deploy%node-e2e", "echo HELD_1; sleep 20")
+            ),
+        )
+    };
+    let others = async {
+        for _ in 0..60 {
+            if rig.cp.recorded_object_keys().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(
+            rig.cp.recorded_object_keys().len(),
+            2,
+            "both of alice's sessions are recording"
+        );
+
+        let (code, stdout, _) = ssh_exec(
+            &alice,
+            ssh_cmd(gw_port, &[], "deploy%node-e2e", "echo ALICE_THIRD"),
+        )
+        .await;
+        assert_ne!(
+            code,
+            Some(0),
+            "alice's third session is refused, not run unrecorded"
+        );
+        assert!(!stdout.contains("ALICE_THIRD"));
+        assert_eq!(
+            rig.cp.recorded_object_keys().len(),
+            2,
+            "a refused admission begins no recording"
+        );
+
+        let (code, stdout, stderr) = ssh_exec(
+            &bob,
+            ssh_cmd(gw_port, &[], "deploy%node-e2e", "echo BOB_RECORDED"),
+        )
+        .await;
+        assert_eq!(code, Some(0), "bob is admitted; stderr={stderr}");
+        assert!(stdout.contains("BOB_RECORDED"));
+    };
+    let ((h0, h1), ()) = tokio::join!(held, others);
+    for (code, _, stderr) in [h0, h1] {
+        assert_eq!(
+            code,
+            Some(0),
+            "alice's held sessions run to their end; stderr={stderr}"
+        );
+    }
+    let fins = await_finalized_n(&rig.cp, 3).await;
+    for fin in &fins {
+        assert_eq!(fin.status, RecordingStatus::Finalized as i32);
+        let object = uploaded(&rig.s3, &rig.cp, fin).await;
+        let read = read_recording(&object, &rig.secret, fin);
+        assert_eq!(read.structure, Structure::Complete);
+        assert_eq!(read.authenticity, Authenticity::Anchored);
+    }
     Ok(())
 }
 
@@ -974,7 +1288,7 @@ async fn https_upload_trusts_exactly_the_configured_ca() {
     let (port, store) = spawn_https_store(issue(&store_ca)).await;
     let url = format!("https://127.0.0.1:{port}/recordings/obj-1?X-Amz-Signature=abc");
     let version = uploader
-        .put(&url, &headers, &UploadSource::Mem(body.clone()))
+        .put(&url, &headers, &UploadSource::in_memory(body.clone()))
         .await
         .expect("the PUT verifies the store against the configured CA");
     assert_eq!(version.as_deref(), Some("v-https-1"));
@@ -982,7 +1296,7 @@ async fn https_upload_trusts_exactly_the_configured_ca() {
 
     let no_ca = HttpUploader::new(Duration::from_secs(5), true, None);
     let err = no_ca
-        .put(&url, &headers, &UploadSource::Mem(body.clone()))
+        .put(&url, &headers, &UploadSource::in_memory(body.clone()))
         .await
         .expect_err("an https store with no CA configured is refused");
     assert!(matches!(err, UploadError::NoTls), "{err:?}");
@@ -992,7 +1306,7 @@ async fn https_upload_trusts_exactly_the_configured_ca() {
         .put(
             &format!("https://127.0.0.1:{port}/recordings/obj-2"),
             &headers,
-            &UploadSource::Mem(body),
+            &UploadSource::in_memory(body),
         )
         .await
         .expect_err("a store certificate from another CA is refused");

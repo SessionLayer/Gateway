@@ -15,6 +15,9 @@ workspace = true
 default = []
 io-uring = ["dep:tokio-uring"]
 test-agent = ["dep:clap", "dep:anyhow"]
+# Spool write failures injected by directory, for the recorder integration tests.
+# Never in a release build.
+fault-injection = []
 
 [[bin]]
 name = "test-agent"
@@ -87,6 +90,9 @@ time = "0.3"
 tempfile = "3"
 testcontainers = "0.28"
 hmac = "0.13"
+# Single-block AES for the SLREC2 vector generator's two-key GCM construction
+# (examples/slrec2_vectors.rs); already in the graph under aes-gcm.
+aes = "0.9"
 sha2 = { workspace = true }
 p256 = { workspace = true }
 tokio-tungstenite = { workspace = true }

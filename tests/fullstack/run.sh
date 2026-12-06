@@ -1341,15 +1341,22 @@ for item in json.load(sys.stdin).get("items") or []:
   [[ -s "$D/obj.bin" ]] || die "the exported recording object is empty"
 
   magic="$(head -c6 "$D/obj.bin")"
-  [[ "$magic" == "SLREC1" ]] || die "the exported object is not an SLREC1 sealed object (magic='$magic')"
+  [[ "$magic" == "SLREC2" ]] || die "the exported object is not an SLREC2 sealed object (magic='$magic')"
   size="$(wc -c < "$D/obj.bin")"
   [[ "$size" == "$RECORDING_SIZE" ]] || die "exported object size $size is not the recorded sizeBytes $RECORDING_SIZE"
   ! grep -qa "$MARKER" "$D/obj.bin" || die "SESSION PLAINTEXT MARKER found in the exported object - sealing failed"
 
   openssl pkcs8 -topk8 -nocrypt -in "$D/customer_key.pem" -outform DER -out "$D/customer_key.pkcs8.der" 2>/dev/null \
     || die "could not convert the customer key to PKCS8 DER"
-  decrypted="$("$DECRYPT_BIN" "$D/customer_key.pkcs8.der" "$D/obj.bin" 2>"$D/decrypt.err")" \
-    || die "the customer private key could not open the object: $(cat "$D/decrypt.err")"
+  # The Control Plane record as the REST API serves it. It carries no content digest
+  # to anchor to yet, so this read proves the structure (a COMPLETE object, the FINAL
+  # frame included); assert_recording_store_integrity repeats it anchored.
+  printf '%s' "$recording" > "$D/record-rest.json"
+  decrypted="$("$DECRYPT_BIN" --record "$D/record-rest.json" --allow-unanchored --payload \
+      "$D/customer_key.pkcs8.der" "$D/obj.bin" 2>"$D/decrypt.err")" \
+    || die "the customer private key could not read the object as a COMPLETE recording: $(cat "$D/decrypt.err")\n$(sed -n '/^PAYLOAD:/q;p' <<<"$decrypted")"
+  grep -qx "STRUCTURE=complete" <<<"$decrypted" \
+    || die "the recording object is not COMPLETE: $(sed -n '/^PAYLOAD:/q;p' <<<"$decrypted")"
   grep -q "$MARKER" <<<"$decrypted" \
     || die "the session marker is NOT in the DECRYPTED recording - capture and seal produced no recoverable session bytes"
   rechain="$(sed -n 's/^CHAIN_HEAD=//p' <<<"$decrypted" | head -1)"
@@ -1372,6 +1379,22 @@ assert_recording_store_integrity() {
   computed="sha256:$(sha256sum "$WORKDIR/obj.bin" | cut -d' ' -f1)"
   [[ "$computed" == "$digest" ]] || die "the exported object's sha256 $computed is not the recorded content_digest $digest"
 
+  # The reader's own verdict, anchored to the Control Plane's record: digest, length,
+  # status, hash-chain head and the recording ID inside the encrypted payload.
+  python3 - "$WORKDIR/record-rest.json" "$digest" > "$WORKDIR/record-anchored.json" <<'PY' \
+    || die "could not build the anchored recording record"
+import json, sys
+rec = json.load(open(sys.argv[1]))
+rec["contentDigest"] = sys.argv[2]
+print(json.dumps(rec))
+PY
+  local verdict
+  verdict="$("$DECRYPT_BIN" --record "$WORKDIR/record-anchored.json" \
+      "$WORKDIR/customer_key.pkcs8.der" "$WORKDIR/obj.bin" 2>&1)" \
+    || die "the recording object does not authenticate against the Control Plane's record:\n$verdict"
+  grep -qx "AUTHENTICITY=anchored" <<<"$verdict" && grep -qx "STRUCTURE=complete" <<<"$verdict" \
+    || die "the recording object is not COMPLETE and ANCHORED:\n$verdict"
+
   rm -f "$WORKDIR/retention.txt"
   s3_object_retention "$object_key" > "$WORKDIR/retention.txt" \
     || die "could not read the recording object's retention from the WORM store:\n$(cat "$WORKDIR/retention.txt")"
@@ -1386,7 +1409,7 @@ assert mode == "COMPLIANCE", mode
 until = datetime.datetime.fromisoformat(until.replace("Z", "+00:00"))
 assert until > datetime.datetime.now(datetime.timezone.utc), until
 PY
-  ok "the exported object matches the recorded content digest and is COMPLIANCE object-locked"
+  ok "the exported object matches the recorded content digest, reads COMPLETE and ANCHORED, and is COMPLIANCE object-locked"
 }
 
 # GetObjectRetention on one object, as a SigV4-signed request built with the Python
@@ -2468,8 +2491,12 @@ for item in json.load(sys.stdin).get("items") or []:
   url="$(json_get "$signed" url)"
   rm -f "$D/drained.bin"
   curl -sf -o "$D/drained.bin" "$url" || die "the drained recording's export URL did not serve the object"
-  decrypted="$("$DECRYPT_BIN" "$D/customer_key.pkcs8.der" "$D/drained.bin" 2>"$D/decrypt-drained.err")" \
-    || die "the customer key could not open the drained recording: $(cat "$D/decrypt-drained.err")"
+  printf '%s' "$recording" > "$D/record-drained.json"
+  decrypted="$("$DECRYPT_BIN" --record "$D/record-drained.json" --allow-unanchored --payload \
+      "$D/customer_key.pkcs8.der" "$D/drained.bin" 2>"$D/decrypt-drained.err")" \
+    || die "the customer key could not read the drained recording as COMPLETE: $(cat "$D/decrypt-drained.err")\n$(sed -n '/^PAYLOAD:/q;p' <<<"$decrypted")"
+  grep -qx "STRUCTURE=complete" <<<"$decrypted" \
+    || die "the drained recording is not COMPLETE: $(sed -n '/^PAYLOAD:/q;p' <<<"$decrypted")"
   grep -q "$marker" <<<"$decrypted" \
     || die "the drained session's output is not in its decrypted recording"
   ok "drain: the live session ended ${DRAIN_SESSION_ENDED}s after SIGTERM, the Gateway exited at ${DRAIN_PROCESS_EXITED}s, and the session's recording is finalized and decrypts"
