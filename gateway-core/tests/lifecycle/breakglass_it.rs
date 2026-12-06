@@ -15,7 +15,7 @@ use getrandom::SysRng;
 use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
 use rand_core::UnwrapErr;
-use russh::server::{Auth, Handler};
+use russh::server::{Auth, Handler, SkAssertion};
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use testcontainers::core::{ExecCommand, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -46,6 +46,23 @@ fn push_ssh_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
+/// OpenSSH's own `sk-ssh-ed25519` test key (`regress/unittests/sshkey/testdata/
+/// ed25519_sk1.pub`, openssh-portable 10.0p1).
+fn sk_ed25519_pubkey() -> russh::keys::PublicKey {
+    russh::keys::PublicKey::from_openssh(
+        "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICFo/k5LU8863u66YC9eUO2170QduohPURkQnbLa/dczAAAABHNzaDo=",
+    )
+    .expect("valid sk-ssh-ed25519 public key")
+}
+
+/// What russh hands the handler for a security-key signature, once verified.
+fn assertion(flags: u8) -> Option<SkAssertion> {
+    Some(SkAssertion { flags, counter: 1 })
+}
+
+/// User presence and user verification: what a break-glass signature must assert.
+const UP_UV: u8 = SkAssertion::USER_PRESENT | SkAssertion::USER_VERIFIED;
+
 #[tokio::test]
 async fn sk_ecdsa_publickey_resolves_to_break_glass() {
     let cp = MockCp::start().await;
@@ -63,7 +80,7 @@ async fn sk_ecdsa_publickey_resolves_to_break_glass() {
     let mut handler = SshHandler::new(deps, "10.9.9.9".parse().unwrap(), conn);
 
     let auth = handler
-        .auth_publickey("deploy%node-bg", &sk)
+        .auth_publickey_with_sk_assertion("deploy%node-bg", &sk, assertion(UP_UV))
         .await
         .expect("auth_publickey");
     assert!(
@@ -78,7 +95,7 @@ async fn sk_ecdsa_publickey_resolves_to_break_glass() {
 
     let other = make_sk_ecdsa_pubkey();
     let auth2 = handler
-        .auth_publickey("deploy%node-bg", &other)
+        .auth_publickey_with_sk_assertion("deploy%node-bg", &other, assertion(UP_UV))
         .await
         .expect("auth_publickey");
     assert!(
@@ -117,7 +134,9 @@ async fn break_glass_probe_costs_the_same_rpcs_whether_or_not_the_key_is_registe
         }
         let conn = Arc::new(ConnState::default());
         let mut handler = SshHandler::new(deps, "10.9.9.9".parse().unwrap(), conn);
-        let _ = handler.auth_publickey("deploy%node-bg", &sk).await;
+        let _ = handler
+            .auth_publickey_with_sk_assertion("deploy%node-bg", &sk, assertion(UP_UV))
+            .await;
         cp.auth_rpc_counts()
     }
 
@@ -148,7 +167,7 @@ async fn sk_ecdsa_non_breakglass_key_falls_through_to_pin() {
     let conn = Arc::new(ConnState::default());
     let mut handler = SshHandler::new(deps, "10.9.9.10".parse().unwrap(), conn);
     let auth = handler
-        .auth_publickey("deploy%node-bg", &sk)
+        .auth_publickey_with_sk_assertion("deploy%node-bg", &sk, assertion(UP_UV))
         .await
         .expect("auth_publickey");
     assert!(
@@ -160,6 +179,101 @@ async fn sk_ecdsa_non_breakglass_key_falls_through_to_pin() {
         0,
         "a non-break-glass sk key mints NO break-glass token"
     );
+}
+
+/// FR-ACC-6 / Q-8=a: a registered break-glass key whose verified signature does not
+/// assert both user presence and user verification is no break-glass login. It is
+/// refused before the Control Plane is asked, so no token is minted and no use is
+/// recorded, and it degrades like any unpinned key.
+#[tokio::test]
+async fn break_glass_without_user_presence_and_verification_is_refused_before_the_cp() {
+    for (case, sk_assertion) in [
+        (
+            "touch without PIN (the sk-dummy default)",
+            assertion(SkAssertion::USER_PRESENT),
+        ),
+        ("PIN without touch", assertion(SkAssertion::USER_VERIFIED)),
+        ("no flags", assertion(0)),
+        ("not a security-key signature", None),
+    ] {
+        let cp = MockCp::start().await;
+        let config = Arc::new(SshServerConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            login_grace_secs: 30,
+            ..Default::default()
+        });
+        let deps = crate::support::outer_leg_deps(&cp, config).await;
+        let sk = make_sk_ecdsa_pubkey();
+        cp.register_break_glass_key(sk.to_bytes().unwrap(), "breakglass-admin", &["deploy"]);
+        let conn = Arc::new(ConnState::default());
+        let mut handler = SshHandler::new(deps, "10.9.9.11".parse().unwrap(), conn);
+
+        let auth = handler
+            .auth_publickey_with_sk_assertion("deploy%node-bg", &sk, sk_assertion)
+            .await
+            .expect("auth_publickey");
+        assert!(matches!(auth, Auth::Reject { .. }), "{case}: refused");
+        assert_eq!(
+            cp.auth_rpc_counts().1,
+            0,
+            "{case}: the CP is never asked to resolve the key"
+        );
+        assert_eq!(cp.breakglass_token_count(), 0, "{case}: no token");
+    }
+}
+
+#[tokio::test]
+async fn sk_ed25519_publickey_resolves_to_break_glass() {
+    let cp = MockCp::start().await;
+    let config = Arc::new(SshServerConfig {
+        listen_addr: "127.0.0.1:0".to_string(),
+        login_grace_secs: 30,
+        ..Default::default()
+    });
+    let deps = crate::support::outer_leg_deps(&cp, config).await;
+    let sk = sk_ed25519_pubkey();
+    cp.register_break_glass_key(sk.to_bytes().unwrap(), "breakglass-admin", &["deploy"]);
+    let conn = Arc::new(ConnState::default());
+    let mut handler = SshHandler::new(deps, "10.9.9.12".parse().unwrap(), conn);
+
+    let auth = handler
+        .auth_publickey_with_sk_assertion("deploy%node-bg", &sk, assertion(UP_UV))
+        .await
+        .expect("auth_publickey");
+    assert!(
+        matches!(auth, Auth::Accept),
+        "a registered break-glass sk-ed25519 key with UP and UV must authenticate"
+    );
+    assert_eq!(cp.breakglass_token_count(), 1);
+}
+
+/// The user-verification rule is break-glass's. A security key pinned for an ordinary
+/// user keeps working on a touch alone, as it does with sshd's defaults.
+#[tokio::test]
+async fn a_pinned_security_key_needs_no_user_verification() {
+    let cp = MockCp::start().await;
+    let config = Arc::new(SshServerConfig {
+        listen_addr: "127.0.0.1:0".to_string(),
+        login_grace_secs: 30,
+        ..Default::default()
+    });
+    let deps = crate::support::outer_leg_deps(&cp, config).await;
+    let sk = make_sk_ecdsa_pubkey();
+    let fp = sk.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+    cp.register_pin(&fp, "alice", &["deploy"]);
+    let conn = Arc::new(ConnState::default());
+    let mut handler = SshHandler::new(deps, "10.9.9.13".parse().unwrap(), conn);
+
+    let auth = handler
+        .auth_publickey_with_sk_assertion(
+            "deploy%node-bg",
+            &sk,
+            assertion(SkAssertion::USER_PRESENT),
+        )
+        .await
+        .expect("auth_publickey");
+    assert!(matches!(auth, Auth::Accept), "the pin path is unchanged");
+    assert_eq!(cp.breakglass_token_count(), 0);
 }
 
 fn ensure_docker_host() {
@@ -436,9 +550,12 @@ async fn await_finalized(cp: &MockCp) -> gateway_core::pb::FinalizeRecordingRequ
 //
 // The client image bakes OpenSSH's `sk-dummy.so` - a virtual FIDO2 authenticator
 // - so a genuine `ecdsa-sk` key is enrolled and the stock `ssh` client produces a
-// REAL FIDO possession signature. russh verifies that signature server-side before
-// `auth_publickey`, which then resolves the key as a break-glass credential. This
-// is the primary break-glass auth path end-to-end.
+// REAL FIDO possession signature. russh verifies that signature server-side, then
+// hands the handler its FIDO flags, and the key resolves as a break-glass
+// credential only if they assert user presence AND user verification. sk-dummy
+// signs with exactly the flags the key was enrolled with (sk-dummy.c:
+// `response->flags = flags`) and never asks for a PIN, so each enrolment option is
+// a deterministic flag set. This is the primary break-glass auth path end-to-end.
 
 const SK_PROVIDER: &str = "/usr/local/lib/sk-dummy.so";
 
@@ -467,16 +584,17 @@ async fn sk_ecdsa_fido2_break_glass_session_e2e() -> anyhow::Result<()> {
     let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config(recorder))).await;
     let client = client_container().await;
 
-    // Enroll a REAL FIDO2 ecdsa-sk key with the virtual authenticator. It is
-    // TOUCH-REQUIRED (no `-O no-touch-required`) - the correct break-glass deployment
-    // (UP is authenticator-enforced, so prod keys must require touch). sk-dummy
-    // auto-asserts user-presence, so the touch key still drives non-interactively.
+    // Enroll a REAL FIDO2 ecdsa-sk key with the virtual authenticator, as a
+    // break-glass key must be: `-O verify-required`, touch-required (no
+    // `-O no-touch-required`). Its signatures assert UP and UV (flags 0x05).
     let (code, _out, stderr) = ssh_exec(
         &client,
         vec![
             "ssh-keygen".into(),
             "-t".into(),
             "ecdsa-sk".into(),
+            "-O".into(),
+            "verify-required".into(),
             "-w".into(),
             SK_PROVIDER.into(),
             "-N".into(),
@@ -490,7 +608,7 @@ async fn sk_ecdsa_fido2_break_glass_session_e2e() -> anyhow::Result<()> {
     assert_eq!(
         code,
         Some(0),
-        "the software SK provider must enroll a touch-required ecdsa-sk key; stderr={stderr}"
+        "the software SK provider must enroll a verify-required ecdsa-sk key; stderr={stderr}"
     );
 
     let (code, pub_line, _e) = ssh_exec(
@@ -606,6 +724,164 @@ async fn sk_ecdsa_fido2_break_glass_session_e2e() -> anyhow::Result<()> {
         "break-glass forces strict → the FIDO2 session is recorded"
     );
     assert!(fin.byte_len > 0);
+
+    drop(client);
+    drop(node);
+    drop(store);
+    Ok(())
+}
+
+/// Enroll a key on sk-dummy with the given `-O` options and return its public key.
+async fn enroll_sk(
+    client: &ContainerAsync<GenericImage>,
+    key_type: &str,
+    options: &[&str],
+    path: &str,
+) -> anyhow::Result<ssh_key::PublicKey> {
+    let mut argv: Vec<String> = vec!["ssh-keygen".into(), "-t".into(), key_type.into()];
+    for option in options {
+        argv.push("-O".into());
+        argv.push((*option).into());
+    }
+    argv.extend(
+        ["-w", SK_PROVIDER, "-N", "", "-f", path]
+            .iter()
+            .map(|a| (*a).to_string()),
+    );
+    let (code, _out, stderr) = ssh_exec(client, argv, vec![]).await;
+    anyhow::ensure!(
+        code == Some(0),
+        "sk-dummy must enroll {key_type} {options:?}; stderr={stderr}"
+    );
+    let (code, pub_line, _e) =
+        ssh_exec(client, vec!["cat".into(), format!("{path}.pub")], vec![]).await;
+    anyhow::ensure!(code == Some(0), "read {path}.pub");
+    Ok(ssh_key::PublicKey::from_openssh(pub_line.trim())?)
+}
+
+fn sk_ssh(port: u16, key_path: &str, command: &str) -> Vec<String> {
+    [
+        "ssh",
+        "-p",
+        &port.to_string(),
+        "-i",
+        key_path,
+        "-o",
+        &format!("SecurityKeyProvider={SK_PROVIDER}"),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "ConnectTimeout=30",
+        "deploy%node-bg@127.0.0.1",
+        command,
+    ]
+    .iter()
+    .map(|a| (*a).to_string())
+    .collect()
+}
+
+/// FR-ACC-6 / Q-8=a with a real OpenSSH client and sk-dummy: a break-glass
+/// signature must assert user presence AND user verification. A touch-only key
+/// (sk-dummy's default enrolment, flags 0x01) and a no-touch key enrolled with
+/// `verify-required` (0x04) are refused at the Gateway: the Control Plane is never
+/// asked to resolve them and nothing is activated. An `ed25519-sk` key enrolled
+/// with `verify-required` (0x05) opens a break-glass session.
+/// (`sk_ecdsa_fido2_break_glass_session_e2e` is the `ecdsa-sk` 0x05 case.)
+#[tokio::test]
+async fn sk_break_glass_requires_user_presence_and_verification_e2e() -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let (store, s3) = start_seaweedfs().await?;
+    cp.set_s3_target(s3);
+    cp.set_customer_key(
+        "ck",
+        customer_keypair(),
+        KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
+    );
+    cp.register_node(NODE_ID);
+
+    let host_key = gen_key(Algorithm::Ed25519);
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    wire_node(&cp, &host_key, node_port);
+    let recorder = RecorderConfig {
+        strict: false,
+        ..RecorderConfig::default()
+    };
+    let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config(recorder))).await;
+    let client = client_container().await;
+
+    for (case, options) in [
+        ("touch_only", &[][..]),
+        ("no_touch", &["no-touch-required", "verify-required"][..]),
+    ] {
+        let path = format!("/root/{case}");
+        let key = enroll_sk(&client, "ecdsa-sk", options, &path).await?;
+        cp.register_break_glass_key(key.to_bytes()?, "breakglass-admin", &["deploy"]);
+        let resolves_before = cp.auth_rpc_counts().1;
+
+        let (code, stdout, _stderr) = ssh_exec(
+            &client,
+            sk_ssh(gw_port, &path, "echo SHOULD_NOT_RUN"),
+            vec![],
+        )
+        .await;
+        assert_ne!(
+            code,
+            Some(0),
+            "{case}: a break-glass key without UP and UV is refused"
+        );
+        assert!(!stdout.contains("SHOULD_NOT_RUN"), "{case}: no session");
+        assert_eq!(
+            cp.auth_rpc_counts().1,
+            resolves_before,
+            "{case}: refused at the Gateway, so the CP is never asked to resolve the key"
+        );
+        assert_eq!(cp.breakglass_activation_count(), 0, "{case}: no activation");
+    }
+
+    let key = enroll_sk(
+        &client,
+        "ed25519-sk",
+        &["verify-required"],
+        "/root/ed25519_uv",
+    )
+    .await?;
+    assert_eq!(key.algorithm(), Algorithm::SkEd25519);
+    cp.register_break_glass_key(key.to_bytes()?, "breakglass-admin", &["deploy"]);
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        sk_ssh(
+            gw_port,
+            "/root/ed25519_uv",
+            "echo ED25519_SK_BREAK_GLASS_OK",
+        ),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        code,
+        Some(0),
+        "a verify-required ed25519-sk break-glass key opens a session; stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("ED25519_SK_BREAK_GLASS_OK"),
+        "stdout={stdout}"
+    );
+    assert_eq!(
+        cp.breakglass_activations(),
+        vec![("breakglass-admin".to_string(), NODE_ID.to_string())],
+        "only the UP+UV login is recorded as a break-glass activation"
+    );
+    let fin = await_finalized(&cp).await;
+    assert_eq!(fin.status, RecordingStatus::Finalized as i32);
 
     drop(client);
     drop(node);

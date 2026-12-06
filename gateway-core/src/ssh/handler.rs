@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
-use russh::server::{Auth, Handler, Response, Session};
+use russh::server::{Auth, Handler, Response, Session, SkAssertion};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 use zeroize::Zeroizing;
 
@@ -1481,24 +1481,32 @@ impl Handler for SshHandler {
         Ok(Auth::Accept)
     }
 
+    // russh calls this, not `auth_publickey`, for a plain public key whose signature
+    // it has verified (the vendored russh patch: SESSIONLAYER-PATCHES.md §3). The
+    // Gateway does not implement `auth_publickey`, so a path that skipped this hook
+    // would meet the trait default, which rejects.
     #[tracing::instrument(name = "gateway.outer_leg.auth", parent = &self.session_span, skip_all)]
-    async fn auth_publickey(
+    async fn auth_publickey_with_sk_assertion(
         &mut self,
         user: &str,
         public_key: &PublicKey,
+        sk_assertion: Option<SkAssertion>,
     ) -> Result<Auth, Self::Error> {
         self.remember_user(user);
         if self.attempt_cap_exceeded() {
             return Ok(self.hard_reject());
         }
-        // Break-glass FIDO2: an sk-ecdsa security key is the PRIMARY break-glass
-        // path. Its whole security rests on FIDO PROOF-OF-POSSESSION, which russh ENFORCES
-        // BEFORE this callback: it verifies the client's signature and only then invokes
-        // `auth_publickey`. The registered break-glass key is PUBLIC/listable, so that
-        // possession check is what stops a public-key holder getting a break-glass session.
-        // russh verifies POSSESSION ONLY and does NOT surface the sk assertion flags, so the
-        // UP/user-presence (touch) bit is enforced by the AUTHENTICATOR, not asserted
-        // server-side - break-glass keys MUST be provisioned touch-required.
+        // Break-glass FIDO2: an sk-ecdsa or sk-ed25519 security key is the PRIMARY
+        // break-glass path. The registered key is PUBLIC/listable, so its security rests
+        // on what the signature proves. russh has verified it before this callback:
+        // POSSESSION of the authenticator. Its FIDO flags, covered by that signature, must
+        // also assert user PRESENCE (a touch) and user VERIFICATION (a PIN or biometric):
+        // without UV, a stolen authenticator alone would open a break-glass session
+        // (FR-ACC-6, Q-8=a; the rule sshd applies for `verify-required`). A signature
+        // without both is refused here, before the Control Plane is asked, so it mints no
+        // token and records no use; the key then goes on to the pin path like any other.
+        // That costs one round-trip instead of two, which tells the client only about
+        // the flags its own authenticator set, never whether the key is registered.
         let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
         // Resolved eagerly alongside the break-glass lookup below so BOTH outcomes cost the
         // same number of CP round-trips. Resolving the pin only after a break-glass miss
@@ -1507,8 +1515,19 @@ impl Handler for SshHandler {
         // whether it is provisioned for break-glass -- without tripping the alert path that
         // makes break-glass probing visible. The OTP path already keeps this uniform.
         let mut pin = None;
-        if self.deps.config.break_glass.enabled && is_break_glass_algorithm(public_key.algorithm())
-        {
+        let break_glass_key = self.deps.config.break_glass.enabled
+            && is_break_glass_algorithm(public_key.algorithm());
+        if break_glass_key && !break_glass_assertion_accepted(sk_assertion) {
+            tracing::warn!(
+                source_ip = %self.source_ip,
+                session_id = %self.session_id,
+                algorithm = %public_key.algorithm().as_str(),
+                sk_flags = sk_assertion.map(|a| a.flags),
+                outcome = "policy_denied",
+                reason = "breakglass_user_verification_missing",
+                "break-glass security key signed without both user presence and user verification; not a break-glass login - trying the pin path"
+            );
+        } else if break_glass_key {
             self.conn.record_method("publickey-breakglass");
             let (bg, resolved_pin) = self
                 .resolve_break_glass_and_pin(public_key, &fingerprint)
@@ -1517,8 +1536,6 @@ impl Handler for SshHandler {
             if let Some(auth) = self.apply_break_glass(bg) {
                 return Ok(auth);
             }
-        } else if is_security_key_algorithm(public_key.algorithm()) {
-            tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, algorithm = %public_key.algorithm().as_str(), "non-sk-ecdsa security key offered; break-glass supports only sk-ecdsa - routing to the pin path");
         }
         self.conn.record_method("publickey-pin");
         let pin = match pin {
@@ -2040,11 +2057,14 @@ fn classify_rec_kind(kind: &ChannelKind, cols: u16, rows: u16) -> RecChannelKind
 }
 
 fn is_break_glass_algorithm(alg: Algorithm) -> bool {
-    matches!(alg, Algorithm::SkEcdsaSha2NistP256)
+    matches!(alg, Algorithm::SkEcdsaSha2NistP256 | Algorithm::SkEd25519)
 }
 
-fn is_security_key_algorithm(alg: Algorithm) -> bool {
-    matches!(alg, Algorithm::SkEcdsaSha2NistP256 | Algorithm::SkEd25519)
+/// FR-ACC-6 as decided by Q-8=a: a break-glass signature must assert both user
+/// presence and user verification. `None` (not a security-key signature over the
+/// key) never qualifies.
+fn break_glass_assertion_accepted(sk_assertion: Option<SkAssertion>) -> bool {
+    sk_assertion.is_some_and(|a| a.user_present() && a.user_verified())
 }
 
 fn break_glass_resolved(res: &crate::pb::BreakglassResolution) -> bool {
@@ -2570,10 +2590,38 @@ mod tests {
     }
 
     #[test]
-    fn only_sk_ecdsa_routes_to_break_glass() {
+    fn only_security_keys_route_to_break_glass() {
         assert!(is_break_glass_algorithm(Algorithm::SkEcdsaSha2NistP256));
-        assert!(!is_break_glass_algorithm(Algorithm::SkEd25519));
+        assert!(is_break_glass_algorithm(Algorithm::SkEd25519));
         assert!(!is_break_glass_algorithm(Algorithm::Ed25519));
+        assert!(!is_break_glass_algorithm(Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256
+        }));
+    }
+
+    #[test]
+    fn break_glass_requires_user_presence_and_user_verification() {
+        let with = |flags| Some(SkAssertion { flags, counter: 1 });
+        assert!(break_glass_assertion_accepted(with(0x05)));
+        // Other authenticator-data bits (AT 0x40, ED 0x80) neither help nor hurt.
+        assert!(break_glass_assertion_accepted(with(0xC5)));
+        assert!(
+            !break_glass_assertion_accepted(with(0x01)),
+            "touch without PIN"
+        );
+        assert!(
+            !break_glass_assertion_accepted(with(0x04)),
+            "PIN without touch"
+        );
+        assert!(!break_glass_assertion_accepted(with(0x00)));
+        assert!(
+            !break_glass_assertion_accepted(with(0xFA)),
+            "every other bit set"
+        );
+        assert!(
+            !break_glass_assertion_accepted(None),
+            "not a security-key signature"
+        );
     }
 
     #[test]
