@@ -1,0 +1,43 @@
+name: provenance
+
+# Required on main. Fails a pull request whose commits, title, body or changed
+# documents carry a trace of an automated writing or coding tool: an attribution
+# trailer, a generator notice or a tool name. History is never rewritten, so a
+# trace has to be stopped here, before it merges. `edited` re-runs the check
+# when the title or body changes.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  provenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Self-test the rules on the corpus
+        run: python3 .github/provenance/provenance.py selftest .github/provenance/corpus.txt
+
+      # The scan runs the check as the base branch has it, so a pull request
+      # cannot loosen the rules that judge it. The pull request that first adds
+      # the check is scanned with its own copy.
+      - name: Scan the commits, the PR text and the changed documents
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          checker=.github/provenance/provenance.py
+          if git cat-file -e "$BASE_SHA:$checker" 2>/dev/null; then
+            git show "$BASE_SHA:$checker" > "$RUNNER_TEMP/provenance.py"
+            checker="$RUNNER_TEMP/provenance.py"
+          fi
+          python3 "$checker" pr --base "$BASE_SHA" --head "$HEAD_SHA"
