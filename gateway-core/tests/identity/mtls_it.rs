@@ -1,5 +1,8 @@
 use crate::support::{MockCp, TestCa};
+use gateway_core::config::{BootstrapConfig, GatewayConfig};
+use gateway_core::cpauth::{CpAuthClient, CpChannelFactory, CpError};
 use gateway_core::{handshake, identity, mtls};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CT: Duration = Duration::from_secs(5);
@@ -152,6 +155,72 @@ async fn hung_peer_is_bounded_by_timeout() {
         start.elapsed()
     );
     assert_connect_or_timeout(err);
+}
+
+/// The mock CP listens on `https://127.0.0.1:<port>` with a certificate that names only
+/// `cp.internal`: the shape of a CP reached by address or through a load balancer. Enrolment and
+/// the runtime channel the session RPCs ride both take their parameters from
+/// [`GatewayConfig::cp_channel_params`], as the daemon does, so `bootstrap.server_name` must
+/// reach both. Verifying the runtime channel against the endpoint host instead fails every SSH
+/// session while enrolment still looks healthy.
+#[tokio::test]
+async fn bootstrap_server_name_reaches_enrolment_and_session_rpcs() {
+    let cp = MockCp::start().await;
+    assert!(
+        cp.endpoint.starts_with("https://127.0.0.1:"),
+        "the CP must be dialled by address for this test to mean anything: {}",
+        cp.endpoint
+    );
+    let mut cfg = GatewayConfig {
+        cp_mtls_endpoint: cp.endpoint.clone(),
+        bootstrap: Some(BootstrapConfig {
+            server_name: cp.server_name.clone(),
+            ..BootstrapConfig::default()
+        }),
+        ..GatewayConfig::default()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = identity::IdentityStore::open(dir.path()).unwrap();
+    let cred = identity::enroll(
+        &store,
+        &cfg.cp_channel_params(CT, RT).unwrap(),
+        &cp.bootstrap_anchors(),
+        &cp.mint_enrollment_token(),
+        "gw-named-cp",
+    )
+    .await
+    .expect("enrolment verifies the CP against bootstrap.server_name");
+
+    cp.register_pin("SHA256:server-name-pin", "alice", &["deploy"]);
+    let session_rpcs = |cfg: &GatewayConfig| {
+        let factory = Arc::new(CpChannelFactory::fixed(
+            cfg.cp_channel_params(CT, RT).unwrap(),
+            cred.identity.clone(),
+            cred.ca_chain_der.clone(),
+        ));
+        CpAuthClient::new(factory, RT)
+    };
+
+    let resolved = session_rpcs(&cfg)
+        .resolve_pin("SHA256:server-name-pin", "198.51.100.7")
+        .await
+        .expect("the runtime channel verifies the CP against bootstrap.server_name");
+    assert!(resolved.resolved);
+    assert_eq!(resolved.identity, "alice");
+
+    // The control: the same CP verified against the endpoint host is refused, so the success
+    // above is the configured name at work and not a certificate that carries the address.
+    cfg.bootstrap.as_mut().unwrap().server_name.clear();
+    assert_eq!(cfg.cp_server_name().unwrap(), "127.0.0.1");
+    let err = session_rpcs(&cfg)
+        .resolve_pin("SHA256:server-name-pin", "198.51.100.7")
+        .await
+        .expect_err("the CP certificate does not name 127.0.0.1");
+    assert!(
+        matches!(err, CpError::Unreachable(_)),
+        "expected a TLS name failure, got {err:?}"
+    );
 }
 
 fn assert_connect_or_timeout(err: mtls::MtlsError) {

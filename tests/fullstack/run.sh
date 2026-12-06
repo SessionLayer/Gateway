@@ -1057,6 +1057,13 @@ gw_hardening_json() {
   esac
 }
 
+# The Gateway dials the CP by ADDRESS and verifies it by NAME. The CP's mTLS certificate
+# carries only dNSName SANs (sessionlayer.mtls.server.hostnames: localhost, controlplane), so
+# every RPC on this run - enrolment, renewal, and each SSH session's auth and authorize -
+# passes only if bootstrap.server_name is honoured on every CP channel, not just enrolment.
+FS_GW_CP_MTLS_ENDPOINT="https://127.0.0.1:${FS_CP_MTLS_PORT}"
+FS_GW_CP_SERVER_NAME="controlplane"
+
 # Under a hardened profile use a SMALL ciphertext-spool threshold so a large
 # session spills to disk - exercising that the spool lands in the Landlock-allowed
 # data-dir, not /tmp. Default is the 8 MiB production value.
@@ -1071,8 +1078,8 @@ launch_gateway() {
   operator_step "start the Gateway, which enrols itself with the minted token" rest-only
   local prof="${FS_HARDENING:-off}"
   log "rendering + launching the real Gateway (agentless, single-instance; hardening=$prof)"
-  CP_MTLS_ENDPOINT="https://localhost:${FS_CP_MTLS_PORT}" \
-  CP_SERVER_NAME="localhost" \
+  CP_MTLS_ENDPOINT="$FS_GW_CP_MTLS_ENDPOINT" \
+  CP_SERVER_NAME="$FS_GW_CP_SERVER_NAME" \
   GW_DATA_DIR="$WORKDIR/gw-data" \
   GW_ENROLL_TOKEN="$GW_ENROLL_TOKEN" \
   GW_CA_PEM="$WORKDIR/ca.pem" \
@@ -1999,8 +2006,8 @@ print(json.dumps({"name": os.environ["NODE"], "connectorKind": "agent",
 launch_gateway_agent() {
   operator_step "start the Gateway with its agent transport, which enrols itself" rest-only
   log "rendering + launching the real Gateway (outbound-agent transport on :$FS_GW_AGENT_PORT)"
-  CP_MTLS_ENDPOINT="https://localhost:${FS_CP_MTLS_PORT}" \
-  CP_SERVER_NAME="localhost" \
+  CP_MTLS_ENDPOINT="$FS_GW_CP_MTLS_ENDPOINT" \
+  CP_SERVER_NAME="$FS_GW_CP_SERVER_NAME" \
   GW_DATA_DIR="$WORKDIR/gw-data" \
   GW_ENROLL_TOKEN="$GW_ENROLL_TOKEN" \
   GW_CA_PEM="$WORKDIR/ca.pem" \

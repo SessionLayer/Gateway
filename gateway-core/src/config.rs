@@ -1,6 +1,8 @@
 use crate::asyncio::IoBackend;
+use crate::mtls::ChannelParams;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +49,10 @@ pub enum ConfigError {
         #[source]
         source: serde_json::Error,
     },
+    #[error(
+        "cannot derive the Control Plane server name from {endpoint:?}; set bootstrap.server_name"
+    )]
+    CpServerName { endpoint: String },
 }
 
 impl GatewayConfig {
@@ -70,6 +76,45 @@ impl GatewayConfig {
             source,
         })
     }
+
+    /// The name the Control Plane's mTLS certificate is verified against: `bootstrap.server_name`
+    /// when set, else the host of `cp_mtls_endpoint`. One answer for every CP channel - enrolment,
+    /// renewal, the version handshake and the runtime channel each SSH session's RPCs ride - since
+    /// the endpoint is often an address or a load-balancer name the certificate does not carry.
+    pub fn cp_server_name(&self) -> Result<String, ConfigError> {
+        match &self.bootstrap {
+            Some(b) if !b.server_name.is_empty() => Ok(b.server_name.clone()),
+            _ => host_from_endpoint(&self.cp_mtls_endpoint).ok_or_else(|| {
+                ConfigError::CpServerName {
+                    endpoint: self.cp_mtls_endpoint.clone(),
+                }
+            }),
+        }
+    }
+
+    pub fn cp_channel_params(
+        &self,
+        connect_timeout: Duration,
+        rpc_timeout: Duration,
+    ) -> Result<ChannelParams, ConfigError> {
+        Ok(ChannelParams {
+            endpoint: self.cp_mtls_endpoint.clone(),
+            server_name: self.cp_server_name()?,
+            connect_timeout,
+            rpc_timeout,
+        })
+    }
+}
+
+fn host_from_endpoint(endpoint: &str) -> Option<String> {
+    let after_scheme = endpoint.split("://").nth(1).unwrap_or(endpoint);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +571,57 @@ mod tests {
         let b = cfg.bootstrap.expect("bootstrap present");
         assert_eq!(b.gateway_name, "gw-1");
         assert_eq!(b.server_name, "cp.internal");
+    }
+
+    #[test]
+    fn host_is_extracted_from_endpoint() {
+        assert_eq!(
+            host_from_endpoint("https://cp.internal:9443").as_deref(),
+            Some("cp.internal")
+        );
+        assert_eq!(
+            host_from_endpoint("https://127.0.0.1:9443").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            host_from_endpoint("https://cp.internal").as_deref(),
+            Some("cp.internal")
+        );
+        assert_eq!(
+            host_from_endpoint("https://[::1]:9443").as_deref(),
+            Some("::1")
+        );
+        assert_eq!(host_from_endpoint("https://[::1]").as_deref(), Some("::1"));
+        assert_eq!(
+            host_from_endpoint("https://[2001:db8::5]:9443").as_deref(),
+            Some("2001:db8::5")
+        );
+        assert_eq!(host_from_endpoint("").as_deref(), None);
+    }
+
+    #[test]
+    fn cp_server_name_prefers_bootstrap_over_endpoint_host() {
+        let mut cfg: GatewayConfig = serde_json::from_str(
+            r#"{"cp_mtls_endpoint":"https://10.0.0.7:9443","bootstrap":{"server_name":"cp.internal"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.cp_server_name().unwrap(), "cp.internal");
+        let params = cfg
+            .cp_channel_params(Duration::from_secs(1), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(params.server_name, "cp.internal");
+        assert_eq!(params.endpoint, "https://10.0.0.7:9443");
+
+        cfg.bootstrap.as_mut().unwrap().server_name.clear();
+        assert_eq!(cfg.cp_server_name().unwrap(), "10.0.0.7");
+        cfg.bootstrap = None;
+        assert_eq!(cfg.cp_server_name().unwrap(), "10.0.0.7");
+
+        cfg.cp_mtls_endpoint.clear();
+        assert!(matches!(
+            cfg.cp_server_name(),
+            Err(ConfigError::CpServerName { .. })
+        ));
     }
 
     #[test]
