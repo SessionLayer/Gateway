@@ -6,9 +6,10 @@ metadata:
   labels: { app.kubernetes.io/name: sessionlayer-gateway }
 type: Opaque
 stringData:
-  # `bootstrap` is optional in the config schema and absent means "already enrolled", so a
-  # manifest that omits it deploys a Gateway that can never obtain an identity and never
-  # says why. The three REPLACE_WITH_ values are what an operator substitutes: the token
+  # `bootstrap` is optional in the config schema, but absent means no Control Plane identity
+  # at all: the Gateway neither enrolls nor loads one it already holds, and never says why.
+  # Once enrolled, a block with only `server_name` loads the identity from the data dir.
+  # The three REPLACE_WITH_ values are what an operator substitutes: the token
   # from `POST /v1/gateway-enrollment-tokens` (single-use, so it belongs in a Secret
   # projected over this key rather than committed here), the name that token was minted
   # for, and the path the CP trust anchor is mounted at. `server_name` must match the
@@ -73,12 +74,18 @@ metadata:
   name: sessionlayer-gateway
   labels: { app.kubernetes.io/name: sessionlayer-gateway }
 spec:
-  # Two replicas without an `ha.coordination` block leaves the in-process
-  # backend, which cannot signal a peer pod: each Gateway is unaware of the
-  # other, so a session whose Agent channel is owned by the sibling is not
-  # relayed to it. `ha.mode` does not change that - it is only logged. Set
-  # `ha.coordination.backend` in the config above before running more than one.
-  replicas: 2
+  # One Deployment is one Gateway. A second replica would read the same config
+  # and data dir: with the claim below one identity used twice reads to the
+  # Control Plane as a clone, which auto-locks it, and without it both pods
+  # enroll with the same single-use token. Run a second Gateway as a second
+  # Deployment with its own name, token and claim, and set
+  # `ha.coordination.backend` so the two can signal each other.
+  replicas: 1
+  # The old pod goes before the new one starts. The identity store takes an
+  # exclusive lock on the data dir, so a surge pod beside the old one could
+  # never start and a rolling update would never finish.
+  strategy:
+    type: Recreate
   selector:
     matchLabels: { app.kubernetes.io/name: sessionlayer-gateway }
   template:
@@ -132,10 +139,11 @@ spec:
             periodSeconds: 5
             failureThreshold: 30
       volumes:
-        # The credential data-dir. An emptyDir re-enrolls on every restart; use a
-        # PVC (or a StatefulSet) to persist the enrolled identity + generation.
+        # The enrolled identity and its generation. An emptyDir loses them on
+        # every restart, and re-enrolling needs a fresh single-use token.
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: sessionlayer-gateway-data
         - name: config
           projected:
             sources:
@@ -144,15 +152,19 @@ spec:
         - name: tmp
           emptyDir: { medium: Memory }
 ---
-apiVersion: policy/v1
-kind: PodDisruptionBudget
+# No PodDisruptionBudget: over one replica, minAvailable 1 refuses every voluntary
+# eviction and hangs a node drain, and 0 permits what a budget exists to hold back.
+# Surviving a drain comes from running more than one Gateway.
+apiVersion: v1
+kind: PersistentVolumeClaim
 metadata:
-  name: sessionlayer-gateway
+  name: sessionlayer-gateway-data
   labels: { app.kubernetes.io/name: sessionlayer-gateway }
 spec:
-  minAvailable: 1
-  selector:
-    matchLabels: { app.kubernetes.io/name: sessionlayer-gateway }
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: v1
 kind: Service

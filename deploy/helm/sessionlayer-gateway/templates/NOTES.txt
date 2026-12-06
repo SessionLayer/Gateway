@@ -30,7 +30,17 @@ single-use with a 10-minute default TTL, so one that has already enrolled this
 Gateway is spent. Rotate it if it is still unconsumed and has landed anywhere
 durable, and use config.existingSecret for the next install.
 {{ end }}
-{{- if and .Values.bootstrap.enabled (not .Values.config.existingSecret) (not .Values.persistence.enabled) }}
+{{- if .Values.persistence.enabled }}
+The enrolled identity is kept in this PersistentVolumeClaim, so a restart
+loads it instead of enrolling again:
+
+  {{ default (printf "%s-data" (include "sessionlayer-gateway.fullname" .)) .Values.persistence.existingClaim }}
+
+An upgrade replaces the pod rather than starting a second one beside it
+(strategy Recreate), so this Gateway is out of the load balancer's rotation
+from the old pod's drain until the new pod is ready. Run more than one Gateway
+release to keep serving across that.
+{{ else if and .Values.bootstrap.enabled (not .Values.config.existingSecret) }}
 persistence is off, so the data dir is an emptyDir and every restart re-enrolls
 against a single-use token that has already been spent. Turn persistence on for
 anything longer-lived than a test.
