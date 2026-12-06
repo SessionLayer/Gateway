@@ -1,7 +1,7 @@
 use anyhow::Context;
 use gateway_core::config::LandlockConfig;
 use landlock::{
-    Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, PathFdError, Ruleset,
+    Access, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, PathFdError, Ruleset,
     RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
 };
 use std::path::Path;
@@ -22,14 +22,14 @@ pub fn confine(cfg: &LandlockConfig, log_status: bool) -> anyhow::Result<()> {
     for path in &cfg.read_only_paths {
         if let Some(fd) = open_rule_path(path)? {
             created = created
-                .add_rule(PathBeneath::new(fd, read_access))
+                .add_rule(PathBeneath::new(fd, rule_access(path, read_access)))
                 .with_context(|| format!("landlock: add read rule for {}", path.display()))?;
         }
     }
     for path in &cfg.read_write_paths {
         if let Some(fd) = open_rule_path(path)? {
             created = created
-                .add_rule(PathBeneath::new(fd, all_access))
+                .add_rule(PathBeneath::new(fd, rule_access(path, all_access)))
                 .with_context(|| format!("landlock: add read-write rule for {}", path.display()))?;
         }
     }
@@ -44,12 +44,11 @@ pub fn confine(cfg: &LandlockConfig, log_status: bool) -> anyhow::Result<()> {
                     "Landlock filesystem confinement fully enforced"
                 );
             }
-            // Deliberately does not name a cause. Best-effort compatibility
-            // downgrades for more than an old kernel: the same kernel reports
-            // partial or full depending only on the shape of the configured
-            // paths, because a directory-only access right applied to a regular
-            // file is downgraded too. Blaming the kernel sends the reader to
-            // check a kernel version and stop, which is worse than saying less.
+            // Deliberately does not name a cause. A regular file in the lists
+            // no longer causes this (`rule_access` asks only the rights a file
+            // can hold), but best-effort compatibility may still downgrade for
+            // reasons other than an old kernel, and blaming the kernel sends the
+            // reader to check a kernel version and stop.
             RulesetStatus::PartiallyEnforced => {
                 tracing::warn!(
                     read_only = cfg.read_only_paths.len(),
@@ -69,6 +68,19 @@ pub fn confine(cfg: &LandlockConfig, log_status: bool) -> anyhow::Result<()> {
         }
     }
     enforce_required(cfg.required, status.ruleset)
+}
+
+/// The rights a rule on `path` asks for. Landlock grants the directory rights
+/// (`ReadDir`, and the make/remove rights of the read-write set) only beneath a
+/// directory. Asked of a regular file, best-effort compatibility drops them and
+/// reports the whole ruleset as partially enforced, though nothing a file can
+/// hold was withheld - and `required` then refuses to start. A file therefore
+/// asks for the file rights of `access` only, which is exactly what it gets.
+fn rule_access(path: &Path, access: BitFlags<AccessFs>) -> BitFlags<AccessFs> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => access & AccessFs::from_file(LANDLOCK_ABI),
+        _ => access,
+    }
 }
 
 fn enforce_required(required: bool, ruleset: RulesetStatus) -> anyhow::Result<()> {
@@ -99,6 +111,29 @@ fn open_rule_path(path: &Path) -> anyhow::Result<Option<PathFd>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_rule_asks_only_for_the_rights_a_file_can_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("resolv.conf");
+        std::fs::write(&file, b"nameserver 10.96.0.10\n").unwrap();
+        let read = AccessFs::from_read(LANDLOCK_ABI);
+        let all = AccessFs::from_all(LANDLOCK_ABI);
+
+        assert_eq!(
+            rule_access(dir.path(), read),
+            read,
+            "a directory keeps every right"
+        );
+        assert_eq!(rule_access(dir.path(), all), all);
+        assert_eq!(
+            rule_access(&file, read),
+            read & AccessFs::from_file(LANDLOCK_ABI)
+        );
+        assert!(!rule_access(&file, read).contains(AccessFs::ReadDir));
+        assert!(rule_access(&file, read).contains(AccessFs::ReadFile));
+        assert_eq!(rule_access(&file, all), AccessFs::from_file(LANDLOCK_ABI));
+    }
 
     #[test]
     fn required_fails_closed_unless_fully_enforced() {
