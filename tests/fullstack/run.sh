@@ -98,6 +98,21 @@ FS_KMS_PORT="${FS_KMS_PORT:-14566}"
 FS_KMS_BACKEND_PORT="${FS_KMS_BACKEND_PORT:-14567}"
 KMS_REGION="${KMS_REGION:-us-east-1}"
 KMS_ACCOUNT_ID="${KMS_ACCOUNT_ID:-000000000000}"
+# A Vault dev server backs the user-facing CA for the user-certificate leg: the image the
+# Control Plane's own Vault ITs pin (Vault 2.2.2). FIXED port, like KMS: the Control Plane's
+# sessionlayer.ca.vault.address is bound at boot. Dev mode serves plain HTTP on loopback,
+# which the Control Plane accepts only with allow-insecure-endpoint=true (dev/test only).
+VAULT_IMAGE="${VAULT_IMAGE:-hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6}"
+VAULT_CONTAINER="sl-fs-vault"
+FS_VAULT_PORT="${FS_VAULT_PORT:-18200}"
+VAULT_ADDR="http://127.0.0.1:$FS_VAULT_PORT"
+VAULT_ROOT_TOKEN=""
+VAULT_CP_TOKEN_FILE=""
+# Vault writes a userpass login's key id as userpass-<name>. The capture is the identity,
+# and the pattern anchors the identity's own shape, not just the auth mount's prefix.
+VAULT_KEY_ID_PATTERN='^userpass-([a-z][a-z0-9-]*)$'
+VAULT_USER_MOUNT="ssh-users"
+VAULT_UNTRUSTED_MOUNT="ssh-untrusted"
 KMS_ENDPOINT="http://127.0.0.1:${FS_KMS_PORT}"
 KMS_ACCESS_KEY_ID="${KMS_ACCESS_KEY_ID:-test}"
 KMS_SECRET_ACCESS_KEY="${KMS_SECRET_ACCESS_KEY:-test}"
@@ -165,6 +180,7 @@ preserve_evidence() {
   # teardown removes it. The explicit PATH is not decoration: a die() inside a rest-only
   # operator step leaves the docker stub on PATH, and this runs before cleanup restores it.
   PATH="$PATH_ORIGINAL" docker logs "$KMS_CONTAINER" > "$EVIDENCE_DIR/local-kms.log" 2>&1 || true
+  PATH="$PATH_ORIGINAL" docker logs "$VAULT_CONTAINER" > "$EVIDENCE_DIR/vault.log" 2>&1 || true
   echo "$rc" > "$EVIDENCE_DIR/exit-code.txt"
   log "evidence preserved (rc=$rc): $EVIDENCE_DIR"
 }
@@ -186,7 +202,7 @@ cleanup() {
     return
   fi
   for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
-  docker rm -f "$NODE_CONTAINER" "$AGENT_NODE_CONTAINER" "$KMS_CONTAINER" \
+  docker rm -f "$NODE_CONTAINER" "$AGENT_NODE_CONTAINER" "$KMS_CONTAINER" "$VAULT_CONTAINER" \
     "$AGENT_OIDC_CONTAINER" "$AGENT_MTLS_CONTAINER" "$AGENT_CLONE_CONTAINER" >/dev/null 2>&1 || true
   "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
   release_keyvault_hostname
@@ -727,9 +743,79 @@ JAVA
   ok "escape hatch armed for '$BOOTSTRAP_USER' from deployment configuration (127.0.0.1 only)"
 }
 
+# The Control Plane's Vault credential is a token whose policy grants exactly what the
+# vault backend documents - read on a mount's CA key, roles and issuers, update on its sign
+# endpoints - so the run also proves that policy is enough. The Control Plane re-reads the
+# token file on every call. The root token stays with the harness, which plays the operator
+# (mounts, CA keys, roles, users) and, for the leg itself, the user.
+VAULT_CP_POLICY='path "+/config/ca" { capabilities = ["read"] }
+path "+/roles/+" { capabilities = ["read"] }
+path "+/issuer/+" { capabilities = ["read"] }
+path "+/sign/+" { capabilities = ["update"] }
+'
+
+start_vault() {
+  log "starting a Vault dev server on $VAULT_ADDR to back the user-facing CA"
+  local D="$WORKDIR/vault" deadline token
+  mkdir -p "$D" && chmod 700 "$D"
+  VAULT_ROOT_TOKEN="fs-root-$(openssl rand -hex 16)"
+  docker rm -f "$VAULT_CONTAINER" >/dev/null 2>&1 || true
+  docker run -d --name "$VAULT_CONTAINER" --cap-add=IPC_LOCK -p "127.0.0.1:${FS_VAULT_PORT}:8200" \
+    "$VAULT_IMAGE" server -dev "-dev-root-token-id=$VAULT_ROOT_TOKEN" -dev-listen-address=0.0.0.0:8200 >/dev/null \
+    || die "could not start the Vault container ($VAULT_IMAGE) on $VAULT_ADDR"
+  deadline=$((SECONDS + 60))
+  until curl -sf "$VAULT_ADDR/v1/sys/health" >/dev/null 2>&1; do
+    [[ $SECONDS -lt $deadline ]] || die "Vault never became healthy:\n$(docker logs "$VAULT_CONTAINER" 2>&1 | tail -20)"
+    sleep 1
+  done
+  vault_admin POST sys/policies/acl/sessionlayer-control-plane "$(json policy "$VAULT_CP_POLICY")" >/dev/null
+  token="$(vault_admin POST auth/token/create \
+    "$(json policies "%$(json_list sessionlayer-control-plane)" no_default_policy %true ttl 4h)" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["auth"]["client_token"])')" \
+    || die "could not create the Control Plane's Vault token"
+  VAULT_CP_TOKEN_FILE="$D/cp-token"
+  ( umask 077; printf '%s\n' "$token" > "$VAULT_CP_TOKEN_FILE" )
+  ok "Vault up; the Control Plane holds a token limited to the vault backend's documented policy"
+}
+
+# One Vault HTTP API call: vault_call TOKEN METHOD PATH [JSON]. Prints the body; fails on a
+# non-2xx status, printing Vault's answer to stderr.
+vault_call() {
+  local token="$1" method="$2" path="$3" args=() out code
+  [[ -n "${4:-}" ]] && args=(--data "$4")
+  [[ -n "$token" ]] && args+=(-H "X-Vault-Token: $token")
+  out="$(curl -sS -X "$method" "${args[@]}" -w '\n%{http_code}' "$VAULT_ADDR/v1/$path")" || return 1
+  code="$(printf %s "$out" | tail -1)"
+  out="$(printf %s "$out" | sed '$d')"
+  [[ "$code" == 2?? ]] || { echo "Vault: $method $path -> HTTP $code: $out" >&2; return 1; }
+  printf %s "$out"
+}
+
+vault_admin() { vault_call "$VAULT_ROOT_TOKEN" "$@" || die "Vault refused the operator's $1 $2"; }
+
+# What the operator sets up for users to sign their own keys: an SSH engine with its own EC
+# P-256 CA key, and a role that derives the key id from the signing token's display name -
+# never from the request (allow_user_key_ids=false) - and lets a user ask only for the node
+# login as a principal. HashiCorp Vault holds one key per mount; on a server with issuers
+# (OpenBao) the role would also pin issuer_ref to the issuer's id.
+vault_user_ca_mount() {
+  local mount="$1"
+  vault_admin POST "sys/mounts/$mount" '{"type":"ssh"}' >/dev/null
+  vault_admin POST "$mount/config/ca" '{"generate_signing_key":true,"key_type":"ec","key_bits":256}' >/dev/null
+  vault_admin POST "$mount/roles/users" "$(json key_type ca allow_user_certificates %true \
+    allowed_users "$NODE_LOGIN" allow_user_key_ids %false key_id_format '{{token_display_name}}' \
+    allowed_extensions permit-pty default_extensions '%{"permit-pty":""}' ttl 10m)" >/dev/null
+}
+
 cp_key_service_flags() {
   [[ "$TOPOLOGY" == agent ]] && return 0
   printf '%s\n' \
+    "--sessionlayer.ca.vault.enabled=true" \
+    "--sessionlayer.ca.vault.address=$VAULT_ADDR" \
+    "--sessionlayer.ca.vault.allow-insecure-endpoint=true" \
+    "--sessionlayer.ca.vault.auth.method=token" \
+    "--sessionlayer.ca.vault.auth.token-file=$VAULT_CP_TOKEN_FILE" \
+    "--sessionlayer.ca.vault.user-cert.key-id-pattern=$VAULT_KEY_ID_PATTERN" \
     "--sessionlayer.ca.azure.enabled=true" \
     "--sessionlayer.ca.azure.vault-uri=$KEYVAULT_URL" \
     "--sessionlayer.ca.azure.credential=managed-identity" \
@@ -2207,6 +2293,120 @@ assert_otp_login() {
   ok "OTP: a passcode issued over REST logged a key-less client in through keyboard-interactive, and the Control Plane refused the same passcode on reuse"
 }
 
+# A client that offers one key and its certificate and nothing else: publickey only, so no
+# other rung can let it in. `timeout` ($4 seconds) bounds a refused attempt.
+user_cert_attempt() {
+  docker run --rm --network host -v "$1:/mnt/k:ro" -v "$2:/mnt/k-cert.pub:ro" --entrypoint sh "$CLIENT_IMAGE" -c "
+    cp /mnt/k /root/k && cp /mnt/k-cert.pub /root/k-cert.pub && chmod 600 /root/k && \
+    timeout ${4:-60} ssh -p $FS_GW_SSH_PORT -i /root/k -o CertificateFile=/root/k-cert.pub -o IdentitiesOnly=yes \
+      -o PreferredAuthentications=publickey -o BatchMode=yes -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=25 \
+      '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$3' < /dev/null" 2>&1
+}
+
+# The user's side: sign their own public key on a mount's user role with their own token.
+vault_sign_user_key() {
+  local token="$1" mount="$2" pub="$3" out="$4" resp
+  resp="$(vault_call "$token" POST "$mount/sign/users" "$(json public_key "$(cat "$pub")" \
+    valid_principals "$NODE_LOGIN" cert_type user)")" || die "Vault refused to sign the user's key on $mount"
+  json_get "$(json_get "$resp" data)" signed_key > "$out"
+  [[ -s "$out" ]] || die "Vault's sign answer on $mount carried no certificate: $resp"
+}
+
+usercert_resolutions() {
+  api_ok GET "/v1/audit-events?action=usercert.resolve&outcome=success&actor=$1" \
+    | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("items") or []))'
+}
+
+# ── FR-AUTH-1/FR-AUTH-5: the user-certificate rung, with the user-facing CA backed by Vault.
+# The operator mounts an SSH engine with its own CA key and a role users sign their own keys
+# on (vault_user_ca_mount), and moves the user-facing CA onto it over REST; the CP must then
+# serve the mount's key as the user CA. A user logs in to Vault with userpass and signs a
+# fresh key that was never pinned. Vault writes the key id (userpass-<name>); the CP maps it
+# to the identity through sessionlayer.ca.vault.user-cert.key-id-pattern.
+#
+# The same certificate is refused before the adoption and accepted after it, so the adoption
+# is what made it trusted. With it, the Gateway must record the UserCert method for the
+# mapped identity and the CP its usercert.resolve. A certificate for the same key from a
+# second mount on the same Vault is still refused: trust is the adopted mount's key, not the
+# Vault server.
+assert_vault_user_cert_login() {
+  log "user certificate: a user signs their own key in Vault, which backs the user-facing CA, and logs in with it"
+  local D="$WORKDIR/vault" password user_token listing user_ca_id rotated served vault_line
+  local before after resolved_before out rc marker="USERCERT_LOGIN_$$"
+
+  vault_user_ca_mount "$VAULT_USER_MOUNT"
+  vault_user_ca_mount "$VAULT_UNTRUSTED_MOUNT"
+  vault_admin POST sys/auth/userpass '{"type":"userpass"}' >/dev/null
+  vault_admin POST sys/policies/acl/fs-user-sign "$(json policy \
+    "path \"$VAULT_USER_MOUNT/sign/users\" { capabilities = [\"update\"] }
+path \"$VAULT_UNTRUSTED_MOUNT/sign/users\" { capabilities = [\"update\"] }")" >/dev/null
+  password="$(openssl rand -hex 16)"
+  vault_admin POST "auth/userpass/users/$CLIENT_IDENTITY" \
+    "$(json password "$password" token_policies "%$(json_list fs-user-sign)")" >/dev/null
+  user_token="$(vault_call "" POST "auth/userpass/login/$CLIENT_IDENTITY" "$(json password "$password")" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["auth"]["client_token"])')" \
+    || die "the user could not log in to Vault"
+
+  rm -f "$D/user_key" "$D/user_key.pub"; ssh-keygen -t ed25519 -N '' -f "$D/user_key" -q
+  vault_sign_user_key "$user_token" "$VAULT_USER_MOUNT" "$D/user_key.pub" "$D/user_key-cert.pub"
+  listing="$(ssh-keygen -Lf "$D/user_key-cert.pub")"
+  grep -q "Key ID: \"userpass-$CLIENT_IDENTITY\"" <<<"$listing" \
+    || die "Vault did not derive the key id from the user's login:\n$listing"
+  [[ "$(awk '/Principals:/{p=1; next} p{print $1; exit}' <<<"$listing")" == "$NODE_LOGIN" ]] \
+    || die "the certificate does not carry the node login as its principal:\n$listing"
+
+  # Before the adoption the user-facing CA is still the Control Plane's local key.
+  before="$(gateway_log_plain | grep -c 'user certificate did not resolve' || true)"
+  rc=0; out="$(user_cert_attempt "$D/user_key" "$D/user_key-cert.pub" 'echo USERCERT_EARLY_SHOULD_NOT_RUN' 30)" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q USERCERT_EARLY_SHOULD_NOT_RUN <<<"$out" \
+    || die "a Vault certificate logged in before the user-facing CA was moved onto Vault: $out"
+  after="$(gateway_log_plain | grep -c 'user certificate did not resolve' || true)"
+  [[ "$after" -gt "$before" ]] \
+    || die "the early attempt was refused, but gateway.log does not show the Control Plane declining the certificate"
+
+  operator_step "rotate the user-facing CA onto Vault" rest-only
+  mint_admin_token
+  user_ca_id="$(api_ok GET /v1/cas | python3 -c '
+import json, sys
+for ca in json.load(sys.stdin).get("items") or []:
+    if ca.get("caKind") == "user" and ca.get("rotationState") == "active":
+        print(ca["id"]); break')"
+  [[ -n "$user_ca_id" ]] || die "no active user-facing CA found to rotate (GET /v1/cas)"
+  rotated="$(api_ok POST "/v1/cas/$user_ca_id/rotate" \
+    "$(json backend vault keyReference "$VAULT_USER_MOUNT/roles/users" algorithm ecdsa-p256)")"
+  [[ "$(json_get "$rotated" backend)" == vault ]] || die "rotate did not move the user-facing CA onto vault: $rotated"
+  [[ "$(json_get "$rotated" rotationState)" == active ]] || die "the rotated user-facing CA is not active: $rotated"
+  [[ "$(json_get "$rotated" keyReference)" == "$VAULT_USER_MOUNT/roles/users" ]] \
+    || die "the rotated user-facing CA does not name the Vault role: $rotated"
+  served="$(json_get "$(api_ok GET /v1/cas/user/public-key)" opensshPublicKey | awk '{print $1, $2}')"
+  vault_line="$(json_get "$(json_get "$(vault_admin GET "$VAULT_USER_MOUNT/config/ca")" data)" public_key | awk '{print $1, $2}')"
+  [[ -n "$served" && "$served" == "$vault_line" ]] \
+    || die "the CP does not serve the Vault mount's key as the user CA: '$served' vs '$vault_line'"
+  operator_flow_end
+
+  resolved_before="$(usercert_resolutions "$CLIENT_IDENTITY")"
+  before="$(gateway_log_plain | grep 'method=UserCert' | grep -c "identity=$CLIENT_IDENTITY" || true)"
+  out="$(user_cert_attempt "$D/user_key" "$D/user_key-cert.pub" "echo $marker")" \
+    || die "a login with the Vault-issued certificate failed:\n$out\n--- gateway.log ---\n$(tail -20 "$WORKDIR/gateway.log")"
+  grep -q "$marker" <<<"$out" || die "the certificate session did not run the command: $out"
+  after="$(gateway_log_plain | grep 'method=UserCert' | grep -c "identity=$CLIENT_IDENTITY" || true)"
+  [[ "$after" -gt "$before" ]] \
+    || die "the session ran, but gateway.log records no UserCert authentication as $CLIENT_IDENTITY - another method let it in"
+  [[ "$(usercert_resolutions "$CLIENT_IDENTITY")" -gt "$resolved_before" ]] \
+    || die "the CP recorded no successful usercert.resolve for $CLIENT_IDENTITY"
+
+  vault_sign_user_key "$user_token" "$VAULT_UNTRUSTED_MOUNT" "$D/user_key.pub" "$D/user_key-untrusted-cert.pub"
+  before="$(gateway_log_plain | grep -c 'user certificate did not resolve' || true)"
+  rc=0; out="$(user_cert_attempt "$D/user_key" "$D/user_key-untrusted-cert.pub" 'echo USERCERT_UNTRUSTED_SHOULD_NOT_RUN' 30)" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q USERCERT_UNTRUSTED_SHOULD_NOT_RUN <<<"$out" \
+    || die "a certificate from a Vault mount the CP does not trust logged in: $out"
+  after="$(gateway_log_plain | grep -c 'user certificate did not resolve' || true)"
+  [[ "$after" -gt "$before" ]] \
+    || die "the untrusted certificate was refused, but gateway.log does not show the Control Plane declining it"
+  ok "user certificate: refused before the user-facing CA moved onto Vault; after it, a key the user signed in Vault logged in as $CLIENT_IDENTITY (key id userpass-$CLIENT_IDENTITY) with no pin; a certificate from another mount on the same Vault was refused"
+}
+
 # ── FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
 # SIGTERM the Gateway while a session is still running. With the shipped drain settings
 # (pre-drain grace 5s, deadline 30s) the session must end at the deadline, not before it
@@ -2324,6 +2524,8 @@ $(printf '\033[32m========================================================\033[0
                   every step over REST with the database unreachable
   Session       : ssh $NODE_LOGIN%$NODE_NAME@gw ran on the node via the REAL CP Authorize decision
   OTP           : a passcode issued over REST logged a key-less client in; reuse refused
+  User cert     : user-facing CA moved onto Vault over REST; a key the user signed in Vault
+                  logged in as $CLIENT_IDENTITY; refused before the move and from another mount
   Recording     : exported over REST and opened with the offline customer private key
   Key Vault     : session CA rotated onto $KEYVAULT_URL over REST; a second session was
                   signed there (fail-closed proven with the vault stopped)
@@ -2957,6 +3159,7 @@ main() {
   start_infra
   start_keyvault_double
   start_kms
+  start_vault
   assert_cp_refuses_insecure_kms_endpoint
   start_cp
 
@@ -2980,6 +3183,7 @@ main() {
   assert_spill
   assert_deny_closed
   assert_otp_login
+  assert_vault_user_cert_login
 
   assert_keyvault_untouched_before_rotation
   adopt_session_ca_onto_keyvault
