@@ -106,6 +106,8 @@ CP_REST_B="http://127.0.0.1:${FS_CP_B_REST_PORT}"
 CP_B_PID=""
 HA_LOCK_TEARDOWN_SECS=""
 HA_QUARANTINE_TEARDOWN_SECS=""
+HA_KILL_NEW_SESSION_SECS=""
+HA_KILL_LOCK_TEARDOWN_SECS=""
 ADMIN_ID="e2e-admin"
 ADMIN_SECRET=""
 ADMIN_TOKEN=""
@@ -2037,21 +2039,72 @@ assert_quarantine_across_replicas() {
   ok "replicas: the quarantine on replica A ended the live session through replica B in ${HA_QUARANTINE_TEARDOWN_SECS}s, refused a new one, and its release on A let sessions through again"
 }
 
-# The cases after this one need a single replica again (the CP-down case kills A and expects
-# nothing left to answer). Stopping B moves the Gateway's connections to A through the load
-# balancer, and a session has to get through before moving on.
-stop_cp_replica_b() {
-  log "replicas: stopping replica B; the Gateway falls back to replica A through the load balancer"
-  kill "$CP_B_PID" 2>/dev/null || true
+# ── NFR-1 / W-66: losing one Control Plane replica drops no session and blocks no new one.
+# Replica B, which the Gateway's lock feed and RPCs reach, is killed outright with a session
+# live. The session must keep running; a new session must establish within 10s, through the
+# load balancer's fallback to A; and a lock created on A, the survivor, must still tear down
+# the session that started while the Gateway was streaming from B. This also leaves a single
+# replica for the cases after it: the CP-down case kills A and expects nothing left to answer.
+# What the Gateway's lock feed and teardown paths logged, and what replica A holds, for a
+# failure of the leg below.
+replica_kill_diagnostics() {
+  printf -- '--- gateway.log (lock feed and teardowns) ---\n'
+  grep -E 'lock_snapshot|lock_added|lock_removed|lock_feed|torn|terminat|grant_expired|idle_timeout|session_deadline|policy_denied' \
+    "$WORKDIR/gateway.log" | tail -25
+  printf -- '--- active locks on replica A ---\n'
+  api GET /v1/locks | sed '$d'
+  printf -- '\n--- load balancer ---\n'
+  tail -15 "$WORKDIR/cp-lb.log"
+}
+
+assert_cp_replica_kill() {
+  log "replicas: killing replica B with a session live; it must continue, new sessions must establish within 10s, and a lock on A must still reach it"
+  local D="$WORKDIR" killed before_ticks after_ticks created lock_id since out
+  mint_admin_token
+  ssh_attempt "$NODE_LOGIN" "$NODE_NAME" \
+    "echo KILL_LIVE_$$; i=0; while [ \$i -lt 600 ]; do echo tick\$i; i=\$((i+1)); sleep 1; done" \
+    > "$D/replica-kill-session.out" 2>&1 &
+  LIVE_PID=$!
   local deadline=$((SECONDS + 60))
-  while kill -0 "$CP_B_PID" 2>/dev/null; do
-    [[ $SECONDS -lt $deadline ]] || die "replica B did not stop"
+  until grep -q "KILL_LIVE_$$" "$D/replica-kill-session.out" 2>/dev/null; do
+    kill -0 "$LIVE_PID" 2>/dev/null || die "the session ended before it was live: $(cat "$D/replica-kill-session.out")"
+    [[ $SECONDS -lt $deadline ]] || die "the session never went live: $(cat "$D/replica-kill-session.out")"
     sleep 1
   done
-  await_new_session_allowed "after replica B stopped" 60
+  assert_gateway_reaches_only_replica_b
+
+  kill -KILL "$CP_B_PID" 2>/dev/null || die "could not kill replica B"
+  killed=$SECONDS
+  while kill -0 "$CP_B_PID" 2>/dev/null; do sleep 0.2; done
+  ! curl -sf "$CP_REST_B/v1/healthz" >/dev/null 2>&1 || die "replica B still answers after the kill"
+  before_ticks="$(grep -c '^tick' "$D/replica-kill-session.out" || true)"
+
+  until out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo AFTER_KILL_OK')" && grep -q AFTER_KILL_OK <<<"$out"; do
+    [[ $((SECONDS - killed)) -le 10 ]] \
+      || die "no new session established within 10s of losing replica B: $out"
+    sleep 1
+  done
+  HA_KILL_NEW_SESSION_SECS=$((SECONDS - killed))
   grep -q " -> 127.0.0.1:$FS_CP_MTLS_PORT$" "$WORKDIR/cp-lb.log" \
-    || die "the Gateway carried a session with replica B gone, but never reached replica A:\n$(cat "$WORKDIR/cp-lb.log")"
-  ok "replicas: replica B stopped; the Gateway reached replica A through the load balancer and carried a session"
+    || die "the new session established, but no Gateway connection reached replica A:\n$(cat "$WORKDIR/cp-lb.log")"
+
+  sleep 5
+  kill -0 "$LIVE_PID" 2>/dev/null \
+    || die "the session live on the killed replica's Gateway ended: $(tail -5 "$D/replica-kill-session.out")\n$(replica_kill_diagnostics)"
+  after_ticks="$(grep -c '^tick' "$D/replica-kill-session.out" || true)"
+  [[ "$after_ticks" -gt "$before_ticks" ]] \
+    || die "the live session stopped producing output after the kill ($before_ticks -> $after_ticks ticks)"
+
+  since=$SECONDS
+  created="$(api_ok POST /v1/locks "$(python3 -c '
+import json, sys
+print(json.dumps({"target": {"nodeIds": [sys.argv[1]]}, "reason": "fullstack: lock on the surviving replica"}))' "$NODE_ID")")"
+  lock_id="$(json_get "$created" id)"
+  [[ -n "$lock_id" ]] || die "POST /v1/locks returned no id: $created"
+  HA_KILL_LOCK_TEARDOWN_SECS="$(await_live_session_end "lock on the surviving replica" "$since" 15)"
+  api_ok DELETE "/v1/locks/$lock_id" >/dev/null
+  await_new_session_allowed "lock released on the surviving replica" 20
+  ok "replicas: with replica B killed, the live session kept running ($before_ticks -> $after_ticks ticks), a new session established in ${HA_KILL_NEW_SESSION_SECS}s through replica A, and a lock on A ended the session in ${HA_KILL_LOCK_TEARDOWN_SECS}s"
 }
 
 # ── FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
@@ -2181,6 +2234,9 @@ $(printf '\033[32m========================================================\033[0
                   a lock created on the other replica ended a live session in
                   ${HA_LOCK_TEARDOWN_SECS}s, a quarantine (kill) in ${HA_QUARANTINE_TEARDOWN_SECS}s,
                   and both releases let sessions through again
+  Replica kill  : replica B killed with a session live: the session kept running, a new
+                  session established in ${HA_KILL_NEW_SESSION_SECS}s via replica A, and a lock
+                  on A ended the session in ${HA_KILL_LOCK_TEARDOWN_SECS}s
   Drain         : SIGTERM with a live session: it ended ${DRAIN_SESSION_ENDED}s after the
                   signal, the process exited at ${DRAIN_PROCESS_EXITED}s, and its recording
                   was finalized and decrypted; the Gateway restarted on its identity
@@ -2541,7 +2597,7 @@ main() {
   start_cp_replica_behind_lb
   assert_lock_across_replicas
   assert_quarantine_across_replicas
-  stop_cp_replica_b
+  assert_cp_replica_kill
 
   assert_sigterm_drain
   assert_cp_down
