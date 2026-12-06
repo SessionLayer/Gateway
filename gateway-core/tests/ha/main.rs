@@ -10,3 +10,4 @@ mod ha_instance_kill_it;
 mod ha_relay_it;
 mod native_recovery_it;
 mod nats_it;
+mod readiness_it;

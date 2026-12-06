@@ -146,8 +146,12 @@ fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
         let (readyz_stop_tx, readyz_stop_rx) = tokio::sync::watch::channel(false);
         if !cfg.ha.drain.readyz_addr.is_empty() {
             let addr = cfg.ha.drain.readyz_addr.clone();
+            let state = ha::readiness::ReadinessState::new(
+                ready_rx,
+                outer.as_ref().map(|o| o.lock_set.clone()),
+            );
             serves.push(Box::new(move || {
-                ha::readiness::spawn(addr, ready_rx, readyz_stop_rx);
+                ha::readiness::spawn(addr, state, readyz_stop_rx);
             }));
         }
 
@@ -313,6 +317,7 @@ async fn bootstrap_identity(cfg: &GatewayConfig) -> anyhow::Result<Option<identi
 struct OuterLeg {
     finalize_tracker: ssh::recorder::FinalizeTracker,
     live_sessions: Arc<ssh::locks::LiveSessionRegistry>,
+    lock_set: Arc<ssh::locks::LockSet>,
     served_relays: Option<Arc<ha::peer_client::ServedRelays>>,
 }
 
@@ -452,7 +457,7 @@ async fn start_outer_leg(
         resolver: Arc::new(ssh::target::IdentityResolver),
         recorder_factory,
         finalize_tracker: finalize_tracker.clone(),
-        lock_set,
+        lock_set: lock_set.clone(),
         live_sessions: live_sessions.clone(),
         config: ssh_cfg.clone(),
         proxy_jump,
@@ -473,6 +478,7 @@ async fn start_outer_leg(
     Ok(Some(OuterLeg {
         finalize_tracker,
         live_sessions,
+        lock_set,
         served_relays,
     }))
 }
