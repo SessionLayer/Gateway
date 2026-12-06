@@ -144,12 +144,15 @@ spec:
           readinessProbe:
             httpGet: { path: /readyz, port: 8081 }
             periodSeconds: 5
+          # Liveness and startup use the readiness port, not SSH: the kubelet
+          # probes from the node's address, which the SSH source allowlist
+          # leaves out, so a probe on 2222 is refused and logged every time.
           livenessProbe:
-            tcpSocket: { port: 2222 }
+            tcpSocket: { port: 8081 }
             periodSeconds: 15
             failureThreshold: 3
           startupProbe:
-            tcpSocket: { port: 2222 }
+            tcpSocket: { port: 8081 }
             periodSeconds: 5
             failureThreshold: 30
       volumes:

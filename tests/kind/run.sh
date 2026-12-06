@@ -741,6 +741,17 @@ rollout_gateway() {
   ok "Gateway rolled to $after under Recreate and loaded its identity"
 }
 
+# The kubelet probes from the node's address, which the SSH allowlist leaves out.
+# Probes on the SSH port were refused and logged as blocked_source every time;
+# every SSH client this run starts is allowlisted, so none may appear.
+assert_no_blocked_probes() {
+  local logs
+  logs="$(k logs "deploy/$GW_RELEASE" 2>&1)"
+  ! grep -q 'blocked_source' <<<"$logs" \
+    || die "the Gateway refused connections from outside its allowlist; the probes still reach the SSH port:\n$(grep 'blocked_source' <<<"$logs" | tail -5)"
+  ok "no connection hit the SSH allowlist: the probes use the readiness port"
+}
+
 report() {
   cat <<EOF
 
@@ -793,6 +804,7 @@ main() {
   rollout_gateway
   run_session "after a Gateway rollout"
   assert_recordings
+  assert_no_blocked_probes
 
   report
 }

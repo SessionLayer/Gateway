@@ -112,9 +112,16 @@ spec:
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
           {{- end }}
           {{- if .Values.probes.liveness.enabled }}
+          {{- /*
+          Liveness and startup connect to the readiness port, not the SSH port.
+          The kubelet connects from the node's address, which the SSH source
+          allowlist rightly leaves out, so every probe on the SSH port was
+          refused and logged as blocked_source. The readiness listener comes up
+          with the SSH listener, after hardening, and stays up through the drain.
+          */}}
           livenessProbe:
             tcpSocket:
-              port: ssh
+              port: readyz
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
@@ -122,7 +129,7 @@ spec:
           {{- if .Values.probes.startup.enabled }}
           startupProbe:
             tcpSocket:
-              port: ssh
+              port: readyz
             periodSeconds: {{ .Values.probes.startup.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.startup.failureThreshold }}
