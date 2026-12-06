@@ -49,6 +49,26 @@ AGENT_NODE_CONTAINER="sl-fs-agent-node"
 FS_AGENT_NODE_PORT="${FS_AGENT_NODE_PORT:-12223}"
 AGENT_NODE_IMAGE="sessionlayer-gw-fullstack-agentnode:test"
 UNJOINED_NODE="${UNJOINED_NODE:-agent-unjoined}"
+# The join and identity-lifecycle legs (W-91). Two more nodes join by OIDC workload token
+# and by operator mTLS certificate, each in its own container with its own sshd port; a
+# third container runs a clone of the token-joined node's data dir. The agent identity TTL
+# is shortened for this topology so renewal happens while the run is in progress.
+AGENT_OIDC_NODE="${AGENT_OIDC_NODE:-agent-oidc}"
+AGENT_MTLS_NODE="${AGENT_MTLS_NODE:-agent-mtls}"
+AGENT_OIDC_CONTAINER="sl-fs-agent-oidc"
+AGENT_MTLS_CONTAINER="sl-fs-agent-mtls"
+AGENT_CLONE_CONTAINER="sl-fs-agent-clone"
+FS_AGENT_OIDC_NODE_PORT="${FS_AGENT_OIDC_NODE_PORT:-12224}"
+FS_AGENT_MTLS_NODE_PORT="${FS_AGENT_MTLS_NODE_PORT:-12225}"
+FS_AGENT_CLONE_NODE_PORT="${FS_AGENT_CLONE_NODE_PORT:-12226}"
+FS_AGENT_IDP_PORT="${FS_AGENT_IDP_PORT:-18998}"
+AGENT_IDP_ISSUER="https://idp.fullstack.test"
+AGENT_IDP_AUDIENCE="sessionlayer-agents"
+AGENT_IDENTITY_TTL="PT90S"
+AGENT_CERT_BACKDATE="PT10S"
+AGENT_OPERATOR_CA_PEM=""
+AGENT_RENEWED_GENERATION=""
+AGENT_RESTART_GENERATION=""
 GW_MAX_DECISION_TTL_SECS="${GW_MAX_DECISION_TTL_SECS:-8}"
 DECRYPT_BIN="${DECRYPT_BIN:-$GW_REPO/target/debug/examples/decrypt_recording}"
 CLIENT_IDENTITY="${CLIENT_IDENTITY:-fullstack-user}"
@@ -166,7 +186,8 @@ cleanup() {
     return
   fi
   for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
-  docker rm -f "$NODE_CONTAINER" "$AGENT_NODE_CONTAINER" "$KMS_CONTAINER" >/dev/null 2>&1 || true
+  docker rm -f "$NODE_CONTAINER" "$AGENT_NODE_CONTAINER" "$KMS_CONTAINER" \
+    "$AGENT_OIDC_CONTAINER" "$AGENT_MTLS_CONTAINER" "$AGENT_CLONE_CONTAINER" >/dev/null 2>&1 || true
   "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
   release_keyvault_hostname
 }
@@ -724,8 +745,13 @@ cp_key_service_flags() {
 # configuration; only the ports and the log differ.
 launch_cp() {
   local mtls_port="$1" rest_port="$2" log_file="$3"
-  local ca_flags=() jvm_flags=()
+  local ca_flags=() jvm_flags=() join_flags=()
   mapfile -t ca_flags < <(cp_key_service_flags)
+  mapfile -t join_flags < <(cp_agent_join_flags)
+  # The operator CA is a multi-line PEM, so it is one argument of its own rather than a
+  # line of the list above.
+  [[ -n "$AGENT_OPERATOR_CA_PEM" ]] \
+    && join_flags+=("--sessionlayer.agent-join.mtls.operator-ca-pem=$AGENT_OPERATOR_CA_PEM")
   [[ -n "${KEYVAULT_TRUSTSTORE:-}" ]] && jvm_flags=(
     "-Djavax.net.ssl.trustStore=$KEYVAULT_TRUSTSTORE"
     -Djavax.net.ssl.trustStorePassword=changeit
@@ -748,6 +774,7 @@ launch_cp() {
       --sessionlayer.rest-security.basic-auth.password-hash="$BOOTSTRAP_PASSWORD_HASH" \
       --sessionlayer.rest-security.basic-auth.allowed-cidrs=127.0.0.1/32,::1/128 \
       "${ca_flags[@]}" \
+      "${join_flags[@]}" \
       > "$log_file" 2>&1 &
   LAUNCHED_CP_PID=$!; PIDS+=("$LAUNCHED_CP_PID")
 }
@@ -761,6 +788,24 @@ await_cp_healthy() {
     [[ $SECONDS -lt $deadline ]] || { tail -60 "$log_file" >&2; die "CP never became healthy ($log_file)"; }
     sleep 2
   done
+}
+
+# The agent topology's Control Plane accepts all three join methods and issues agent
+# identities with a 90s TTL (10s backdate), so the renew-ahead loop - which fires at 2/3 of
+# the certificate's window - renews every minute or so while the run is in progress. The
+# OIDC issuer is the minimal IdP prepare_agent_join_material serves; the operator CA is
+# passed by launch_cp. The core topology gets none of this.
+cp_agent_join_flags() {
+  [[ "$TOPOLOGY" == agent ]] || return 0
+  printf '%s\n' \
+    "--sessionlayer.agent-join.identity-cert-ttl=$AGENT_IDENTITY_TTL" \
+    "--sessionlayer.agent-join.cert-backdate=$AGENT_CERT_BACKDATE" \
+    "--sessionlayer.agent-join.oidc.enabled=true" \
+    "--sessionlayer.agent-join.oidc.issuer=$AGENT_IDP_ISSUER" \
+    "--sessionlayer.agent-join.oidc.jwks-uri=http://127.0.0.1:$FS_AGENT_IDP_PORT/jwks.json" \
+    "--sessionlayer.agent-join.oidc.audience=$AGENT_IDP_AUDIENCE" \
+    "--sessionlayer.agent-join.oidc.allowed-algs=RS256" \
+    "--sessionlayer.agent-join.mtls.enabled=true"
 }
 
 start_cp() {
@@ -2462,7 +2507,7 @@ start_agent_node() {
   ok "agent node up ($NODE_NAME; sshd in-container only, host key $NODE_HOSTKEY_FP)"
 }
 
-agent_log() { docker exec "$AGENT_NODE_CONTAINER" cat /agent/agent.log 2>/dev/null || true; }
+agent_log() { container_agent_log "$AGENT_NODE_CONTAINER"; }
 
 node_view() {
   # NODES_BODY is kept for the failure path. A helper that answers "" for BOTH "the API
@@ -2557,6 +2602,7 @@ main_agent() {
   build_artifacts
   build_agent_node_image
   start_infra
+  prepare_agent_join_material   # the IdP and operator CA the Control Plane boots with
   start_cp
 
   claim_first_admin
@@ -2580,7 +2626,304 @@ main_agent() {
 
   run_session
   export_and_decrypt_recording
+  operator_flow_end
+
+  assert_short_ttl_renewal
+  assert_restart_then_renew
+  assert_oidc_join
+  assert_mtls_join
+  assert_clone_locks_node
   report_agent
+}
+
+# ── Agent join methods and identity lifecycle (W-91) ─────────────────────────────────
+# The workload IdP and the operator PKI the OIDC and mTLS joins are verified against, made
+# before the Control Plane boots because it reads both from its configuration.
+#
+# The IdP is the minimum the Control Plane's verifier needs and nothing more: an RS256 key,
+# its JWKS served on 127.0.0.1, and a token minted per node with openssl. The verifier
+# checks the signature against that JWKS, the issuer, the audience, exp/nbf and that `sub`
+# names the node joining, which is the same set of checks a Kubernetes ServiceAccount or a
+# CI workload token goes through. The operator PKI is a P-256 CA and a leaf whose CN and SAN
+# are the node name, which the Agent proves possession of by signing its CSR.
+prepare_agent_join_material() {
+  log "agent join: making the workload IdP and the operator PKI"
+  local J="$WORKDIR/join" n
+  rm -rf "$J"; mkdir -p "$J/idp" "$J/oidc" "$J/mtls"
+
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$J/idp.key" 2>/dev/null \
+    || die "could not generate the IdP signing key"
+  n="$(openssl rsa -in "$J/idp.key" -noout -modulus | cut -d= -f2)"
+  N="$n" python3 -c '
+import base64, binascii, json, os
+n = base64.urlsafe_b64encode(binascii.unhexlify(os.environ["N"])).decode().rstrip("=")
+print(json.dumps({"keys": [{"kty": "RSA", "kid": "fs-idp-1", "use": "sig", "alg": "RS256",
+                            "n": n, "e": "AQAB"}]}))' > "$J/idp/jwks.json"
+  python3 -m http.server --bind 127.0.0.1 --directory "$J/idp" "$FS_AGENT_IDP_PORT" \
+    > "$J/idp.log" 2>&1 &
+  PIDS+=("$!")
+  local deadline=$((SECONDS + 30))
+  until curl -sf "http://127.0.0.1:$FS_AGENT_IDP_PORT/jwks.json" >/dev/null 2>&1; do
+    [[ $SECONDS -lt $deadline ]] || die "the IdP's JWKS was never served on :$FS_AGENT_IDP_PORT"
+    sleep 1
+  done
+
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$J/operator-ca.key" 2>/dev/null
+  openssl req -x509 -new -key "$J/operator-ca.key" -subj "/CN=fullstack operator CA" -days 2 \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -out "$J/operator-ca.pem" 2>/dev/null || die "could not make the operator CA"
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$J/mtls/operator.key" 2>/dev/null
+  openssl req -new -key "$J/mtls/operator.key" -subj "/CN=$AGENT_MTLS_NODE" -out "$J/operator.csr" 2>/dev/null
+  printf 'subjectAltName=DNS:%s\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' \
+    "$AGENT_MTLS_NODE" > "$J/operator.ext"
+  openssl x509 -req -in "$J/operator.csr" -CA "$J/operator-ca.pem" -CAkey "$J/operator-ca.key" \
+    -CAcreateserial -days 1 -extfile "$J/operator.ext" -out "$J/mtls/operator.pem" 2>/dev/null \
+    || die "could not issue the operator certificate"
+  chmod 600 "$J/mtls/operator.key"
+  AGENT_OPERATOR_CA_PEM="$(cat "$J/operator-ca.pem")"
+  ok "agent join: IdP JWKS on :$FS_AGENT_IDP_PORT (issuer $AGENT_IDP_ISSUER), operator CA and a leaf for $AGENT_MTLS_NODE"
+}
+
+# A workload token for $1, signed by the IdP above. Minted when it is used, so it is fresh.
+mint_workload_token() {
+  local J="$WORKDIR/join" header payload signature
+  b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+  header="$(printf '{"alg":"RS256","kid":"fs-idp-1","typ":"JWT"}' | b64url)"
+  payload="$(ISS="$AGENT_IDP_ISSUER" AUD="$AGENT_IDP_AUDIENCE" SUB="$1" python3 -c '
+import json, os, time
+now = int(time.time())
+print(json.dumps({"iss": os.environ["ISS"], "aud": os.environ["AUD"], "sub": os.environ["SUB"],
+                  "iat": now, "nbf": now - 5, "exp": now + 900}, separators=(",", ":")), end="")' | b64url)"
+  signature="$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign "$J/idp.key" -binary | b64url)"
+  printf '%s.%s.%s' "$header" "$payload" "$signature"
+}
+
+# Starts another agent node: $1 container, $2 node name, $3 its sshd port, $4 join method,
+# $5 a directory copied to /agent/join, $6 a data dir copied to /agent/data (optional), $7
+# "identity-only" to run without the Gateway (optional). Its host key is generated here and
+# returned in JOINED_HOSTKEY_LINE.
+start_joined_node() {
+  local container="$1" name="$2" port="$3" method="$4" join_dir="$5" data_dir="${6:-}" mode="${7:-}"
+  local D="$WORKDIR/nodes/$name" gateway=()
+  rm -rf "$D"; mkdir -p "$D"
+  ssh-keygen -t ed25519 -N '' -f "$D/host_key" -q
+  JOINED_HOSTKEY_LINE="$(awk '{print $1" "$2}' "$D/host_key.pub")"
+  [[ "$mode" == identity-only ]] || gateway=(
+    -e AGENT_GATEWAY_ENDPOINT="wss://127.0.0.1:${FS_GW_AGENT_PORT}"
+    -e AGENT_GATEWAY_SERVER_NAME="$GW_NAME"
+  )
+  docker rm -f "$container" >/dev/null 2>&1 || true
+  docker create --name "$container" --network host \
+    -e TRUSTED_USER_CA="$SESSION_CA_LINE" \
+    -e AGENT_JOIN_METHOD="$method" \
+    -e AGENT_JOIN_TOKEN="${AGENT_JOIN_TOKEN:-}" \
+    -e AGENT_NODE_NAME="$name" \
+    -e AGENT_CP_ENDPOINT="https://127.0.0.1:${FS_CP_MTLS_PORT}" \
+    -e AGENT_CP_SERVER_NAME="controlplane" \
+    "${gateway[@]}" \
+    -e AGENT_SPLICE_ADDR="127.0.0.1:${port}" \
+    -e AGENT_LOG="${AGENT_LOG:-info}" \
+    "$AGENT_NODE_IMAGE" -p "$port" >/dev/null
+  docker cp "$D/host_key"     "$container:/etc/ssh/ssh_host_ed25519_key"
+  docker cp "$D/host_key.pub" "$container:/etc/ssh/ssh_host_ed25519_key.pub"
+  docker cp "$AGENT_BIN"      "$container:/agent/sessionlayer-agent"
+  docker cp "$WORKDIR/ca.pem" "$container:/agent/ca.pem"
+  docker cp "$join_dir"       "$container:/agent/join"
+  [[ -z "$data_dir" ]] || docker cp "$data_dir" "$container:/agent/data"
+  docker start "$container" >/dev/null
+}
+
+# The Agent styles its log fields with ANSI escapes even into a file, so `generation=3` is
+# not literal text until they are stripped.
+# Fields are written with their Debug formatting, so a string field reads `join_method="oidc"`.
+container_agent_log() {
+  { docker exec "$1" cat /agent/agent.log 2>/dev/null || true; } | sed 's/\x1b\[[0-9;]*m//g'
+}
+
+# The agent's exit status, once it has exited; empty while it runs.
+container_agent_exit() { docker exec "$1" cat /agent/agent.exit 2>/dev/null || true; }
+
+# SIGHUP is the Agent's "renew now". Delivered to the agent binary itself, not to the su
+# that started it. Matched by its command name (`sessionlayer-agent`, which the kernel cuts
+# to 15 characters): the hardened Agent is not dumpable, so its /proc exe link is closed to
+# a container root without CAP_SYS_PTRACE, while comm stays readable.
+signal_agent_renew() {
+  local signalled
+  signalled="$(docker exec "$1" sh -c '
+n=0
+for p in /proc/[0-9]*; do
+  if [ "$(cat "$p/comm" 2>/dev/null)" = sessionlayer-ag ]; then kill -HUP "${p#/proc/}" && n=$((n+1)); fi
+done
+echo $n')" || die "could not signal the agent in $1"
+  [[ "$signalled" == 1 ]] || die "expected one agent process in $1 to signal, found $signalled"
+}
+
+# The highest identity generation the agent in $1 has logged as active or renewed.
+agent_generation() {
+  { container_agent_log "$1" \
+    | grep -E 'renewed mTLS identity|mTLS identity active|loaded persisted mTLS identity' \
+    | sed -n 's/.*generation=\([0-9][0-9]*\).*/\1/p' | sort -n | tail -1; } || true
+}
+
+# Waits until the agent in $1 has logged a renewal to a generation above $2; prints it.
+await_agent_renewal() {
+  local container="$1" above="$2" limit="$3" deadline=$((SECONDS + $3)) generation
+  while :; do
+    generation="$({ container_agent_log "$container" | grep 'renewed mTLS identity' \
+      | sed -n 's/.*generation=\([0-9][0-9]*\).*/\1/p' | sort -n | tail -1; } || true)"
+    [[ -n "$generation" && "$generation" -gt "$above" ]] && { printf '%s' "$generation"; return 0; }
+    [[ $SECONDS -lt $deadline ]] || {
+      container_agent_log "$container" | tail -20 >&2
+      die "the agent in $container renewed nothing above generation $above within ${limit}s"
+    }
+    sleep 2
+  done
+}
+
+# A joined node is anchored over REST and has to carry a session, which is what "joined"
+# is for: an identity the Gateway accepts on the agent channel, and a node the CP routes to.
+anchor_and_prove_session() {
+  local name="$1" hostkey="$2" container="$3" marker="$4" out
+  await_node_health "$name" unhealthy 180
+  api_ok PUT "/v1/nodes/$NODE_ID/host-anchors" "$(json pinnedHostKey "$hostkey")" >/dev/null
+  await_node_health "$name" healthy 180
+  [[ "$NODE_OWNER" == "$GW_NAME" ]] \
+    || die "$name is healthy but owned by '$NODE_OWNER', not '$GW_NAME'"
+  out="$(ssh_attempt "$NODE_LOGIN" "$name" "echo $marker")" \
+    || die "a session to $name failed: $out\n--- agent ---\n$(container_agent_log "$container" | tail -20)"
+  grep -q "$marker" <<<"$out" || die "the session to $name did not run: $out"
+}
+
+assert_oidc_join() {
+  log "agent join: a node joins with an OIDC workload token and carries a session"
+  local J="$WORKDIR/join"
+  mint_workload_token "$AGENT_OIDC_NODE" > "$J/oidc/oidc.jwt"
+  chmod 600 "$J/oidc/oidc.jwt"
+  mint_admin_token
+  start_joined_node "$AGENT_OIDC_CONTAINER" "$AGENT_OIDC_NODE" "$FS_AGENT_OIDC_NODE_PORT" oidc "$J/oidc"
+  anchor_and_prove_session "$AGENT_OIDC_NODE" "$JOINED_HOSTKEY_LINE" "$AGENT_OIDC_CONTAINER" "OIDC_JOINED_$$"
+  grep -Eq 'join_method="?oidc"?( |$)' <<<"$(container_agent_log "$AGENT_OIDC_CONTAINER")" \
+    || die "the $AGENT_OIDC_NODE agent did not log an OIDC join:\n$(container_agent_log "$AGENT_OIDC_CONTAINER" | tail -20)"
+  ok "agent join: $AGENT_OIDC_NODE joined with an OIDC workload token (iss $AGENT_IDP_ISSUER, sub = node name) and carried a session"
+}
+
+assert_mtls_join() {
+  log "agent join: a node joins with an operator mTLS certificate and carries a session"
+  mint_admin_token
+  start_joined_node "$AGENT_MTLS_CONTAINER" "$AGENT_MTLS_NODE" "$FS_AGENT_MTLS_NODE_PORT" mtls "$WORKDIR/join/mtls"
+  anchor_and_prove_session "$AGENT_MTLS_NODE" "$JOINED_HOSTKEY_LINE" "$AGENT_MTLS_CONTAINER" "MTLS_JOINED_$$"
+  grep -Eq 'join_method="?mtls"?( |$)' <<<"$(container_agent_log "$AGENT_MTLS_CONTAINER")" \
+    || die "the $AGENT_MTLS_NODE agent did not log an mTLS join:\n$(container_agent_log "$AGENT_MTLS_CONTAINER" | tail -20)"
+  ok "agent join: $AGENT_MTLS_NODE joined with an operator certificate (CN/SAN = node name, CSR proof of possession) and carried a session"
+}
+
+# The token-joined node's identity has a 90s TTL here, so its renew-ahead loop must renew it
+# on the TTL schedule, with no operator action, and the node must keep carrying sessions.
+assert_short_ttl_renewal() {
+  log "agent identity: the ${AGENT_IDENTITY_TTL} identity must renew on its TTL schedule and keep carrying sessions"
+  local out
+  AGENT_RENEWED_GENERATION="$(await_agent_renewal "$AGENT_NODE_CONTAINER" 0 180)"
+  grep -q 'renew-ahead: TTL fraction reached' <<<"$(agent_log)" \
+    || die "the renewal was not the TTL schedule's:\n$(agent_log | tail -20)"
+  out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo RENEWED_OK')" \
+    || die "a session after the renewal failed: $out"
+  grep -q RENEWED_OK <<<"$out" || die "the session after the renewal did not run: $out"
+  ok "agent identity: renewed on its TTL schedule to generation $AGENT_RENEWED_GENERATION, and the node still carries sessions"
+}
+
+# A restarted Agent loads the identity it persisted (its join token was single-use and is
+# spent) and goes on renewing it.
+assert_restart_then_renew() {
+  log "agent identity: a restarted Agent must keep its persisted identity and go on renewing it"
+  local before out
+  before="$(agent_generation "$AGENT_NODE_CONTAINER")"
+  [[ -n "$before" ]] || die "no generation logged before the restart:\n$(agent_log | tail -20)"
+  docker restart "$AGENT_NODE_CONTAINER" >/dev/null || die "could not restart $AGENT_NODE_CONTAINER"
+  local deadline=$((SECONDS + 60))
+  until grep -q 'loaded persisted mTLS identity' <<<"$(agent_log)"; do
+    ! grep -q 'no persisted identity - joining' <<<"$(agent_log)" \
+      || die "the restarted Agent tried to join again instead of loading its identity:\n$(agent_log | tail -20)"
+    [[ $SECONDS -lt $deadline ]] || die "the restarted Agent never loaded its identity:\n$(agent_log | tail -20)"
+    sleep 1
+  done
+  AGENT_RESTART_GENERATION="$(await_agent_renewal "$AGENT_NODE_CONTAINER" "$before" 180)"
+  await_node_health "$NODE_NAME" healthy 120
+  out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo RESTARTED_OK')" \
+    || die "a session after the Agent restart failed: $out"
+  grep -q RESTARTED_OK <<<"$out" || die "the session after the restart did not run: $out"
+  ok "agent identity: after a restart the Agent loaded generation $before, renewed it to $AGENT_RESTART_GENERATION, and the node carries sessions"
+}
+
+# A copy of the token-joined node's data dir runs elsewhere and renews first. When the real
+# Agent then renews from the generation it holds, the Control Plane sees a generation
+# mismatch: it locks the node and the identity, and the real Agent exits 3 - terminal, as
+# its exit-code contract says, rather than crash-looping. The clone renews first and the
+# real Agent second because that order is the one where the real Agent is refused; the
+# whole sequence runs right after a scheduled renewal so the TTL loop cannot interleave.
+# authz.decision events the CP recorded as denied by a lock for one node. A lock is checked
+# inside Authorize, before any dial to the node, so the decision names the lock as the reason
+# whether or not the node is reachable.
+locked_denials_for_node() {
+  api_ok GET "/v1/audit-events?action=authz.decision&outcome=denied&nodeId=$1" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items") or []
+print(sum(1 for e in items if (e.get("detail") or {}).get("reason") == "LOCKED"))'
+}
+
+assert_clone_locks_node() {
+  log "agent identity: a cloned data dir must lock the node in the CP and make the real Agent exit 3"
+  local D="$WORKDIR" generation locks out locked_before locked_after
+  mint_admin_token
+  locked_before="$(locked_denials_for_node "$AGENT_NODE_ID")"
+  [[ "$locked_before" == 0 ]] \
+    || die "the CP already recorded $locked_before lock denial(s) for node $AGENT_NODE_ID before any clone"
+  generation="$(await_agent_renewal "$AGENT_NODE_CONTAINER" "$(agent_generation "$AGENT_NODE_CONTAINER")" 180)"
+  rm -rf "$D/clone-data"
+  docker cp "$AGENT_NODE_CONTAINER:/agent/data" "$D/clone-data" || die "could not copy the agent's data dir"
+
+  start_joined_node "$AGENT_CLONE_CONTAINER" "$NODE_NAME" "$FS_AGENT_CLONE_NODE_PORT" token \
+    "$D/join/oidc" "$D/clone-data" identity-only
+  local deadline=$((SECONDS + 60))
+  until grep -q 'loaded persisted mTLS identity' <<<"$(container_agent_log "$AGENT_CLONE_CONTAINER")"; do
+    [[ $SECONDS -lt $deadline ]] \
+      || die "the clone never loaded the copied identity:\n$(container_agent_log "$AGENT_CLONE_CONTAINER" | tail -20)"
+    sleep 1
+  done
+  signal_agent_renew "$AGENT_CLONE_CONTAINER"
+  await_agent_renewal "$AGENT_CLONE_CONTAINER" "$generation" 60 >/dev/null
+
+  signal_agent_renew "$AGENT_NODE_CONTAINER"
+  deadline=$((SECONDS + 60))
+  until [[ -n "$(container_agent_exit "$AGENT_NODE_CONTAINER")" ]]; do
+    [[ $SECONDS -lt $deadline ]] || die "the real Agent did not exit after the clone renewed:\n$(agent_log | tail -20)"
+    sleep 1
+  done
+  [[ "$(container_agent_exit "$AGENT_NODE_CONTAINER")" == 3 ]] \
+    || die "the real Agent exited $(container_agent_exit "$AGENT_NODE_CONTAINER"), not 3:\n$(agent_log | tail -20)"
+  grep -q 'generation mismatch' <<<"$(agent_log)" \
+    || die "the real Agent exited 3 without logging the generation mismatch:\n$(agent_log | tail -20)"
+
+  mint_admin_token
+  locks="$(api_ok GET /v1/locks)"
+  NODE_ID_WANT="$AGENT_NODE_ID" python3 -c '
+import json, os, sys
+want = os.environ["NODE_ID_WANT"]
+for lock in json.load(sys.stdin).get("locks") or []:
+    target = lock.get("target") or {}
+    if want in (target.get("nodeIds") or []) and "clone" in (lock.get("reason") or ""):
+        sys.exit(0)
+sys.exit(1)' <<<"$locks" || die "no clone lock on node $AGENT_NODE_ID in the CP: $locks"
+  out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo SHOULD_NOT_RUN')" && die "a session to the locked node succeeded: $out"
+  ! grep -q SHOULD_NOT_RUN <<<"$out" || die "a command ran on the locked node: $out"
+  # The real Agent has exited, so the node is offline too: the refusal alone does not show
+  # the lock caused it. The Control Plane's decision record does.
+  deadline=$((SECONDS + 15))
+  until locked_after="$(locked_denials_for_node "$AGENT_NODE_ID")" && [[ "$locked_after" -gt 0 ]]; do
+    [[ $SECONDS -lt $deadline ]] \
+      || die "the refused session left no authz.decision denied with reason LOCKED for node $AGENT_NODE_ID"
+    sleep 1
+  done
+  ok "agent identity: the clone renewed first; the real Agent's renewal locked node $AGENT_NODE_ID in the CP (clone lock) and the Agent exited 3; the next session was denied by the CP with reason LOCKED ($locked_after decision(s), none before the clone)"
 }
 
 report_agent() {
@@ -2597,6 +2940,12 @@ $(printf '\033[32m========================================================\033[0
   Session       : ssh $NODE_LOGIN%$NODE_NAME@gw spliced through the Agent's own channel -
                   the Gateway holds no dial address for this node and never dialled it
   Recording     : exported over REST and opened with the offline customer private key
+  Renewal       : ${AGENT_IDENTITY_TTL} identity renewed on schedule to generation $AGENT_RENEWED_GENERATION;
+                  after an Agent restart, renewed on to $AGENT_RESTART_GENERATION from its persisted identity
+  Joins         : $AGENT_OIDC_NODE by OIDC workload token, $AGENT_MTLS_NODE by operator certificate,
+                  each carrying a session
+  Clone         : a copied data dir renewed first; the real Agent was locked as a clone
+                  in the CP and exited 3
   Logs          : $WORKDIR/{cp,gateway}.log, docker exec $AGENT_NODE_CONTAINER cat /agent/agent.log
 EOF
 }
