@@ -2109,6 +2109,55 @@ print(json.dumps({"target": {"nodeIds": [sys.argv[1]]}, "reason": "fullstack: lo
   ok "replicas: with replica B killed, the live session kept running ($before_ticks -> $after_ticks ticks), a new session established in ${HA_KILL_NEW_SESSION_SECS}s through replica A, and a lock on A ended the session in ${HA_KILL_LOCK_TEARDOWN_SECS}s"
 }
 
+# ── FR-AUTH-1 / FR-AUTH-5 (W-73): the one-time-passcode rung of the outer-leg ladder,
+# through the real Control Plane. An operator issues an OTP over REST; a stock OpenSSH client
+# that offers no key answers the Gateway's keyboard-interactive prompt with it, through
+# SSH_ASKPASS as a user typing it would, and the session runs. The same passcode is refused the
+# second time: it is single-use. A passcode that does not resolve falls through to the device
+# flow, which waits for a browser approval that never comes here, so the attempt is bounded by
+# `timeout` ($3 seconds) and the refusal is read from the Gateway's own record instead.
+otp_attempt() {
+  docker run --rm --network host -e SL_OTP="$1" --entrypoint sh "$CLIENT_IMAGE" -c "
+    printf '#!/bin/sh\necho \"\$SL_OTP\"\n' > /askpass.sh && chmod 755 /askpass.sh && \
+    SSH_ASKPASS=/askpass.sh SSH_ASKPASS_REQUIRE=force timeout ${3:-60} \
+      ssh -p $FS_GW_SSH_PORT -o PubkeyAuthentication=no -o PreferredAuthentications=keyboard-interactive \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=25 \
+        '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$2' < /dev/null" 2>&1
+}
+
+# gateway.log with the ANSI styling the Gateway puts around field names removed, so a
+# `key=value` field can be matched.
+gateway_log_plain() {
+  sed -E "s/$(printf '\033')\[[0-9;]*m//g" "$WORKDIR/gateway.log"
+}
+
+assert_otp_login() {
+  log "OTP: issue a one-time passcode over REST and log in with it, offering no key"
+  local issued otp out rc=0 before after marker="OTP_LOGIN_$$"
+  mint_admin_token
+  issued="$(api_ok POST /v1/otp "$(json identity "$CLIENT_IDENTITY" \
+    allowedPrincipals "%$(json_list "$NODE_LOGIN")" ttlSeconds %300)")"
+  otp="$(json_get "$issued" otp)"
+  [[ -n "$otp" ]] || die "POST /v1/otp returned no passcode: $issued"
+
+  before="$(gateway_log_plain | grep -c 'method=Otp' || true)"
+  out="$(otp_attempt "$otp" "echo $marker")" \
+    || die "an OTP login with a freshly issued passcode failed:\n$out\n--- gateway.log ---\n$(tail -20 "$WORKDIR/gateway.log")"
+  grep -q "$marker" <<<"$out" || die "the OTP session did not run the command: $out"
+  after="$(gateway_log_plain | grep -c 'method=Otp' || true)"
+  [[ "$after" -gt "$before" ]] \
+    || die "the session ran, but gateway.log records no OTP authentication for it - another method let it in"
+
+  before="$(gateway_log_plain | grep -c 'OTP did not resolve' || true)"
+  out="$(otp_attempt "$otp" 'echo OTP_REPLAY_SHOULD_NOT_RUN' 20)" || rc=$?
+  [[ $rc -ne 0 ]] || die "the same OTP authenticated a second time: $out"
+  ! grep -q OTP_REPLAY_SHOULD_NOT_RUN <<<"$out" || die "a replayed OTP ran a command: $out"
+  after="$(gateway_log_plain | grep -c 'OTP did not resolve' || true)"
+  [[ "$after" -gt "$before" ]] \
+    || die "the replay was not let in, but gateway.log does not show the Control Plane refusing the passcode"
+  ok "OTP: a passcode issued over REST logged a key-less client in through keyboard-interactive, and the Control Plane refused the same passcode on reuse"
+}
+
 # ── FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
 # SIGTERM the Gateway while a session is still running. With the shipped drain settings
 # (pre-drain grace 5s, deadline 30s) the session must end at the deadline, not before it
@@ -2225,6 +2274,7 @@ $(printf '\033[32m========================================================\033[0
                   recording key + WORM ratchet -> rule + pin -> gateway token -> node,
                   every step over REST with the database unreachable
   Session       : ssh $NODE_LOGIN%$NODE_NAME@gw ran on the node via the REAL CP Authorize decision
+  OTP           : a passcode issued over REST logged a key-less client in; reuse refused
   Recording     : exported over REST and opened with the offline customer private key
   Key Vault     : session CA rotated onto $KEYVAULT_URL over REST; a second session was
                   signed there (fail-closed proven with the vault stopped)
@@ -2576,6 +2626,7 @@ main() {
   assert_channel_revalidate
   assert_spill
   assert_deny_closed
+  assert_otp_login
 
   assert_keyvault_untouched_before_rotation
   adopt_session_ca_onto_keyvault
