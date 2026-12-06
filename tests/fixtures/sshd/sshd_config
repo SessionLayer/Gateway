@@ -29,3 +29,7 @@ X11UseLocalhost yes
 UsePAM no
 AllowUsers deploy dba
 AcceptEnv LANG LC_*
+# The Gateway multiplexes a connection's channels over one inner connection, so the
+# node must allow more than the Gateway's per-connection cap (16) for that cap, and
+# not sshd's default of 10, to be what a test meets.
+MaxSessions 64

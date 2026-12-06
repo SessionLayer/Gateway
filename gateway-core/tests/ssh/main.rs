@@ -4,6 +4,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod channel_cap_it;
 mod controlmaster_it;
 mod docker_e2e;
 mod forward_e2e;
