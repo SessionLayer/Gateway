@@ -2860,9 +2860,23 @@ assert_restart_then_renew() {
 # its exit-code contract says, rather than crash-looping. The clone renews first and the
 # real Agent second because that order is the one where the real Agent is refused; the
 # whole sequence runs right after a scheduled renewal so the TTL loop cannot interleave.
+# authz.decision events the CP recorded as denied by a lock for one node. A lock is checked
+# inside Authorize, before any dial to the node, so the decision names the lock as the reason
+# whether or not the node is reachable.
+locked_denials_for_node() {
+  api_ok GET "/v1/audit-events?action=authz.decision&outcome=denied&nodeId=$1" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items") or []
+print(sum(1 for e in items if (e.get("detail") or {}).get("reason") == "LOCKED"))'
+}
+
 assert_clone_locks_node() {
   log "agent identity: a cloned data dir must lock the node in the CP and make the real Agent exit 3"
-  local D="$WORKDIR" generation locks out
+  local D="$WORKDIR" generation locks out locked_before locked_after
+  mint_admin_token
+  locked_before="$(locked_denials_for_node "$AGENT_NODE_ID")"
+  [[ "$locked_before" == 0 ]] \
+    || die "the CP already recorded $locked_before lock denial(s) for node $AGENT_NODE_ID before any clone"
   generation="$(await_agent_renewal "$AGENT_NODE_CONTAINER" "$(agent_generation "$AGENT_NODE_CONTAINER")" 180)"
   rm -rf "$D/clone-data"
   docker cp "$AGENT_NODE_CONTAINER:/agent/data" "$D/clone-data" || die "could not copy the agent's data dir"
@@ -2901,7 +2915,15 @@ for lock in json.load(sys.stdin).get("locks") or []:
 sys.exit(1)' <<<"$locks" || die "no clone lock on node $AGENT_NODE_ID in the CP: $locks"
   out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo SHOULD_NOT_RUN')" && die "a session to the locked node succeeded: $out"
   ! grep -q SHOULD_NOT_RUN <<<"$out" || die "a command ran on the locked node: $out"
-  ok "agent identity: the clone renewed first; the real Agent's renewal locked node $AGENT_NODE_ID in the CP (clone lock) and the Agent exited 3; sessions to the node are refused"
+  # The real Agent has exited, so the node is offline too: the refusal alone does not show
+  # the lock caused it. The Control Plane's decision record does.
+  deadline=$((SECONDS + 15))
+  until locked_after="$(locked_denials_for_node "$AGENT_NODE_ID")" && [[ "$locked_after" -gt 0 ]]; do
+    [[ $SECONDS -lt $deadline ]] \
+      || die "the refused session left no authz.decision denied with reason LOCKED for node $AGENT_NODE_ID"
+    sleep 1
+  done
+  ok "agent identity: the clone renewed first; the real Agent's renewal locked node $AGENT_NODE_ID in the CP (clone lock) and the Agent exited 3; the next session was denied by the CP with reason LOCKED ($locked_after decision(s), none before the clone)"
 }
 
 report_agent() {
