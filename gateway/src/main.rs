@@ -410,10 +410,16 @@ async fn start_outer_leg(
         })?;
         recorder_cfg.spool_dir = Some(spool);
     }
-    let recorder_factory = Arc::new(ssh::recorder::RecorderFactoryImpl::new(
-        cpauth.clone(),
-        recorder_cfg,
-    )?);
+    // The recording hedge key (SLREC2 spec 6.2) lives with the Gateway's other
+    // long-term credentials and signs only its fixed tag.
+    let hedge_secret = ssh::recorder::hedge::load_or_create(
+        &cfg.data_dir.join("recording-hedge.key"),
+        &renew.current().gateway_id,
+    )?;
+    let recorder_factory = Arc::new(
+        ssh::recorder::RecorderFactoryImpl::new(cpauth.clone(), recorder_cfg)?
+            .with_hedge_secret(hedge_secret),
+    );
     let finalize_tracker = ssh::recorder::FinalizeTracker::default();
 
     let (agent_connector, served_relays) = match start_agent_transport(

@@ -42,6 +42,12 @@ PAIRS=(
   "wire/conformance/negotiation-vectors.json|proto/wire-conformance/negotiation-vectors.json"
   "conformance/grpc-negotiation-vectors.json|proto/conformance/grpc-negotiation-vectors.json"
   "conformance/decision-context.json|proto/conformance/decision-context.json"
+  "recording/vectors/slrec2-vectors.json|proto/recording-conformance/slrec2-vectors.json"
+  "recording/vectors/objects/complete-fpm-max.slrec|proto/recording-conformance/objects/complete-fpm-max.slrec"
+  "recording/vectors/objects/complete-many-frames.slrec|proto/recording-conformance/objects/complete-many-frames.slrec"
+  "recording/vectors/objects/frame-count-at-bound.slrec|proto/recording-conformance/objects/frame-count-at-bound.slrec"
+  "recording/vectors/objects/frame-count-full-plus-allowance.slrec|proto/recording-conformance/objects/frame-count-full-plus-allowance.slrec"
+  "recording/vectors/objects/frame-count-over-bound.slrec|proto/recording-conformance/objects/frame-count-over-bound.slrec"
 )
 
 
@@ -124,7 +130,7 @@ done
 # subtree, but it also vendors the whole subtree; we vendor a curated subset, so the
 # equivalent check is "nothing here that is not on the list".
 expected=$(for pair in "${PAIRS[@]}"; do echo "${pair##*|}"; done | sort -u)
-actual=$(find proto -type f \( -name '*.proto' -o -name '*.json' \) | sort)
+actual=$(find proto -type f \( -name '*.proto' -o -name '*.json' -o -name '*.slrec' \) | sort)
 if extra=$(comm -13 <(echo "$expected") <(echo "$actual")) && [ -n "$extra" ]; then
   echo "DRIFT: vendored file(s) not present in the curated set from ${repo}@${tag}:" >&2
   echo "$extra" | sed 's/^/  /' >&2

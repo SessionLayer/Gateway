@@ -19,12 +19,25 @@ impl EventCode {
     }
 }
 
-pub fn header_line(width: u16, height: u16, timestamp: u64) -> Vec<u8> {
+/// The payload's header record (SLREC2 spec 12.1 R3). The recording ID sits here, in
+/// the encrypted and hash-chained payload, so a reader can match the object to the
+/// Control Plane record it is filed under.
+pub fn header_line(
+    width: u16,
+    height: u16,
+    timestamp: u64,
+    recording_id: &str,
+    session_id: &str,
+) -> Vec<u8> {
     let mut line = serde_json::to_string(&serde_json::json!({
         "version": 2,
         "width": width,
         "height": height,
         "timestamp": timestamp,
+        "sessionlayer": {
+            "recording_id": recording_id,
+            "session_id": session_id,
+        },
     }))
     .expect("header serializes");
     line.push('\n');
@@ -87,6 +100,17 @@ impl Utf8Chunker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_line_carries_the_recording_and_session_ids() {
+        let line = header_line(80, 24, 1_700_000_000, "rec-1", "sess-1");
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
+        let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(v["version"], 2);
+        assert_eq!(v["sessionlayer"]["recording_id"], "rec-1");
+        assert_eq!(v["sessionlayer"]["session_id"], "sess-1");
+    }
 
     #[test]
     fn event_line_escapes_and_frames() {

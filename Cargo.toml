@@ -52,17 +52,22 @@ pem = "3"
 
 # Recorder crypto. All RustCrypto (MIT/Apache), already in the dependency graph;
 # `rsa` is deliberately NOT enabled (no ssh-key or russh feature that pulls it in is
-# on, so it is not even in Cargo.lock). ECIES-P256 seals the per-recording
-# AES-256-GCM data key to the customer-held public key so no platform key can
-# unwrap it.
-#   * p256 (ecdh + pkcs8): ephemeral-static ECDH + DER-SPKI customer key parsing.
-#   * hkdf + sha2: HKDF-SHA256 key derivation + the hash-chain / streaming digest.
-#   * aes-gcm: the AES-256-GCM data + key-wrap cipher (zeroizing key schedule).
+# on, so it is not even in Cargo.lock). SLREC2 seals the per-recording AES-256-GCM
+# data key to the customer-held public key with HPKE (RFC 9180, DHKEM(P-256,
+# HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM, gateway-core's recorder/hpke.rs), so no
+# platform key can unwrap it.
+#   * p256 (ecdh + pkcs8): the DHKEM and DER-SPKI customer key parsing.
+#   * hkdf + sha2: the HPKE key schedule, the RFC 8937 hedge, the hash chain and
+#     the content digest.
+#   * aes-gcm: the AES-256-GCM frame and key-wrap cipher (zeroizing key schedule).
 # The `ecdsa` feature (already-present transitive crates) also VERIFIES the CP's
 # ECDSA-P256/SHA-256 decision-context signature (decisionctx.rs).
 p256 = { version = "=0.14.0-rc.15", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
 hkdf = "0.13"
-sha2 = "0.11"
+# `zeroize`: SHA-256 states, and with them the HMAC inside every HKDF (the HPKE and
+# hedge PRKs; an HMAC is two SHA-256 cores and a block buffer), are erased when
+# dropped.
+sha2 = { version = "0.11", features = ["zeroize"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 
 x509-parser = { version = "0.18", features = ["verify"] }

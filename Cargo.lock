@@ -830,6 +830,7 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1174,6 +1175,7 @@ dependencies = [
 name = "gateway-core"
 version = "1.0.0-alpha.1"
 dependencies = [
+ "aes",
  "aes-gcm",
  "anyhow",
  "base64 0.23.1",
@@ -1197,6 +1199,7 @@ dependencies = [
  "rand_core 0.10.1",
  "rcgen",
  "russh",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

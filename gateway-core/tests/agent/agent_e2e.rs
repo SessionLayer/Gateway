@@ -641,7 +641,7 @@ async fn a_session_over_the_agent_path_is_still_recorded() -> anyhow::Result<()>
         .expect("an object key was issued");
     let (status, body) = docker::get_object(&s3, &object_key).await?;
     assert_eq!(status, 200, "the sealed recording is in the WORM store");
-    assert!(body.starts_with(b"SLREC1"), "the sealed-object envelope");
+    assert!(body.starts_with(b"SLREC2"), "the sealed-object envelope");
     assert!(
         !String::from_utf8_lossy(&body).contains(marker),
         "the object is sealed: the session plaintext is NOT readable in it"

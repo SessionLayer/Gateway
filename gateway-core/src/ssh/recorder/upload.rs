@@ -1,7 +1,6 @@
 //! WORM PUT of ciphertext (no SigV4, no web-PKI, operator CA only).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,59 +12,115 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use tokio::io::AsyncReadExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpStream;
 
-pub enum UploadSource {
-    Mem(Bytes),
-    File { path: PathBuf, len: u64 },
+use super::spool::SpoolBody;
+
+/// The object to upload: the committed bytes read back from the spool, then the FINAL
+/// frame. The bytes are hashed again as they stream out, and the PUT fails if they do
+/// not match the digest the writer computed, so what reaches the store is exactly
+/// what `content_digest` covers (spec 9.2 W12).
+pub struct UploadSource {
+    body: SpoolBody,
+    tail: Bytes,
+    digest: [u8; 32],
 }
 
 impl UploadSource {
-    fn content_length(&self) -> u64 {
-        match self {
-            UploadSource::Mem(b) => b.len() as u64,
-            UploadSource::File { len, .. } => *len,
+    pub fn new(body: SpoolBody, tail: &[u8], digest: [u8; 32]) -> Self {
+        Self {
+            body,
+            tail: Bytes::copy_from_slice(tail),
+            digest,
         }
     }
 
+    /// Bytes already in memory, uploaded as they are.
+    pub fn in_memory(bytes: Bytes) -> Self {
+        let digest = Sha256::digest(&bytes).into();
+        Self {
+            body: SpoolBody::Mem(bytes),
+            tail: Bytes::new(),
+            digest,
+        }
+    }
+
+    pub fn content_length(&self) -> u64 {
+        self.body.len() + self.tail.len() as u64
+    }
+
     fn body(&self) -> BoxBody<Bytes, std::io::Error> {
-        match self {
-            UploadSource::Mem(bytes) => Full::new(bytes.clone())
-                .map_err(|e: std::convert::Infallible| match e {})
-                .boxed(),
-            UploadSource::File { path, len } => {
+        match &self.body {
+            SpoolBody::Mem(bytes) => {
+                let mut all = Vec::with_capacity(bytes.len() + self.tail.len());
+                all.extend_from_slice(bytes);
+                all.extend_from_slice(&self.tail);
+                Full::new(Bytes::from(all))
+                    .map_err(|e: std::convert::Infallible| match e {})
+                    .boxed()
+            }
+            SpoolBody::File { file, len } => {
                 let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
-                let path = path.clone();
+                let file = file.try_clone();
+                let len = *len;
+                let tail = self.tail.clone();
+                let want = self.digest;
                 tokio::spawn(async move {
-                    match tokio::fs::File::open(&path).await {
-                        Ok(mut f) => {
-                            let mut buf = vec![0u8; 64 * 1024];
-                            loop {
-                                match f.read(&mut buf).await {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        if tx
-                                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                                            .await
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(Err(e)).await;
-                                        break;
-                                    }
-                                }
+                    let mut hasher = Sha256::new();
+                    let result = async {
+                        let mut f = tokio::fs::File::from_std(file?);
+                        f.seek(std::io::SeekFrom::Start(0)).await?;
+                        // Only the committed prefix: the file may also hold the FINAL
+                        // frame, or bytes of a failed append past the committed length.
+                        let mut f = f.take(len);
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut sent = 0u64;
+                        loop {
+                            let n = f.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                            sent += n as u64;
+                            if tx
+                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                                .await
+                                .is_err()
+                            {
+                                return Ok(false);
                             }
                         }
+                        if sent != len {
+                            return Err(std::io::Error::other(
+                                "recording spool is shorter than its committed length",
+                            ));
+                        }
+                        hasher.update(&tail);
+                        if <[u8; 32]>::from(hasher.finalize()) != want {
+                            return Err(std::io::Error::other(
+                                "recording spool changed after it was read back; upload refused",
+                            ));
+                        }
+                        Ok(true)
+                    }
+                    .await;
+                    match result {
+                        Ok(true) => {
+                            let _ = tx.send(Ok(tail)).await;
+                        }
+                        Ok(false) => {}
                         Err(e) => {
                             let _ = tx.send(Err(e)).await;
                         }
                     }
                 });
-                ChannelBody { rx, len: *len }.boxed()
+                ChannelBody {
+                    rx,
+                    len: self.content_length(),
+                }
+                .boxed()
             }
         }
     }
