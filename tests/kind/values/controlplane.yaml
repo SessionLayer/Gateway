@@ -15,24 +15,11 @@ recording:
     # The bucket is a path segment: bucket.seaweedfs.sessionlayer.svc does not
     # resolve in the cluster.
     pathStyleAccess: true
+    # The store's certificate chains to a private CA, the same ConfigMap the
+    # Gateway's ssh.recorder.uploadCa reads. Only the store's S3 client trusts it.
+    tls:
+      caBundle:
+        existingConfigMap: sl-worm-ca
 
 oidc:
   enabled: false
-
-# The store's certificate chains to a private CA. The Control Plane talks to the
-# store through the JVM's default trust, so it gets a truststore holding that CA.
-java:
-  toolOptions: >-
-    -XX:MaxRAMPercentage=75.0
-    -Djavax.net.ssl.trustStore=/etc/sessionlayer/worm-trust/truststore.p12
-    -Djavax.net.ssl.trustStoreType=PKCS12
-    -Djavax.net.ssl.trustStorePassword=changeit
-
-extraVolumes:
-  - name: worm-trust
-    secret:
-      secretName: sl-worm-truststore
-extraVolumeMounts:
-  - name: worm-trust
-    mountPath: /etc/sessionlayer/worm-trust
-    readOnly: true

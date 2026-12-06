@@ -3,7 +3,8 @@
 # rules (networkPolicy.wormCidrs) open port 443 only, which is where a production
 # S3 endpoint listens, and a policy port matches the pod's own port, not the
 # Service's. The certificate chains to a CA run.sh makes per run: the Gateway gets
-# it through ssh.recorder.uploadCa and the Control Plane through a JVM truststore.
+# it through ssh.recorder.uploadCa and the Control Plane through
+# recording.worm.tls.caBundle.
 apiVersion: v1
 kind: Service
 metadata:
