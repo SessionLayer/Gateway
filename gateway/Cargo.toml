@@ -31,7 +31,7 @@ clap = { workspace = true }
 # own runner. Each crate encapsulates its own `unsafe` FFI, so the workspace
 # `forbid(unsafe_code)` lint is upheld in our code.
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["user", "process", "resource", "mman"] }
+nix = { version = "0.32", default-features = false, features = ["user", "process", "resource", "mman"] }
 seccompiler = "0.5"
 landlock = "0.4"
 libc = "0.2"
