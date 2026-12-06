@@ -414,6 +414,87 @@ async fn sftp_transfer_is_audited() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_long_sftp_session_finalizes_with_bounded_audit_lists() -> anyhow::Result<()> {
+    use prost::Message;
+
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let (store, s3) = start_seaweedfs().await?;
+    cp.set_s3_target(s3);
+    let (cust_pub_der, _secret) = customer_keypair();
+    cp.set_customer_key(
+        "ck",
+        cust_pub_der,
+        KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
+    );
+
+    let pin = gen_key(Algorithm::Ed25519);
+    let host_key = gen_key(Algorithm::Ed25519);
+    grant(&cp, &pin);
+    cp.set_capabilities(
+        NODE_ID,
+        &[Capability::Shell, Capability::Exec, Capability::Sftp],
+    );
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    wire_node(&cp, &host_key, node_port);
+
+    let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config(RecorderConfig::default()))).await;
+    let client = client_container(&pin).await;
+
+    // More operations than one audit list may carry, each a separate audited SFTP request.
+    const OPS: usize = 4200;
+    let script = format!(
+        "set -e; for i in $(seq 1 {OPS}); do echo \"mkdir /tmp/d$i\"; done > /tmp/batch; \
+         echo quit >> /tmp/batch; \
+         sftp -i /root/pin_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+         -o UserKnownHostsFile=/dev/null -o BatchMode=yes -P {gw_port} -b /tmp/batch deploy%node-e2e@127.0.0.1"
+    );
+    let (code, _o, stderr) = ssh_exec(&client, vec!["sh".into(), "-c".into(), script]).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "the sftp batch must succeed; stderr={stderr}"
+    );
+
+    let fin = await_finalized(&cp).await;
+    assert_eq!(
+        fin.status,
+        RecordingStatus::Finalized as i32,
+        "the recording is committed, not lost to the finalize's size"
+    );
+    assert_eq!(fin.sftp_audit.len(), 4096, "the entry bound");
+    assert!(
+        fin.sftp_audit.len() as u64 + fin.sftp_audit_omitted >= OPS as u64,
+        "every operation is either listed or counted: kept {} + omitted {}",
+        fin.sftp_audit.len(),
+        fin.sftp_audit_omitted
+    );
+    assert_eq!(fin.tunnel_audit_omitted, 0);
+    let mkdirs: Vec<_> = fin
+        .sftp_audit
+        .iter()
+        .filter(|a| a.operation == "mkdir")
+        .collect();
+    assert!(
+        mkdirs.first().is_some_and(|a| a.path.ends_with("/d1")),
+        "the first operations are the ones kept"
+    );
+    let size = fin.encoded_len();
+    assert!(
+        size > 64 * 1024,
+        "large enough to have exceeded the old 64 KiB limit: {size}"
+    );
+    assert!(
+        size <= 4 * 1024 * 1024,
+        "within the CP's 4 MiB limit: {size}"
+    );
+
+    drop(node);
+    drop(store);
+    Ok(())
+}
+
+#[tokio::test]
 async fn strict_mode_refuses_when_no_customer_key() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;

@@ -1,4 +1,5 @@
 pub mod asciicast;
+mod audit_list;
 pub mod chain;
 pub mod scp;
 pub mod seal;
@@ -32,6 +33,7 @@ use crate::ssh::bridge::{
 use crate::ssh::outcome::RECORDING_UNAVAILABLE;
 
 use asciicast::{EventCode, Utf8Chunker};
+use audit_list::BoundedAuditList;
 use chain::HashChain;
 use scp::ScpDecoder;
 use seal::RecordingCipher;
@@ -104,8 +106,8 @@ struct Capture<K: Eq + std::hash::Hash + Copy> {
     frame_size: usize,
     pending_pt: Zeroizing<Vec<u8>>,
     channels: HashMap<K, ChannelRec>,
-    sftp_audit: Vec<FileTransferAudit>,
-    tunnel_audit: Vec<TunnelAudit>,
+    sftp_audit: BoundedAuditList<FileTransferAudit>,
+    tunnel_audit: BoundedAuditList<TunnelAudit>,
     failed: Option<String>,
     finalized: bool,
 }
@@ -117,7 +119,9 @@ struct FinalizedObject {
     content_digest: String,
     byte_len: i64,
     audits: Vec<FileTransferAudit>,
+    audits_omitted: u64,
     tunnel_audits: Vec<TunnelAudit>,
+    tunnel_audits_omitted: u64,
 }
 
 impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
@@ -147,8 +151,8 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
             frame_size: config.frame_plaintext_bytes.max(1),
             pending_pt: Zeroizing::new(Vec::new()),
             channels: HashMap::new(),
-            sftp_audit: Vec::new(),
-            tunnel_audit: Vec::new(),
+            sftp_audit: BoundedAuditList::sftp(),
+            tunnel_audit: BoundedAuditList::tunnel(),
             failed: None,
             finalized: false,
         })
@@ -354,14 +358,18 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
             self.drain_channel(ch);
         }
         let capture_failed = self.failed.is_some() || self.seal_remaining().is_err();
+        let (audits, audits_omitted) = self.sftp_audit.take();
+        let (tunnel_audits, tunnel_audits_omitted) = self.tunnel_audit.take();
         FinalizedObject {
             source: self.spool.close(),
             capture_failed,
             chain_head: self.chain.head_hex(),
             content_digest: self.spool.content_digest_hex(),
             byte_len: self.spool.len() as i64,
-            audits: std::mem::take(&mut self.sftp_audit),
-            tunnel_audits: std::mem::take(&mut self.tunnel_audit),
+            audits,
+            audits_omitted,
+            tunnel_audits,
+            tunnel_audits_omitted,
         }
     }
 
@@ -689,9 +697,21 @@ impl SessionRecorder for Recorder {
                 sftp_audit: prepared.audits,
                 tunnel_audit: prepared.tunnel_audits,
                 object_version_id: object_version_id.unwrap_or_default(),
-                sftp_audit_omitted: 0,
-                tunnel_audit_omitted: 0,
+                sftp_audit_omitted: prepared.audits_omitted,
+                tunnel_audit_omitted: prepared.tunnel_audits_omitted,
             };
+            if prepared.audits_omitted > 0 || prepared.tunnel_audits_omitted > 0 {
+                // The recording still has a marker for every operation; only the per-event
+                // audit rows are incomplete, and the CP records these counts with the finalize.
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    recording_id = %self.recording_id,
+                    sftp_audit_omitted = prepared.audits_omitted,
+                    tunnel_audit_omitted = prepared.tunnel_audits_omitted,
+                    outcome = "audit_list_truncated",
+                    "audit lists reached their bound; the finalize carries the first entries and the omitted counts"
+                );
+            }
             match self.finalize_recording_with_retry(req).await {
                 Ok(_) if status == RecordingStatus::Finalized => tracing::info!(
                     session_id = %self.session_id,
