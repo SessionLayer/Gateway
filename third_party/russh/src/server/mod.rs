@@ -319,11 +319,12 @@ pub trait Handler: Sized {
     /// [SessionLayer patch] Check authentication using the "publickey" method
     /// for a plain public key, with the FIDO assertion of its signature. russh
     /// calls this, not [`Handler::auth_publickey`], once the signature has been
-    /// verified. `sk_assertion` is `Some` exactly when the key and the signature
-    /// are the same security-key (`sk-*`) algorithm. A handler that requires user
-    /// presence or user verification checks them here, as sshd does after its
-    /// signature check: nothing earlier does. The default ignores the assertion
-    /// and calls [`Handler::auth_publickey`].
+    /// verified. `sk_assertion` is `Some` exactly when the key is a security key
+    /// (`sk-*`): russh refuses a security-key signature labelled with any other
+    /// algorithm before this point. A handler that requires user presence or
+    /// user verification checks them here, as sshd does after its signature
+    /// check: nothing earlier does. The default ignores the assertion and calls
+    /// [`Handler::auth_publickey`].
     #[allow(unused_variables)]
     fn auth_publickey_with_sk_assertion(
         &mut self,
@@ -347,6 +348,23 @@ pub trait Handler: Sized {
         certificate: &Certificate,
     ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
         async { Ok(Auth::reject()) }
+    }
+
+    /// [SessionLayer patch] Check authentication using an OpenSSH certificate,
+    /// with the FIDO assertion of its signature: as
+    /// [`Handler::auth_publickey_with_sk_assertion`], for a certificate whose
+    /// certified key is a security key (`sk-*-cert-v01@openssh.com`). russh calls
+    /// this, not [`Handler::auth_openssh_certificate`], once the signature has
+    /// been verified. The default ignores the assertion and calls
+    /// [`Handler::auth_openssh_certificate`].
+    #[allow(unused_variables)]
+    fn auth_openssh_certificate_with_sk_assertion(
+        &mut self,
+        user: &str,
+        certificate: &Certificate,
+        sk_assertion: Option<SkAssertion>,
+    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+        self.auth_openssh_certificate(user, certificate)
     }
 
     /// Check authentication using the "keyboard-interactive"

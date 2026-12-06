@@ -29,32 +29,50 @@ or drops it with the reason recorded here.
 - **Why:** upstream replied unconditionally. For a client that pipelines global
   requests, that made it unclear which request a reply answered.
 
-## 3. Security-key assertion for public-key authentication
+## 3. Security-key assertion for public-key and certificate authentication
 
 - **Files:** `src/server/mod.rs` (`SkAssertion`,
-  `Handler::auth_publickey_with_sk_assertion`), `src/server/encrypted.rs`
-  (`sk_assertion` and its one call site).
-- **What:** after russh verifies a plain public key's signature, it calls
-  `auth_publickey_with_sk_assertion(user, key, sk_assertion)` instead of
-  `auth_publickey`. `sk_assertion` is the flags byte and counter of an `sk-*`
-  signature (OpenSSH PROTOCOL.u2f). The default implementation ignores it and calls
-  `auth_publickey`, so a handler that does not override it behaves as upstream.
+  `Handler::auth_publickey_with_sk_assertion`,
+  `Handler::auth_openssh_certificate_with_sk_assertion`) and
+  `src/server/encrypted.rs` (`is_security_key`, `sk_assertion`, the signature-type
+  check, and the dispatch to the two hooks).
+- **What:**
+  - After russh verifies a publickey signature, it calls
+    `auth_publickey_with_sk_assertion(user, key, sk_assertion)` instead of
+    `auth_publickey`. For a certificate it calls
+    `auth_openssh_certificate_with_sk_assertion(user, cert, sk_assertion)` instead of
+    `auth_openssh_certificate`.
+  - `sk_assertion` is the flags byte and counter of an `sk-*` signature (OpenSSH
+    PROTOCOL.u2f). It is `Some` exactly when the signing key (the certified key, for
+    a certificate) is `sk-ssh-ed25519@openssh.com` or
+    `sk-ecdsa-sha2-nistp256@openssh.com`.
+  - Both defaults ignore the assertion and call the upstream method, so a handler
+    that overrides neither behaves as upstream. The policy is the handler's.
+- **Signature type:** a security-key signature must name its key's own algorithm,
+  as sshd requires. `ssh-key`'s sk verifier splits the trailing flags and counter
+  off whatever the signature is labelled, so a signature relabelled
+  `x@example.com`, `ssh-ed25519` or `*-cert-v01@openssh.com` would verify with no
+  assertion attached. russh now refuses it as an invalid signature, before any
+  handler runs.
 - **Why:** `ssh-key` verifies an `sk-*` signature over its flags and counter but
-  never checks the flag bits, and upstream russh hands the handler only the key. So
-  nothing could check user presence (0x01) or user verification (0x04), which
-  break-glass requires (FR-ACC-6, Q-8=a; the check sshd makes in
-  `auth2-pubkey.c`).
+  never checks the flag bits, and upstream russh hands the handler only the key or
+  certificate. So nothing could check user presence (0x01) or user verification
+  (0x04). The Gateway requires user presence for every security key on every path,
+  sshd's default (`auth2-pubkey.c`). Break-glass also requires user verification
+  (FR-ACC-6, Q-8=a).
 - **Binding:** the flags are read from the same bytes the verifier checked: the
-  five-byte tail of the verified `Signature::as_bytes()`, which `ssh-key`'s
-  verifier splits off and signs over. They are read only when the key is
-  `sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com` and the
-  signature names the same algorithm. Any other key, and certificates, get `None`.
+  five-byte tail of the verified `Signature::as_bytes()`, which `ssh-key`'s verifier
+  splits off and signs over. They are read only after the signature-type check
+  above.
 - **Tests:** `src/server/encrypted.rs` (`mod tests`):
   - a valid UP-only signature is refused by a handler that requires UP and UV;
   - a valid UP+UV signature is accepted;
   - flipped flag bits fail verification, so the handler is never reached;
+  - a relabelled sk signature is refused even by a handler that accepts anything;
+  - an sk certificate login hands the certificate hook its assertion;
   - a non-`sk` key never yields an assertion;
   - a handler that implements only `auth_publickey` still runs.
 
-  End to end with OpenSSH's `sk-dummy`:
-  `gateway-core/tests/lifecycle/breakglass_it.rs`.
+  The Gateway's policy: `gateway-core/src/ssh/handler.rs` (unit tests) and
+  `gateway-core/tests/lifecycle/breakglass_it.rs` (handler-level, and end to end
+  with OpenSSH's `sk-dummy`).
