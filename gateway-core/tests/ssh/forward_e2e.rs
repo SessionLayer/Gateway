@@ -23,6 +23,58 @@ const NODE_IMAGE: &str = "sessionlayer-gw-testnode";
 const NODE_TAG: &str = "test";
 const NODE_ID: &str = "node-e2e";
 
+// The client containers run on the host network, so a `-L` port here is a port on the runner
+// itself, shared with every test nextest runs alongside this one: two tests on one port turn
+// into "Address already in use" for whichever binds second. Each test owns its ports, kept
+// distinct by `host_listener_ports_are_distinct`. (The `-R` ports bind inside the node
+// container's own network namespace and cannot collide.)
+const GRANTED_FORWARD_PORT: u16 = 15122;
+const RECORDED_FORWARD_PORT: u16 = 15322;
+const LOCKED_FORWARD_PORT: u16 = 15422;
+const NESTED_PROXYJUMP_PORT: u16 = 15622;
+const RELABEL_FIRST_PORT: u16 = 15722;
+const RELABEL_SECOND_PORT: u16 = 15723;
+const HOST_LISTENER_PORTS: [u16; 6] = [
+    GRANTED_FORWARD_PORT,
+    RECORDED_FORWARD_PORT,
+    LOCKED_FORWARD_PORT,
+    NESTED_PROXYJUMP_PORT,
+    RELABEL_FIRST_PORT,
+    RELABEL_SECOND_PORT,
+];
+
+#[test]
+fn host_listener_ports_are_distinct() {
+    let mut ports = HOST_LISTENER_PORTS.to_vec();
+    ports.sort_unstable();
+    ports.dedup();
+    assert_eq!(
+        ports.len(),
+        HOST_LISTENER_PORTS.len(),
+        "two tests share a host listener port: {HOST_LISTENER_PORTS:?}"
+    );
+}
+
+/// `probe <port>` connects to a local forward's listener and prints `PROBE=connected` followed
+/// by the first 15 bytes the far end sends - the node's SSH banner when the channel was
+/// admitted, nothing (EOF) when it was refused. It retries only while nothing is listening yet,
+/// up to 20 s, then prints `PROBE=not-listening`; a read that never ends prints
+/// `PROBE=read-failed:<rc>`. Every outcome is printed, so a caller can tell a refused channel
+/// from a forward that never came up instead of reading both as "no banner".
+const PROBE_FN: &str = r#"probe() {
+  local port=$1 end=$((SECONDS + 20)) rc
+  while :; do
+    ( exec 2>/dev/null 3<>"/dev/tcp/127.0.0.1/$port" || exit 7
+      echo PROBE=connected
+      timeout 15 head -c 15 <&3 ) && return 0
+    rc=$?
+    if [ "$rc" -ne 7 ]; then echo "PROBE=read-failed:$rc"; return 0; fi
+    if [ "$SECONDS" -ge "$end" ]; then echo PROBE=not-listening; return 0; fi
+    sleep 0.2
+  done
+}
+"#;
+
 fn init_tracing() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -145,6 +197,54 @@ async fn start_gateway(
         let _ = rx.await;
     }));
     (port, tx)
+}
+
+/// [`start_gateway`], also handing back the Gateway's lock set so a test can wait for the lock
+/// feed to deliver what it relies on.
+async fn start_gateway_observed(
+    cp: &MockCp,
+    config: Arc<SshServerConfig>,
+    recorder: RecorderChoice,
+) -> (
+    u16,
+    tokio::sync::oneshot::Sender<()>,
+    Arc<gateway_core::ssh::locks::LockSet>,
+) {
+    let connector = Arc::new(ssh::connector::AgentlessDial::new(Duration::from_secs(
+        config.inner.connect_timeout_secs,
+    )));
+    let deps = crate::support::outer_leg_deps_with(cp, config.clone(), connector, recorder).await;
+    let lock_set = deps.lock_set.clone();
+    let server = ssh::bind(config, deps).await.unwrap();
+    let port = server.local_addr().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+    (port, tx, lock_set)
+}
+
+async fn await_gateway_holds_lock(
+    lock_set: &gateway_core::ssh::locks::LockSet,
+    node_label: &str,
+    lock_id: &str,
+) {
+    let bindings =
+        gateway_core::ssh::locks::LockBindings::from_context(&gateway_core::pb::DecisionContext {
+            node_labels: vec![node_label.to_string()],
+            ..Default::default()
+        });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if lock_set.matching(&bindings).map(|l| l.lock_id).as_deref() == Some(lock_id) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lock feed never delivered {lock_id} to the Gateway"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn gw_config(recorder: RecorderConfig) -> SshServerConfig {
@@ -276,7 +376,7 @@ async fn local_forward_reaches_node_only_when_granted() -> anyhow::Result<()> {
     let denied = client_container(&pin).await;
     let (_c, out_denied, _e) = exec(
         &denied,
-        local_forward_script(gw_port, 15122, "127.0.0.1:22"),
+        local_forward_script(gw_port, GRANTED_FORWARD_PORT, "127.0.0.1:22"),
     )
     .await;
     let banner_denied = out_denied.split("===SSHLOG===").next().unwrap_or("");
@@ -287,7 +387,11 @@ async fn local_forward_reaches_node_only_when_granted() -> anyhow::Result<()> {
 
     cp.set_capabilities(NODE_ID, &[Capability::Shell, Capability::PortForwardLocal]);
     let ok = client_container(&pin).await;
-    let (_c, out_ok, _e) = exec(&ok, local_forward_script(gw_port, 15122, "127.0.0.1:22")).await;
+    let (_c, out_ok, _e) = exec(
+        &ok,
+        local_forward_script(gw_port, GRANTED_FORWARD_PORT, "127.0.0.1:22"),
+    )
+    .await;
     let banner_ok = out_ok.split("===SSHLOG===").next().unwrap_or("");
     assert!(
         banner_ok.contains("SSH-2.0"),
@@ -789,11 +893,12 @@ async fn nested_proxyjump_forward_refused_even_with_full_grant() -> anyhow::Resu
         vec![
             "bash".into(),
             "-c".into(),
-            "ssh -F /root/ssh_config -v -L 15622:127.0.0.1:22 node-e2e 'echo NESTED_OK; sleep 8' >/tmp/ssh.log 2>&1 & \
-             SSHPID=$!; sleep 5; \
-             (exec 3<>/dev/tcp/127.0.0.1/15622; head -c 15 <&3) 2>/dev/null || true; \
-             echo; echo '===SSHLOG==='; wait $SSHPID; cat /tmp/ssh.log"
-                .to_string(),
+            format!(
+                "ssh -F /root/ssh_config -v -L {NESTED_PROXYJUMP_PORT}:127.0.0.1:22 node-e2e 'echo NESTED_OK; sleep 8' >/tmp/ssh.log 2>&1 & \
+                 SSHPID=$!; sleep 5; \
+                 (exec 3<>/dev/tcp/127.0.0.1/{NESTED_PROXYJUMP_PORT}; head -c 15 <&3) 2>/dev/null || true; \
+                 echo; echo '===SSHLOG==='; wait $SSHPID; cat /tmp/ssh.log"
+            ),
         ],
     )
     .await;
@@ -841,7 +946,7 @@ async fn local_forward_records_metadata_only() -> anyhow::Result<()> {
     let client = client_container(&pin).await;
     let (_c, out, _e) = exec(
         &client,
-        local_forward_script(gw_port, 15322, "127.0.0.1:22"),
+        local_forward_script(gw_port, RECORDED_FORWARD_PORT, "127.0.0.1:22"),
     )
     .await;
     let banner = out.split("===SSHLOG===").next().unwrap_or("");
@@ -927,7 +1032,7 @@ async fn a_lock_tears_down_a_live_forward() -> anyhow::Result<()> {
         &client,
         ssh_cmd(
             gw_port,
-            &["-L", "15422:127.0.0.1:22"],
+            &["-L", &format!("{LOCKED_FORWARD_PORT}:127.0.0.1:22")],
             "sh -c 'echo READY; sleep 60'",
         ),
     )
@@ -951,28 +1056,28 @@ fn master_local_forward_script(gw_port: u16, lport: u16, target: &str) -> Vec<St
         "bash".into(),
         "-c".into(),
         format!(
-            "ssh {opts} -v -N -f -M -S /tmp/cm -L {lport}:{target} deploy%node-e2e@127.0.0.1 \
-             >/tmp/ssh1.log 2>&1; \
-             sleep 2; \
-             (exec 3<>/dev/tcp/127.0.0.1/{lport}; head -c 15 <&3) 2>/dev/null || true; \
+            "{PROBE_FN} \
+             ssh {opts} -v -N -f -M -S /tmp/cm -L {lport}:{target} deploy%node-e2e@127.0.0.1 \
+             >/tmp/ssh1.log 2>&1; echo \"SSH_EXIT=$?\"; \
+             probe {lport}; \
              echo; echo '===SSHLOG==='; cat /tmp/ssh1.log"
         ),
     ]
 }
 
-/// A second local forward added to the ALREADY-RUNNING master above (`-S ctl`,
-/// no `-M`, no new TCP/SSH connection) -- the channel this opens is the one whose
-/// admission proves whether the live session, not just a new one, is re-checked.
+/// A second local forward added to the ALREADY-RUNNING master above (`-O forward`: no new
+/// TCP/SSH connection) -- the channel this opens is the one whose admission proves whether
+/// the live session, not just a new one, is re-checked.
 fn second_local_forward_via_master(gw_port: u16, lport: u16, target: &str) -> Vec<String> {
     let opts = ssh_opts(gw_port);
     vec![
         "bash".into(),
         "-c".into(),
         format!(
-            "ssh {opts} -N -f -S /tmp/cm -L {lport}:{target} deploy%node-e2e@127.0.0.1 \
-             >/tmp/ssh2.log 2>&1; \
-             sleep 2; \
-             (exec 3<>/dev/tcp/127.0.0.1/{lport}; head -c 15 <&3) 2>/dev/null || true; \
+            "{PROBE_FN} \
+             ssh {opts} -S /tmp/cm -O forward -L {lport}:{target} deploy%node-e2e@127.0.0.1 \
+             >/tmp/ssh2.log 2>&1; echo \"SSH_EXIT=$?\"; \
+             probe {lport}; \
              echo; echo '===SSHLOG==='; cat /tmp/ssh2.log"
         ),
     ]
@@ -1005,22 +1110,26 @@ async fn relabeling_a_node_mid_session_is_caught_at_the_next_recheck() -> anyhow
     });
     let (node, node_port) = start_node(&cp, &host_key).await?;
     wire_node(&cp, &host_key, node_port);
-    let (gw_port, _sd) = start_gateway(
+    let (gw_port, _sd, lock_set) = start_gateway_observed(
         &cp,
         Arc::new(gw_config(RecorderConfig::default())),
         RecorderChoice::Null,
     )
     .await;
+    // The mock CP does not deny on locks, so the refusal below rests entirely on the Gateway's
+    // own lock set, which only the background lock feed fills. Wait until the Gateway holds the
+    // lock rather than assume the feed has caught up.
+    await_gateway_holds_lock(&lock_set, "tier=quarantine", "lock-relabel-1").await;
 
     let client = client_container(&pin).await;
     let (_c, out_first, _e) = exec(
         &client,
-        master_local_forward_script(gw_port, 15622, "127.0.0.1:22"),
+        master_local_forward_script(gw_port, RELABEL_FIRST_PORT, "127.0.0.1:22"),
     )
     .await;
     let banner_first = out_first.split("===SSHLOG===").next().unwrap_or("");
     assert!(
-        banner_first.contains("SSH-2.0"),
+        banner_first.contains("PROBE=connected") && banner_first.contains("SSH-2.0"),
         "the first forward, before relabeling, must reach the node (full output: {out_first})"
     );
 
@@ -1028,10 +1137,21 @@ async fn relabeling_a_node_mid_session_is_caught_at_the_next_recheck() -> anyhow
 
     let (_c, out_second, _e) = exec(
         &client,
-        second_local_forward_via_master(gw_port, 15623, "127.0.0.1:22"),
+        second_local_forward_via_master(gw_port, RELABEL_SECOND_PORT, "127.0.0.1:22"),
     )
     .await;
     let banner_second = out_second.split("===SSHLOG===").next().unwrap_or("");
+    // The forward has to be listening and the read has to end, or "no banner" proves nothing:
+    // a forward that never came up and a refused channel would look the same.
+    assert!(
+        banner_second.contains("SSH_EXIT=0") && banner_second.contains("PROBE=connected"),
+        "the second forward must be added to the live master and accept the probe, so its \
+         channel open actually reaches the Gateway (full output: {out_second})"
+    );
+    assert!(
+        !banner_second.contains("PROBE=read-failed"),
+        "a refused channel closes the probe; it must not hang (full output: {out_second})"
+    );
     assert!(
         !banner_second.contains("SSH-2.0"),
         "a relabel into a locked facet must refuse the NEXT channel on the live \

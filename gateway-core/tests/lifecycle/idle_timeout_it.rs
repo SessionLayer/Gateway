@@ -19,6 +19,29 @@ const CLIENT_IMAGE: &str = "sessionlayer-gw-sshclient:test";
 const NODE_IMAGE: &str = "sessionlayer-gw-testnode:test";
 const NODE_ID: &str = "node-idle";
 
+// The Gateway's idle clock works in whole seconds: activity is stamped with the current second,
+// rounded down, and the watchdog sleeps whole seconds. A bound of B therefore ends a session
+// between B-1 and B+1 seconds after its last forwarded byte, and every timing below is derived
+// from that, not from what a quiet machine happens to do.
+//
+// The clock also starts at admission, before the inner leg is dialled and the command started,
+// so the tightened bound has to cover that window on a loaded runner as well as the gaps
+// between output lines.
+const TIGHT_IDLE_SECS: u64 = 10;
+// One line a second leaves the active session TIGHT_IDLE_SECS - 2 seconds of slack per gap
+// against the bound's earliest firing, and it runs 1.5x the bound, so only output keeps it up.
+const ACTIVE_LINES: u64 = 15;
+// The static bound the loosening scenario must stay at. Far enough above TIGHT_IDLE_SECS that
+// "torn down at the static bound" and "torn down by a stale tightened bound" cannot overlap
+// even with the second of rounding and a slow start on each.
+const STATIC_IDLE_SECS: u64 = 20;
+// SSH keepalives every 2 s: protocol traffic that forwards no bytes, so it must not count as
+// activity. It also keeps the outer transport busy. That transport has an inactivity timer of
+// its own, set to the same static `inner.max_session_idle_secs`; when the static bound is the
+// effective one, a silent client lets that timer race the Gateway's idle watchdog and end the
+// session as CLOSED. Only the watchdog attributes IDLE_TIMEOUT, which is what this test checks.
+const CLIENT_KEEPALIVE_SECS: u64 = 2;
+
 struct KeyMat {
     private_openssh: String,
     public_line: String,
@@ -155,6 +178,8 @@ async fn ssh_run(
         "UserKnownHostsFile=/dev/null".to_string(),
         "-o".to_string(),
         "ConnectTimeout=30".to_string(),
+        "-o".to_string(),
+        format!("ServerAliveInterval={CLIENT_KEEPALIVE_SECS}"),
         format!("deploy%{NODE_ID}@127.0.0.1"),
         command.to_string(),
     ];
@@ -199,7 +224,7 @@ async fn per_identity_idle_timeout_tightens_and_never_loosens() -> anyhow::Resul
     let client = client_container(&pin).await;
 
     let (gw, sd) = start_gateway(&cp, Arc::new(gw_config(120, 60))).await;
-    cp.set_idle_timeout(6);
+    cp.set_idle_timeout(TIGHT_IDLE_SECS as i64);
     let started = Instant::now();
     let (code, stdout, _stderr) =
         ssh_run(&client, gw, "sh -c 'echo UP; sleep 40; echo DONE_TIGHT'").await;
@@ -215,7 +240,7 @@ async fn per_identity_idle_timeout_tightens_and_never_loosens() -> anyhow::Resul
     );
     assert!(
         elapsed < Duration::from_secs(25),
-        "teardown at the TIGHTENED bound (~6s idle), nowhere near the 120s static bound or the 40s sleep; elapsed={elapsed:?}"
+        "teardown at the TIGHTENED bound (~{TIGHT_IDLE_SECS}s idle, keepalives notwithstanding), nowhere near the 120s static bound or the 40s sleep; elapsed={elapsed:?}"
     );
     let sid = cp.last_authorize_request().unwrap().session_id;
     let n = wait_for_end(&cp, &sid).await;
@@ -229,7 +254,9 @@ async fn per_identity_idle_timeout_tightens_and_never_loosens() -> anyhow::Resul
     let (code, stdout, stderr) = ssh_run(
         &client,
         gw,
-        "sh -c 'for i in 1 2 3 4 5 6 7; do echo T$i; sleep 2; done; echo DONE_ACTIVE'",
+        &format!(
+            "sh -c 'i=0; while [ $i -lt {ACTIVE_LINES} ]; do echo T$i; i=$((i+1)); sleep 1; done; echo DONE_ACTIVE'"
+        ),
     )
     .await;
     assert_eq!(
@@ -239,14 +266,15 @@ async fn per_identity_idle_timeout_tightens_and_never_loosens() -> anyhow::Resul
     );
     assert!(
         stdout.contains("DONE_ACTIVE"),
-        "the ~14s active session outlives the 6s idle bound; stdout={stdout:?}"
+        "the ~{ACTIVE_LINES}s active session outlives the {TIGHT_IDLE_SECS}s idle bound; stdout={stdout:?}"
     );
     let sid_active = cp.last_authorize_request().unwrap().session_id;
     let n = wait_for_end(&cp, &sid_active).await;
     assert_eq!(n.reason, SessionEndReason::Closed as i32);
     drop(sd);
 
-    let (gw, sd) = start_gateway(&cp, Arc::new(gw_config(15, 15))).await;
+    let (gw, sd) =
+        start_gateway(&cp, Arc::new(gw_config(STATIC_IDLE_SECS, STATIC_IDLE_SECS))).await;
     cp.set_idle_timeout(600);
     let started = Instant::now();
     let (code, stdout, _stderr) =
@@ -259,15 +287,17 @@ async fn per_identity_idle_timeout_tightens_and_never_loosens() -> anyhow::Resul
     );
     assert!(
         !stdout.contains("DONE_LOOSE"),
-        "the static 15s bound still tears the idle session down; stdout={stdout:?}"
+        "the static {STATIC_IDLE_SECS}s bound still tears the idle session down; stdout={stdout:?}"
     );
+    // A lower bound on elapsed time is safe: the watchdog can fire no earlier than
+    // STATIC_IDLE_SECS - 1 after the session's first output.
     assert!(
-        elapsed >= Duration::from_secs(13),
-        "the session lives to the STATIC bound (not the tightened 6s of the earlier scenario); elapsed={elapsed:?}"
+        elapsed >= Duration::from_secs(STATIC_IDLE_SECS - 2),
+        "the session lives to the STATIC bound (not the tightened {TIGHT_IDLE_SECS}s of the earlier scenario); elapsed={elapsed:?}"
     );
     assert!(
         elapsed < Duration::from_secs(45),
-        "the 600s context value must not extend the 15s static bound; elapsed={elapsed:?}"
+        "the 600s context value must not extend the {STATIC_IDLE_SECS}s static bound; elapsed={elapsed:?}"
     );
     let sid_loose = cp.last_authorize_request().unwrap().session_id;
     let n = wait_for_end(&cp, &sid_loose).await;
