@@ -1,0 +1,11 @@
+{
+  "identities": [
+    {
+      "name": "sessionlayer",
+      "credentials": [
+        { "accessKey": "sessionlayer", "secretKey": "sessionlayer-dev-secret" }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}
