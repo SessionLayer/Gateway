@@ -848,10 +848,12 @@ for role in json.load(sys.stdin).get("items") or []:
 # Mint a machine bearer from the public client-credentials endpoint. Request and response
 # are OAuth2 snake_case; the Control Plane self-signs and self-verifies with a key
 # regenerated per boot, so this has to be re-run after any Control Plane restart.
+# RFC 6749 §4.4.2: a form-encoded client-credentials request, the client authenticating with
+# HTTP Basic (client_secret_basic, §2.3.1). The token endpoint refuses a JSON body.
 mint_admin_token() {
   local resp
-  resp="$(curl -s "$CP_REST/v1/oauth2/token" -H 'Content-Type: application/json' \
-    -d "$(json grant_type client_credentials client_id "$ADMIN_ID" client_secret "$ADMIN_SECRET")")"
+  resp="$(curl -s "$CP_REST/v1/oauth2/token" -u "$ADMIN_ID:$ADMIN_SECRET" \
+    --data-urlencode grant_type=client_credentials)"
   ADMIN_TOKEN="$(json_get "$resp" access_token)"
   [[ -n "$ADMIN_TOKEN" ]] || die "could not mint the admin machine token: $resp"
   use_machine_credential
