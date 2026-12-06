@@ -101,13 +101,14 @@ spec:
       labels: { app.kubernetes.io/name: sessionlayer-gateway }
     spec:
       automountServiceAccountToken: false
-      # The drain budget is ha.drain.pre_drain_grace_secs (5) + deadline_secs (30) = 35s,
-      # during which the Gateway stops advertising ready, lets live sessions finish and
-      # finalizes their recordings. Kubernetes' 30s default SIGKILLs five seconds before
-      # that deadline, so the runbook's promise that recordings are finalized on a clean
-      # drain would be broken by the platform rather than by the code. Sized above the real
-      # budget with room for a slow WORM PUT; raise both together if the drain config moves.
-      terminationGracePeriodSeconds: 45
+      # The worst-case drain is ha.drain.pre_drain_grace_secs (5) + deadline_secs (30)
+      # + 5s to settle sessions torn down at the deadline + ssh.recorder.upload_timeout_secs
+      # (30) + 10s to finalize their recordings = 80s. During it the Gateway stops
+      # advertising ready, lets live sessions finish and finalizes their recordings.
+      # Kubernetes' 30s default SIGKILLs before the session deadline, so the promise that
+      # recordings are finalized on a clean drain would be broken by the platform rather
+      # than by the code. Raise this with any of those values.
+      terminationGracePeriodSeconds: 90
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

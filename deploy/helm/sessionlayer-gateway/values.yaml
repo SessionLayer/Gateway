@@ -164,7 +164,11 @@ probes:
     timeoutSeconds: 1
     failureThreshold: 30
 
-terminationGracePeriodSeconds: 45
+# Above the worst-case drain: preDrainGraceSecs (5) + deadlineSecs (30) +
+# 5s to settle sessions torn down at the deadline + upload_timeout_secs (30)
+# + 10s to finalize their recordings = 80s. Rendering refuses anything at or
+# below that budget.
+terminationGracePeriodSeconds: 90
 
 tmpVolume:
   enabled: true
