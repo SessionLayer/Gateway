@@ -675,6 +675,16 @@ async fn device_flow_instruction_carries_user_code_and_verification_uri() -> any
         stderr.contains(NODE_OFFLINE),
         "device-flow auth+authz succeeded and reached the inner leg; stderr={stderr:?}"
     );
+    // The CP's confirmation page shows the SSH target, so the user can tell
+    // their own login from someone else's on the same network.
+    let targets = cp.device_flow_targets();
+    assert!(
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|t| t == &("ops".to_string(), "app-1".to_string())),
+        "BeginDeviceFlow must carry the parsed login and node; got {targets:?}"
+    );
     Ok(())
 }
 

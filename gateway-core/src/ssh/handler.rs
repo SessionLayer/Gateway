@@ -33,7 +33,9 @@ use crate::ssh::innerleg::{
 use crate::ssh::locks::{LiveSessionRegistry, LockBindings, LockSet, SessionControl, SessionGuard};
 use crate::ssh::outcome::{SshOutcome, DEVICE_FLOW_TIMEOUT, SERVICE_UNAVAILABLE};
 use crate::ssh::preauth::PreAuthSlot;
-use crate::ssh::target::{parse_username, strip_dns_suffix, Target, TargetResolver};
+use crate::ssh::target::{
+    display_target, parse_username, strip_dns_suffix, Target, TargetResolver,
+};
 use crate::telemetry::metrics::{self, UnreachableReason};
 use crate::version;
 
@@ -491,7 +493,17 @@ impl SshHandler {
     }
 
     async fn begin_device_flow(&mut self) -> Auth {
-        match self.deps.cpauth.begin_device_flow(&self.source_ip()).await {
+        let (requested_login, requested_node) = display_target(
+            self.username.as_deref().unwrap_or_default(),
+            self.deps.config.target_separator,
+            &self.deps.config.node_dns_suffixes,
+        );
+        match self
+            .deps
+            .cpauth
+            .begin_device_flow(&self.source_ip(), &requested_login, &requested_node)
+            .await
+        {
             Ok(resp) => {
                 let cap = self.deps.config.device_flow.poll_timeout_secs;
                 let expires = if resp.expires_in_seconds > 0 {

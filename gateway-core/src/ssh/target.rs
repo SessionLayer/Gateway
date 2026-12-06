@@ -45,6 +45,32 @@ pub fn strip_dns_suffix(node: &str, suffixes: &[String]) -> String {
     }
 }
 
+/// The longest value sent as a device-flow display target: the Control Plane
+/// shows anything longer as unknown, so it is not worth sending.
+pub const MAX_DISPLAY_TARGET_BYTES: usize = 255;
+
+/// The `(login, node)` a device-flow confirmation page shows, as known before
+/// authentication. `login%node` gives both, the node with any configured DNS
+/// suffix stripped, exactly as Authorize will name it. A user name without the
+/// separator (a ProxyJump connection, whose node arrives later with the
+/// forwarding request) gives the login alone. Display-only: the Control Plane
+/// never authorizes by these, and a value too long to show is sent empty.
+pub fn display_target(username: &str, separator: char, suffixes: &[String]) -> (String, String) {
+    let (login, node) = match parse_username(username, separator) {
+        Ok(target) => (target.login, strip_dns_suffix(&target.node, suffixes)),
+        Err(_) if !username.contains(separator) => (username.to_string(), String::new()),
+        Err(_) => (String::new(), String::new()),
+    };
+    let bounded = |value: String| {
+        if value.len() > MAX_DISPLAY_TARGET_BYTES {
+            String::new()
+        } else {
+            value
+        }
+    };
+    (bounded(login), bounded(node))
+}
+
 pub trait TargetResolver: Send + Sync {
     fn resolve_node_id(&self, target: &Target) -> Option<String>;
 }
@@ -92,6 +118,53 @@ mod tests {
         assert_eq!(
             IdentityResolver.resolve_node_id(&t).as_deref(),
             Some("db-7")
+        );
+    }
+
+    #[test]
+    fn display_target_names_the_login_and_the_suffix_stripped_node() {
+        let suffixes = suffixes(&["corp.example"]);
+        assert_eq!(
+            display_target("deploy%web-01.corp.example", '%', &suffixes),
+            ("deploy".to_string(), "web-01".to_string())
+        );
+        assert_eq!(
+            display_target("deploy%web-01", '%', &suffixes),
+            ("deploy".to_string(), "web-01".to_string())
+        );
+    }
+
+    #[test]
+    fn display_target_of_a_proxyjump_user_name_is_the_login_alone() {
+        assert_eq!(
+            display_target("deploy", '%', &[]),
+            ("deploy".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn display_target_of_a_malformed_user_name_is_unknown() {
+        assert_eq!(
+            display_target("deploy%web%evil", '%', &[]),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            display_target("%web-01", '%', &[]),
+            (String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn display_target_drops_a_value_too_long_to_show() {
+        let long_node = "n".repeat(MAX_DISPLAY_TARGET_BYTES + 1);
+        assert_eq!(
+            display_target(&format!("deploy%{long_node}"), '%', &[]),
+            ("deploy".to_string(), String::new())
+        );
+        let exact = "n".repeat(MAX_DISPLAY_TARGET_BYTES);
+        assert_eq!(
+            display_target(&format!("deploy%{exact}"), '%', &[]).1,
+            exact
         );
     }
 
