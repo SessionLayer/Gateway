@@ -117,7 +117,9 @@ overflow-checks = true
 # CERTIFICATE as a server, yet ProxyJump requires one so a stock client with one
 # `@cert-authority` line verifies the Gateway with no TOFU. Hence the vendored
 # russh 0.62.2 + minimal gated patch; the plain-key path is byte-identical when
-# `host_certificates` is empty. See the `[SessionLayer patch]` markers in
-# `third_party/russh`.
+# `host_certificates` is empty. The vendored copy also carries the RFC 4254 §4
+# global-request reply fix and hands the handler a security-key signature's
+# user-presence/verification flags (break-glass). Every patch is listed in
+# `third_party/russh/SESSIONLAYER-PATCHES.md` and marked `[SessionLayer patch]`.
 [patch.crates-io]
 russh = { path = "third_party/russh" }

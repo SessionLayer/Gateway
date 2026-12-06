@@ -384,6 +384,243 @@ mod tests {
         );
     }
 
+    // [SessionLayer patch] The security-key assertion (SESSIONLAYER-PATCHES.md §3).
+
+    /// Accepts only a signature whose FIDO flags assert user presence AND user
+    /// verification, the break-glass rule, and records what it was handed.
+    struct SkProbe {
+        seen: Option<Option<SkAssertion>>,
+    }
+
+    impl Handler for SkProbe {
+        type Error = Error;
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            _public_key: &PublicKey,
+        ) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn auth_publickey_with_sk_assertion(
+            &mut self,
+            _user: &str,
+            _public_key: &PublicKey,
+            sk_assertion: Option<SkAssertion>,
+        ) -> Result<Auth, Self::Error> {
+            self.seen = Some(sk_assertion);
+            Ok(
+                if sk_assertion.is_some_and(|a| a.user_present() && a.user_verified()) {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                },
+            )
+        }
+    }
+
+    fn authenticated(session: &Session) -> bool {
+        matches!(
+            session.common.encrypted.as_ref().map(|e| &e.state),
+            Some(EncryptedState::InitCompression | EncryptedState::Authenticated)
+        )
+    }
+
+    fn ed25519_keypair() -> ssh_key::private::Ed25519Keypair {
+        let private = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        private.key_data().ed25519().unwrap().clone()
+    }
+
+    fn sk_ed25519_key(keypair: &ssh_key::private::Ed25519Keypair) -> PublicKey {
+        PublicKey::from(ssh_key::public::KeyData::SkEd25519(
+            ssh_key::public::SkEd25519::new(keypair.public, "ssh:"),
+        ))
+    }
+
+    /// A USERAUTH_REQUEST signed the way a FIDO authenticator signs for OpenSSH
+    /// (PROTOCOL.u2f): Ed25519 over `SHA256(application) || flags || counter ||
+    /// SHA256(message)`, sent as `string alg, string sig, byte flags, uint32
+    /// counter`. Built by hand so the test checks russh against the format, not
+    /// against `ssh-key`'s encoder.
+    fn sk_ed25519_signed_packet(
+        user: &str,
+        keypair: &ssh_key::private::Ed25519Keypair,
+        flags: u8,
+        counter: u32,
+    ) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        use signature::Signer;
+
+        let key = sk_ed25519_key(keypair);
+        let mut packet = Vec::new();
+        packet.push(msg::USERAUTH_REQUEST);
+        user.encode(&mut packet).unwrap();
+        "ssh-connection".encode(&mut packet).unwrap();
+        "publickey".encode(&mut packet).unwrap();
+        1u8.encode(&mut packet).unwrap();
+        key.algorithm().as_str().encode(&mut packet).unwrap();
+        key.to_bytes().unwrap().encode(&mut packet).unwrap();
+
+        let mut message = Vec::new();
+        CryptoVec::new().as_ref().encode(&mut message).unwrap();
+        message.extend_from_slice(&packet);
+        let mut signed = Vec::new();
+        signed.extend_from_slice(&Sha256::digest(b"ssh:"));
+        signed.push(flags);
+        signed.extend_from_slice(&counter.to_be_bytes());
+        signed.extend_from_slice(&Sha256::digest(&message));
+        let raw: Signature = keypair.try_sign(&signed).unwrap();
+
+        let mut wire = Vec::new();
+        "sk-ssh-ed25519@openssh.com".encode(&mut wire).unwrap();
+        raw.as_bytes().encode(&mut wire).unwrap();
+        wire.push(flags);
+        wire.extend_from_slice(&counter.to_be_bytes());
+        wire.encode(&mut packet).unwrap();
+        packet
+    }
+
+    async fn run_sk_probe(packet: Vec<u8>) -> (SkProbe, bool) {
+        let mut session = test_auth_session();
+        let mut handler = SkProbe { seen: None };
+        let mut packet = BytesMut::from(packet.as_slice());
+        session
+            .process_packet(&mut handler, &mut packet)
+            .await
+            .unwrap();
+        let accepted = authenticated(&session);
+        (handler, accepted)
+    }
+
+    #[tokio::test]
+    async fn a_valid_signature_with_user_presence_only_is_refused() {
+        let keypair = ed25519_keypair();
+        let (probe, accepted) = run_sk_probe(sk_ed25519_signed_packet(
+            "alice",
+            &keypair,
+            SkAssertion::USER_PRESENT,
+            42,
+        ))
+        .await;
+        assert_eq!(
+            probe.seen,
+            Some(Some(SkAssertion {
+                flags: SkAssertion::USER_PRESENT,
+                counter: 42
+            })),
+            "the verified signature's flags and counter reach the handler"
+        );
+        assert!(
+            !accepted,
+            "user presence without user verification is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_valid_signature_with_presence_and_verification_is_accepted() {
+        let keypair = ed25519_keypair();
+        let flags = SkAssertion::USER_PRESENT | SkAssertion::USER_VERIFIED;
+        let (probe, accepted) =
+            run_sk_probe(sk_ed25519_signed_packet("alice", &keypair, flags, 7)).await;
+        assert_eq!(probe.seen, Some(Some(SkAssertion { flags, counter: 7 })));
+        assert!(accepted);
+    }
+
+    #[tokio::test]
+    async fn flags_are_covered_by_the_signature() {
+        let keypair = ed25519_keypair();
+        let mut packet = sk_ed25519_signed_packet("alice", &keypair, SkAssertion::USER_PRESENT, 42);
+        // The packet ends with the flags byte and the four counter bytes. Claim
+        // user verification the authenticator never asserted.
+        let flags_at = packet.len() - 5;
+        packet[flags_at] |= SkAssertion::USER_VERIFIED;
+        let (probe, accepted) = run_sk_probe(packet).await;
+        assert_eq!(probe.seen, None, "a forged flag fails verification first");
+        assert!(!accepted);
+    }
+
+    #[tokio::test]
+    async fn a_non_sk_key_never_yields_an_assertion() {
+        let private =
+            Arc::new(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap());
+        let key = private.public_key().clone();
+        let (probe, accepted) = run_sk_probe(publickey_signed_packet("alice", private, &key)).await;
+        assert_eq!(
+            probe.seen,
+            Some(None),
+            "a plain key's signature carries no FIDO flags"
+        );
+        assert!(!accepted);
+    }
+
+    #[test]
+    fn an_assertion_is_read_only_from_a_signature_of_the_key_s_own_sk_algorithm() {
+        let keypair = ed25519_keypair();
+        let sk_key = sk_ed25519_key(&keypair);
+        let plain_key = PublicKey::from(ssh_key::public::KeyData::Ed25519(keypair.public));
+        let sk_signature = Signature::new(
+            ssh_key::Algorithm::SkEd25519,
+            [&[0u8; 64][..], &[5, 0, 0, 0, 9]].concat(),
+        )
+        .unwrap();
+        let plain_signature = Signature::new(ssh_key::Algorithm::Ed25519, [0u8; 64]).unwrap();
+
+        assert_eq!(
+            sk_assertion(&sk_key, &sk_signature),
+            Some(SkAssertion {
+                flags: 5,
+                counter: 9
+            })
+        );
+        assert_eq!(sk_assertion(&sk_key, &plain_signature), None);
+        assert_eq!(sk_assertion(&plain_key, &sk_signature), None);
+        assert_eq!(sk_assertion(&plain_key, &plain_signature), None);
+    }
+
+    #[tokio::test]
+    async fn a_handler_without_the_sk_hook_still_authenticates_sk_keys() {
+        struct PlainOnly {
+            reached: bool,
+        }
+
+        impl Handler for PlainOnly {
+            type Error = Error;
+
+            async fn auth_publickey_offered(
+                &mut self,
+                _user: &str,
+                _public_key: &PublicKey,
+            ) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                _user: &str,
+                _public_key: &PublicKey,
+            ) -> Result<Auth, Self::Error> {
+                self.reached = true;
+                Ok(Auth::Accept)
+            }
+        }
+
+        let keypair = ed25519_keypair();
+        let mut session = test_auth_session();
+        let mut handler = PlainOnly { reached: false };
+        let packet = sk_ed25519_signed_packet("alice", &keypair, SkAssertion::USER_PRESENT, 1);
+        let mut packet = BytesMut::from(packet.as_slice());
+        session
+            .process_packet(&mut handler, &mut packet)
+            .await
+            .unwrap();
+        assert!(
+            handler.reached,
+            "the default hook delegates to auth_publickey"
+        );
+        assert!(authenticated(&session));
+    }
+
     fn publickey_probe_packet(user: &str, public_key: &PublicKey) -> Vec<u8> {
         let mut packet = Vec::new();
         packet.push(msg::USERAUTH_REQUEST);
@@ -666,6 +903,35 @@ thread_local! {
     static SIGNATURE_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// [SessionLayer patch] The FIDO assertion of a security-key signature
+/// (OpenSSH PROTOCOL.u2f: the signature proper, then `byte flags` and
+/// `uint32 counter`).
+///
+/// Read from the very bytes the verifier checked: for these two algorithms
+/// `ssh-key` decodes the flags and counter into the tail of
+/// [`Signature::as_bytes`], and its verifier splits exactly those five bytes
+/// off and signs over them (`split_sk_signature`, `make_sk_signed_data`). Only
+/// call this after the signature verified against `key`.
+///
+/// `None` unless the key is a security key and the signature is of the same
+/// algorithm, so a handler never takes flags from anything but a security-key
+/// signature over that key.
+fn sk_assertion(key: &PublicKey, signature: &Signature) -> Option<SkAssertion> {
+    let algorithm = key.algorithm();
+    if !matches!(
+        algorithm,
+        ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256
+    ) || signature.algorithm() != algorithm
+    {
+        return None;
+    }
+    let [flags, c0, c1, c2, c3] = *signature.as_bytes().last_chunk::<5>()?;
+    Some(SkAssertion {
+        flags,
+        counter: u32::from_be_bytes([c0, c1, c2, c3]),
+    })
+}
+
 impl Encrypted {
     async fn server_read_auth_request_pk<H: Handler + Send>(
         &mut self,
@@ -776,7 +1042,13 @@ impl Encrypted {
                             debug!("signature verified");
                             let auth = match pk_or_cert {
                                 PublicKeyOrCertificate::PublicKey { ref key, .. } => {
-                                    handler.auth_publickey(user, key).await?
+                                    // [SessionLayer patch] Hand the verified signature's
+                                    // FIDO assertion to the handler: nothing checks its
+                                    // user-presence and user-verification flags otherwise.
+                                    let sk_assertion = sk_assertion(key, &sig);
+                                    handler
+                                        .auth_publickey_with_sk_assertion(user, key, sk_assertion)
+                                        .await?
                                 }
                                 PublicKeyOrCertificate::Certificate(ref cert) => {
                                     handler.auth_openssh_certificate(user, cert).await?
