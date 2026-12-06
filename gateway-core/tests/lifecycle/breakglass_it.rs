@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::support::sigv4::{self, S3Target};
+use crate::support::docker::start_seaweedfs;
 use crate::support::{MockCp, RecorderChoice};
 use gateway_core::config::{
     BreakGlassConfig, DeviceFlowConfig, InnerLegServerConfig, MidSessionExpiryMode, RecorderConfig,
@@ -23,11 +23,6 @@ const CLIENT_TAG: &str = "test";
 const NODE_IMAGE: &str = "sessionlayer-gw-testnode";
 const NODE_TAG: &str = "test";
 const NODE_ID: &str = "node-bg";
-const MINIO_IMAGE: &str = "minio/minio";
-const MINIO_TAG: &str = "RELEASE.2025-04-08T15-41-24Z";
-const MINIO_USER: &str = "minioadmin";
-const MINIO_PASS: &str = "minioadmin";
-const BUCKET: &str = "recordings";
 
 const RECORDING_UNAVAILABLE: &str = "recording unavailable";
 
@@ -266,65 +261,6 @@ async fn start_node(
     Ok((node, port))
 }
 
-async fn start_minio() -> anyhow::Result<(ContainerAsync<GenericImage>, S3Target)> {
-    ensure_docker_host();
-    let container = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
-        .with_wait_for(WaitFor::message_on_stderr("API:"))
-        .with_startup_timeout(Duration::from_secs(120))
-        .with_env_var("MINIO_ROOT_USER", MINIO_USER)
-        .with_env_var("MINIO_ROOT_PASSWORD", MINIO_PASS)
-        .with_cmd(["server", "/data"])
-        .start()
-        .await?;
-    let port = container.get_host_port_ipv4(9000).await?;
-    let s3 = S3Target {
-        endpoint: format!("127.0.0.1:{port}"),
-        access_key: MINIO_USER.to_string(),
-        secret_key: MINIO_PASS.to_string(),
-        region: "us-east-1".to_string(),
-        bucket: BUCKET.to_string(),
-    };
-    wait_minio_ready(&s3).await?;
-    create_bucket_with_lock(&s3).await?;
-    Ok((container, s3))
-}
-
-async fn wait_minio_ready(s3: &S3Target) -> anyhow::Result<()> {
-    let url = format!("http://{}/minio/health/live", s3.endpoint);
-    for _ in 0..120 {
-        if let Ok((status, _)) = sigv4::http_send("GET", &url, &[], Vec::new()).await {
-            if status == 200 {
-                return Ok(());
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    anyhow::bail!("MinIO did not become ready");
-}
-
-async fn create_bucket_with_lock(s3: &S3Target) -> anyhow::Result<()> {
-    let path = format!("/{}", s3.bucket);
-    let (url, headers) = sigv4::presign(
-        s3,
-        "PUT",
-        &path,
-        &[],
-        &[("x-amz-bucket-object-lock-enabled", "true")],
-        900,
-    );
-    let hdrs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let (status, body) = sigv4::http_send("PUT", &url, &hdrs, Vec::new()).await?;
-    anyhow::ensure!(
-        status == 200,
-        "create bucket failed ({status}): {}",
-        String::from_utf8_lossy(&body)
-    );
-    Ok(())
-}
-
 async fn start_gateway(
     cp: &MockCp,
     config: Arc<SshServerConfig>,
@@ -345,7 +281,7 @@ async fn start_gateway(
 }
 
 /// A Gateway config carrying the caller's recorder, with `require_https=false`
-/// for the plain-http MinIO E2E. Callers pass a non-strict recorder to prove
+/// for the plain-http object-store E2E. Callers pass a non-strict recorder to prove
 /// break-glass forces strict on top of it.
 fn gw_config(recorder: RecorderConfig) -> SshServerConfig {
     let recorder = RecorderConfig {
@@ -503,7 +439,7 @@ const SK_PROVIDER: &str = "/usr/local/lib/sk-dummy.so";
 async fn sk_ecdsa_fido2_break_glass_session_e2e() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3);
     cp.set_customer_key(
         "ck",
@@ -666,7 +602,7 @@ async fn sk_ecdsa_fido2_break_glass_session_e2e() -> anyhow::Result<()> {
 
     drop(client);
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -674,7 +610,7 @@ async fn sk_ecdsa_fido2_break_glass_session_e2e() -> anyhow::Result<()> {
 async fn offline_code_break_glass_runs_forces_strict_single_use_idp_down() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3);
     cp.set_customer_key(
         "ck",
@@ -746,7 +682,7 @@ async fn offline_code_break_glass_runs_forces_strict_single_use_idp_down() -> an
 
     drop(client);
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -754,7 +690,7 @@ async fn offline_code_break_glass_runs_forces_strict_single_use_idp_down() -> an
 async fn break_glass_serves_channels_when_decision_ttl_zero() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3);
     cp.set_customer_key(
         "ck",
@@ -797,7 +733,7 @@ async fn break_glass_serves_channels_when_decision_ttl_zero() -> anyhow::Result<
 
     drop(client);
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -1034,7 +970,7 @@ async fn locked_target_refuses_break_glass() -> anyhow::Result<()> {
 async fn revoke_tears_down_a_live_break_glass_session() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3);
     cp.set_customer_key(
         "ck",
@@ -1085,6 +1021,6 @@ async fn revoke_tears_down_a_live_break_glass_session() -> anyhow::Result<()> {
 
     drop(client);
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }

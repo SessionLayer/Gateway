@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::support::docker::start_seaweedfs;
 use crate::support::sigv4::{self, S3Target};
 use crate::support::{MockCp, RecorderChoice};
 use gateway_core::config::{
@@ -21,11 +22,6 @@ const CLIENT_TAG: &str = "test";
 const NODE_IMAGE: &str = "sessionlayer-gw-testnode";
 const NODE_TAG: &str = "test";
 const NODE_ID: &str = "node-e2e";
-const MINIO_IMAGE: &str = "minio/minio";
-const MINIO_TAG: &str = "RELEASE.2025-04-08T15-41-24Z";
-const MINIO_USER: &str = "minioadmin";
-const MINIO_PASS: &str = "minioadmin";
-const BUCKET: &str = "recordings";
 
 fn init_tracing() {
     use std::sync::Once;
@@ -820,7 +816,7 @@ async fn nested_proxyjump_forward_refused_even_with_full_grant() -> anyhow::Resu
 async fn local_forward_records_metadata_only() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    let (minio, s3) = start_minio().await?;
+    let (store, s3) = start_seaweedfs().await?;
     cp.set_s3_target(s3.clone());
     let (cust_pub_der, cust_secret) = customer_keypair();
     cp.set_customer_key(
@@ -895,7 +891,7 @@ async fn local_forward_records_metadata_only() -> anyhow::Result<()> {
     assert!(ta.bytes_out > 0, "the node's banner bytes were counted");
 
     drop(node);
-    drop(minio);
+    drop(store);
     Ok(())
 }
 
@@ -1044,63 +1040,6 @@ async fn relabeling_a_node_mid_session_is_caught_at_the_next_recheck() -> anyhow
 
     drop(client);
     drop(node);
-    Ok(())
-}
-
-async fn start_minio() -> anyhow::Result<(ContainerAsync<GenericImage>, S3Target)> {
-    ensure_docker_host();
-    let container = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
-        .with_wait_for(WaitFor::message_on_stderr("API:"))
-        .with_startup_timeout(Duration::from_secs(120))
-        .with_env_var("MINIO_ROOT_USER", MINIO_USER)
-        .with_env_var("MINIO_ROOT_PASSWORD", MINIO_PASS)
-        .with_cmd(["server", "/data"])
-        .start()
-        .await?;
-    let port = container.get_host_port_ipv4(9000).await?;
-    let s3 = S3Target {
-        endpoint: format!("127.0.0.1:{port}"),
-        access_key: MINIO_USER.to_string(),
-        secret_key: MINIO_PASS.to_string(),
-        region: "us-east-1".to_string(),
-        bucket: BUCKET.to_string(),
-    };
-    wait_minio_ready(&s3).await?;
-    create_bucket_with_lock(&s3).await?;
-    Ok((container, s3))
-}
-
-async fn wait_minio_ready(s3: &S3Target) -> anyhow::Result<()> {
-    let url = format!("http://{}/minio/health/live", s3.endpoint);
-    for _ in 0..120 {
-        if let Ok((200, _)) = sigv4::http_send("GET", &url, &[], Vec::new()).await {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    anyhow::bail!("MinIO did not become ready");
-}
-
-async fn create_bucket_with_lock(s3: &S3Target) -> anyhow::Result<()> {
-    let path = format!("/{}", s3.bucket);
-    let (url, headers) = sigv4::presign(
-        s3,
-        "PUT",
-        &path,
-        &[],
-        &[("x-amz-bucket-object-lock-enabled", "true")],
-        900,
-    );
-    let hdrs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let (status, body) = sigv4::http_send("PUT", &url, &hdrs, Vec::new()).await?;
-    anyhow::ensure!(
-        status == 200,
-        "create bucket failed ({status}): {}",
-        String::from_utf8_lossy(&body)
-    );
     Ok(())
 }
 

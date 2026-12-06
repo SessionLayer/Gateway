@@ -2,17 +2,23 @@
 
 use std::time::Duration;
 
-use testcontainers::core::WaitFor;
+use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 use super::sigv4::{self, S3Target};
 
-pub const MINIO_IMAGE: &str = "minio/minio";
-pub const MINIO_TAG: &str = "RELEASE.2025-04-08T15-41-24Z";
-pub const MINIO_USER: &str = "minioadmin";
-pub const MINIO_PASS: &str = "minioadmin";
+/// The WORM object store the recorder uploads to: SeaweedFS (weed 4.56), pinned by
+/// digest. Its S3 gateway provides what the upload path depends on - buckets created
+/// with object lock (and therefore versioning), presigned PUTs whose signed
+/// `x-amz-object-lock-*` headers are enforced, and per-object retention.
+pub const SEAWEEDFS_IMAGE: &str = "chrislusf/seaweedfs";
+pub const SEAWEEDFS_TAG: &str =
+    "4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d";
+pub const S3_ACCESS_KEY: &str = "sessionlayer-test";
+pub const S3_SECRET_KEY: &str = "sessionlayer-test-secret";
 pub const BUCKET: &str = "recordings";
+const S3_PORT: u16 = 8333;
 
 pub fn ensure_docker_host() {
     if std::env::var_os("DOCKER_HOST").is_some() {
@@ -82,38 +88,54 @@ pub async fn build_image(subdir: &str, tag: &str) -> anyhow::Result<()> {
     build_image_with_args(subdir, tag, &[]).await
 }
 
-pub async fn start_minio() -> anyhow::Result<(ContainerAsync<GenericImage>, S3Target)> {
+/// Start a single-node SeaweedFS (master, volume, filer and S3 gateway in one
+/// process) with one S3 identity, and create [`BUCKET`] with object lock enabled.
+pub async fn start_seaweedfs() -> anyhow::Result<(ContainerAsync<GenericImage>, S3Target)> {
     ensure_docker_host();
-    let container = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
-        .with_wait_for(WaitFor::message_on_stderr("API:"))
+    let identities = format!(
+        r#"{{"identities":[{{"name":"admin","credentials":[{{"accessKey":"{S3_ACCESS_KEY}","secretKey":"{S3_SECRET_KEY}"}}],"actions":["Admin","Read","Write","List","Tagging"]}}]}}"#
+    );
+    let container = GenericImage::new(SEAWEEDFS_IMAGE, SEAWEEDFS_TAG)
+        .with_wait_for(WaitFor::message_on_stderr("Start Seaweed S3 API Server"))
         .with_startup_timeout(Duration::from_secs(120))
-        .with_env_var("MINIO_ROOT_USER", MINIO_USER)
-        .with_env_var("MINIO_ROOT_PASSWORD", MINIO_PASS)
-        .with_cmd(["server", "/data"])
+        // Only the S3 port: the image exposes eight, and each published port is one
+        // more ephemeral host port for parallel tests to contend over.
+        .with_mapped_port(0, S3_PORT.tcp())
+        .with_copy_to("/etc/s3.json", identities.into_bytes())
+        .with_cmd([
+            "server",
+            "-s3",
+            "-s3.config=/etc/s3.json",
+            "-master.volumeSizeLimitMB=64",
+            "-volume.max=20",
+        ])
         .start()
         .await?;
-    let port = container.get_host_port_ipv4(9000).await?;
+    let port = container.get_host_port_ipv4(S3_PORT).await?;
     let s3 = S3Target {
         endpoint: format!("127.0.0.1:{port}"),
-        access_key: MINIO_USER.to_string(),
-        secret_key: MINIO_PASS.to_string(),
+        access_key: S3_ACCESS_KEY.to_string(),
+        secret_key: S3_SECRET_KEY.to_string(),
         region: "us-east-1".to_string(),
         bucket: BUCKET.to_string(),
     };
-    wait_minio_ready(&s3).await?;
+    wait_s3_ready(&s3).await?;
     create_bucket_with_lock(&s3).await?;
     Ok((container, s3))
 }
 
-async fn wait_minio_ready(s3: &S3Target) -> anyhow::Result<()> {
-    let url = format!("http://{}/minio/health/live", s3.endpoint);
+/// SeaweedFS has no unauthenticated health endpoint on the S3 port. An anonymous
+/// `GET /` is answered 403 once the gateway is serving with its identities loaded,
+/// which is the state the bucket creation below needs.
+async fn wait_s3_ready(s3: &S3Target) -> anyhow::Result<()> {
+    let url = format!("http://{}/", s3.endpoint);
     for _ in 0..120 {
-        if let Ok((200, _)) = sigv4::http_send("GET", &url, &[], Vec::new()).await {
+        if let Ok((403, _)) = sigv4::http_send("GET", &url, &[], Vec::new()).await {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    anyhow::bail!("MinIO did not become ready");
+    anyhow::bail!("the SeaweedFS S3 gateway did not become ready");
 }
 
 async fn create_bucket_with_lock(s3: &S3Target) -> anyhow::Result<()> {
