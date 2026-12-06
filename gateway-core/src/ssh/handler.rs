@@ -374,12 +374,22 @@ impl SshHandler {
         }
     }
 
+    /// Chosen by the access model in the latest verified decision context, never by the
+    /// unsigned copy beside it.
     fn mid_session_expiry_mode(&self) -> MidSessionExpiryMode {
         if self.session_is_break_glass() {
             self.deps.config.break_glass.mid_session_expiry
+        } else if self.session_is_jit() {
+            self.deps.config.jit.mid_session_expiry
         } else {
             self.deps.config.reeval.mid_session_expiry
         }
+    }
+
+    fn session_is_jit(&self) -> bool {
+        self.authz
+            .as_ref()
+            .is_some_and(|a| a.context.access_model == AccessModel::Jit as i32)
     }
 
     fn session_is_break_glass(&self) -> bool {

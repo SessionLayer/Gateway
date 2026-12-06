@@ -340,6 +340,8 @@ struct MockState {
     node_capabilities: Mutex<HashMap<String, Vec<i32>>>,
     decision_ttl_secs: Mutex<i64>,
     force_signed_breakglass: Mutex<bool>,
+    /// The access model the mock signs for a standing-path ALLOW (default STANDING).
+    signed_access_model: Mutex<Option<AccessModel>>,
     grant_expiry_override: Mutex<Option<i64>>,
     lock_feed_down: Mutex<bool>,
     authorize_unavailable: Mutex<bool>,
@@ -1282,12 +1284,15 @@ impl MockState {
         r: &AuthorizeRequest,
         access_model: AccessModel,
     ) -> AuthorizeResponse {
-        let signed_model = if access_model == AccessModel::Standing
-            && *self.force_signed_breakglass.lock().unwrap()
-        {
+        let signed_model = if access_model != AccessModel::Standing {
+            access_model
+        } else if *self.force_signed_breakglass.lock().unwrap() {
             AccessModel::Breakglass
         } else {
-            access_model
+            self.signed_access_model
+                .lock()
+                .unwrap()
+                .unwrap_or(AccessModel::Standing)
         };
         let signed_context = self.context_for(gid, r, signed_model);
         let mut resp = self.allow_response_with_context(gid, r, signed_context);
@@ -1892,6 +1897,7 @@ impl MockCpBuilder {
             node_capabilities: Mutex::new(HashMap::new()),
             decision_ttl_secs: Mutex::new(45),
             force_signed_breakglass: Mutex::new(false),
+            signed_access_model: Mutex::new(None),
             grant_expiry_override: Mutex::new(None),
             lock_feed_down: Mutex::new(false),
             authorize_unavailable: Mutex::new(false),
@@ -2412,6 +2418,12 @@ impl MockCp {
     /// no-replay re-auth posture).
     pub fn set_decision_ttl(&self, secs: i64) {
         *self.state.decision_ttl_secs.lock().unwrap() = secs;
+    }
+
+    /// Sign this access model on standing-path ALLOWs, as the CP does for a grant reached
+    /// through an approved JIT request. The unsigned convenience copy still says STANDING.
+    pub fn set_signed_access_model(&self, model: Option<AccessModel>) {
+        *self.state.signed_access_model.lock().unwrap() = model;
     }
 
     pub fn set_force_signed_breakglass(&self, on: bool) {
