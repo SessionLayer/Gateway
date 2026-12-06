@@ -10,6 +10,7 @@ use gateway_core::config::{
 use gateway_core::pb::{KeySealAlgorithm, RecordingStatus};
 use gateway_core::ssh;
 use gateway_core::ssh::handler::{ConnState, SshHandler};
+use gateway_core::ssh::locks::{LockBindings, LockSet};
 use getrandom::SysRng;
 use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
@@ -339,12 +340,16 @@ async fn client_container_with_pin(pin: &KeyMat) -> ContainerAsync<GenericImage>
 }
 
 fn pin_ssh(port: u16, target: &str, command: &str) -> Vec<String> {
+    pin_ssh_with_key(port, "/root/pin_key", target, command)
+}
+
+fn pin_ssh_with_key(port: u16, key_path: &str, target: &str, command: &str) -> Vec<String> {
     let mut a = vec![
         "ssh".into(),
         "-p".into(),
         port.to_string(),
         "-i".into(),
-        "/root/pin_key".into(),
+        key_path.into(),
         "-o".into(),
         "IdentitiesOnly=yes".into(),
         "-o".into(),
@@ -1024,5 +1029,195 @@ async fn revoke_tears_down_a_live_break_glass_session() -> anyhow::Result<()> {
     drop(client);
     drop(node);
     drop(store);
+    Ok(())
+}
+
+/// The Gateway with a null recorder, returning its lock set so a test can inspect it directly.
+async fn start_gateway_unrecorded(
+    cp: &MockCp,
+    config: Arc<SshServerConfig>,
+) -> (u16, tokio::sync::oneshot::Sender<()>, Arc<LockSet>) {
+    let connector = Arc::new(ssh::connector::AgentlessDial::new(Duration::from_secs(
+        config.inner.connect_timeout_secs,
+    )));
+    let deps =
+        crate::support::outer_leg_deps_with(cp, config.clone(), connector, RecorderChoice::Null)
+            .await;
+    let lock_set = deps.lock_set.clone();
+    let server = ssh::bind(config, deps).await.unwrap();
+    let port = server.local_addr().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+    (port, tx, lock_set)
+}
+
+fn bindings_of(identity: &str) -> LockBindings {
+    LockBindings::from_context(&gateway_core::pb::DecisionContext {
+        identity: identity.to_string(),
+        node_id: NODE_ID.to_string(),
+        principal: "deploy".to_string(),
+        ..Default::default()
+    })
+}
+
+/// FR-LOCK-2 under CP loss. A lock the Gateway already holds outlives both the feed that
+/// delivered it and the datastore behind it: the feed is cut and the CP forgets the lock, so the
+/// CP itself now allows the locked identity, yet the Gateway's retained lock refuses that
+/// standing session while an unlocked identity on the same node still gets through. Break-glass,
+/// which never re-authorizes, refuses new channels outright while the feed cannot confirm that
+/// no lock applies. With Authorize down as well, standing access fails closed too.
+#[tokio::test]
+async fn lock_set_survives_cp_loss_and_new_channels_are_refused() -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let alice = gen_key(Algorithm::Ed25519);
+    let bob = gen_key(Algorithm::Ed25519);
+    cp.register_pin(&alice.fingerprint, "alice", &["deploy"]);
+    cp.register_pin(&bob.fingerprint, "bob", &["deploy"]);
+    cp.allow("alice", NODE_ID, "deploy");
+    cp.allow("bob", NODE_ID, "deploy");
+    cp.register_offline_code("bg-feed-up", "breakglass-admin", &["deploy"]);
+    cp.register_offline_code("bg-feed-down", "breakglass-admin", &["deploy"]);
+
+    let host_key = gen_key(Algorithm::Ed25519);
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    wire_node(&cp, &host_key, node_port);
+
+    let (gw_port, _sd, lock_set) =
+        start_gateway_unrecorded(&cp, Arc::new(gw_config(RecorderConfig::default()))).await;
+    assert!(
+        lock_set.healthy(),
+        "the lock feed must be up before the test"
+    );
+
+    cp.add_lock(gateway_core::pb::Lock {
+        lock_id: "lock-alice".into(),
+        target: Some(gateway_core::pb::LockTarget {
+            identities: vec!["alice".to_string()],
+            ..Default::default()
+        }),
+        reason: "incident".into(),
+        ..Default::default()
+    });
+    for _ in 0..100 {
+        if lock_set.matching(&bindings_of("alice")).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        lock_set.matching(&bindings_of("alice")).is_some(),
+        "the lock must reach the Gateway over the feed"
+    );
+
+    let client = GenericImage::new(CLIENT_IMAGE, CLIENT_TAG)
+        .with_network("host")
+        .with_startup_timeout(Duration::from_secs(60))
+        .with_copy_to(
+            CopyTargetOptions::new("/root/pin_key").with_mode(0o600),
+            alice.private_openssh.clone().into_bytes(),
+        )
+        .with_copy_to(
+            CopyTargetOptions::new("/root/bob_key").with_mode(0o600),
+            bob.private_openssh.clone().into_bytes(),
+        )
+        .with_copy_to(
+            CopyTargetOptions::new("/askpass.sh").with_mode(0o755),
+            b"#!/bin/sh\necho \"$SL_CODE\"\n".to_vec(),
+        )
+        .start()
+        .await?;
+    let target = "deploy%node-bg";
+    let as_alice = |cmd: &str| pin_ssh(gw_port, target, cmd);
+    let as_bob = |cmd: &str| pin_ssh_with_key(gw_port, "/root/bob_key", target, cmd);
+
+    // The feed is healthy: the lock holds, the other identity and break-glass both run.
+    let (_c, stdout, _e) = ssh_exec(&client, as_alice("echo ALICE_RAN"), vec![]).await;
+    assert!(!stdout.contains("ALICE_RAN"), "the lock must refuse alice");
+    let (code, stdout, stderr) = ssh_exec(&client, as_bob("echo BOB_RAN"), vec![]).await;
+    assert_eq!(code, Some(0), "bob is not locked; stderr={stderr}");
+    assert!(stdout.contains("BOB_RAN"));
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        ki_ssh(gw_port, target, "echo BG_FEED_UP"),
+        code_env("bg-feed-up"),
+    )
+    .await;
+    assert_eq!(
+        code,
+        Some(0),
+        "break-glass runs while the feed is healthy; stderr={stderr}"
+    );
+    assert!(stdout.contains("BG_FEED_UP"));
+
+    // The CP loses its datastore and the feed goes with it. Authorize still answers, and with
+    // the lock gone from the CP it would allow alice.
+    cp.lose_locks();
+    cp.set_lock_feed_down(true);
+    for _ in 0..100 {
+        if !lock_set.healthy() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !lock_set.healthy(),
+        "the Gateway must notice the feed is gone"
+    );
+    assert!(
+        lock_set.matching(&bindings_of("alice")).is_some(),
+        "losing the feed must not clear the locks the Gateway holds"
+    );
+
+    let asked = cp.authorize_count();
+    let (code, stdout, _e) = ssh_exec(&client, as_alice("echo ALICE_RAN"), vec![]).await;
+    assert_ne!(code, Some(0));
+    assert!(
+        !stdout.contains("ALICE_RAN"),
+        "the retained lock must refuse alice even though the CP no longer knows it"
+    );
+    assert!(
+        cp.authorize_count() > asked,
+        "the CP was asked, and allowed: the refusal is the Gateway's retained lock"
+    );
+    let (code, stdout, stderr) = ssh_exec(&client, as_bob("echo BOB_RAN"), vec![]).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "an unlocked identity still runs while the CP answers; stderr={stderr}"
+    );
+    assert!(stdout.contains("BOB_RAN"));
+
+    let activations = cp.breakglass_activation_count();
+    let (code, stdout, _e) = ssh_exec(
+        &client,
+        ki_ssh(gw_port, target, "echo BG_FEED_DOWN"),
+        code_env("bg-feed-down"),
+    )
+    .await;
+    assert_ne!(code, Some(0));
+    assert!(
+        !stdout.contains("BG_FEED_DOWN"),
+        "break-glass must refuse new channels while the feed is unhealthy"
+    );
+    assert_eq!(
+        cp.breakglass_activation_count(),
+        activations + 1,
+        "the CP granted the break-glass session; the Gateway refused its channel"
+    );
+
+    // Authorize goes down too: nothing new is admitted, locked or not.
+    cp.set_authorize_unavailable(true);
+    let (code, stdout, _e) = ssh_exec(&client, as_bob("echo BOB_RAN"), vec![]).await;
+    assert_ne!(code, Some(0));
+    assert!(
+        !stdout.contains("BOB_RAN"),
+        "with the CP down a standing session must fail closed"
+    );
+
+    drop(client);
+    drop(node);
     Ok(())
 }
