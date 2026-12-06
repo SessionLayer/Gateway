@@ -391,6 +391,10 @@ struct MockState {
     extend_window_secs: Mutex<i64>,
     extend_unavailable: Mutex<bool>,
     idle_timeout_secs: Mutex<i64>,
+    /// The maximum session duration (0: none) and, per session_id, when the mock first
+    /// allowed it: the session deadline is anchored there, as the real CP anchors it.
+    max_session_secs: Mutex<i64>,
+    session_started: Mutex<HashMap<String, i64>>,
     /// The client certificate the latest gateway-authenticated RPC presented.
     last_presented_leaf: Mutex<Option<Vec<u8>>>,
 }
@@ -1183,17 +1187,34 @@ impl MockState {
             .get(&r.node_id)
             .cloned()
             .unwrap_or_default();
+        let max_session = *self.max_session_secs.lock().unwrap();
+        let session_deadline = if max_session > 0 {
+            let started = *self
+                .session_started
+                .lock()
+                .unwrap()
+                .entry(r.session_id.clone())
+                .or_insert(now);
+            started + max_session
+        } else {
+            0
+        };
+        let grant_expiry = self
+            .grant_expiry_override
+            .lock()
+            .unwrap()
+            .unwrap_or(now + 3600);
         DecisionContext {
             node_id: r.node_id.clone(),
             node_name: r.node_id.clone(),
             allowed_logins: vec![r.requested_principal.clone()],
             capabilities,
             principal: r.requested_principal.clone(),
-            grant_expiry_epoch_seconds: self
-                .grant_expiry_override
-                .lock()
-                .unwrap()
-                .unwrap_or(now + 3600),
+            grant_expiry_epoch_seconds: if session_deadline > 0 {
+                grant_expiry.min(session_deadline)
+            } else {
+                grant_expiry
+            },
             policy_epoch: 1,
             decision_ttl_seconds: *self.decision_ttl_secs.lock().unwrap(),
             gateway_id: gid.to_string(),
@@ -1205,7 +1226,7 @@ impl MockState {
             node_labels,
             access_model: access_model as i32,
             idle_timeout_seconds: *self.idle_timeout_secs.lock().unwrap(),
-            session_deadline_epoch_seconds: 0,
+            session_deadline_epoch_seconds: session_deadline,
         }
     }
 
@@ -1945,6 +1966,8 @@ impl MockCpBuilder {
             extend_window_secs: Mutex::new(60),
             extend_unavailable: Mutex::new(false),
             idle_timeout_secs: Mutex::new(0),
+            max_session_secs: Mutex::new(0),
+            session_started: Mutex::new(HashMap::new()),
             last_presented_leaf: Mutex::new(None),
         });
 
@@ -2451,6 +2474,11 @@ impl MockCp {
     /// break-glass ALLOW un-time-boxed → the GW must fail closed).
     pub fn set_grant_expiry(&self, epoch_seconds: i64) {
         *self.state.grant_expiry_override.lock().unwrap() = Some(epoch_seconds);
+    }
+
+    /// Sign a session deadline of first ALLOW + `secs` into every context (0: none).
+    pub fn set_max_session_secs(&self, secs: i64) {
+        *self.state.max_session_secs.lock().unwrap() = secs;
     }
 
     pub fn set_idle_timeout(&self, secs: i64) {

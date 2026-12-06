@@ -387,6 +387,8 @@ pub struct InnerLegServerConfig {
     pub handshake_timeout_secs: u64,
     pub window_bytes: u32,
     pub max_packet_bytes: u32,
+    /// The Gateway's own idle bound. The Control Plane's per-identity value tightens it and
+    /// never loosens it; 0 sets no Gateway bound and leaves the Control Plane's value in force.
     pub max_session_idle_secs: u64,
     pub max_channels_per_connection: usize,
 }
