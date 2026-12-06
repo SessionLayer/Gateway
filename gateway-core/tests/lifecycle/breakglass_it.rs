@@ -276,6 +276,85 @@ async fn a_pinned_security_key_needs_no_user_verification() {
     assert_eq!(cp.breakglass_token_count(), 0);
 }
 
+/// sshd's default for every security key, on every path: the signature must assert
+/// user presence. A pinned security key signed with no touch (flags 0x00, what
+/// `-O no-touch-required` produces), with only user verification, or with no
+/// assertion at all is refused before any Control Plane call.
+#[tokio::test]
+async fn a_pinned_security_key_without_user_presence_is_refused() {
+    for (case, sk_assertion) in [
+        ("no flags (no-touch-required)", assertion(0)),
+        ("PIN without touch", assertion(SkAssertion::USER_VERIFIED)),
+        ("no assertion", None),
+    ] {
+        let cp = MockCp::start().await;
+        let config = Arc::new(SshServerConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            login_grace_secs: 30,
+            ..Default::default()
+        });
+        let deps = crate::support::outer_leg_deps(&cp, config).await;
+        let sk = make_sk_ecdsa_pubkey();
+        let fp = sk.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        cp.register_pin(&fp, "alice", &["deploy"]);
+        let conn = Arc::new(ConnState::default());
+        let mut handler = SshHandler::new(deps, "10.9.9.14".parse().unwrap(), conn);
+
+        let auth = handler
+            .auth_publickey_with_sk_assertion("deploy%node-bg", &sk, sk_assertion)
+            .await
+            .expect("auth_publickey");
+        assert!(matches!(auth, Auth::Reject { .. }), "{case}: refused");
+        assert_eq!(cp.auth_rpc_counts(), (0, 0), "{case}: no CP call");
+    }
+}
+
+/// The same rule for a user certificate whose certified key is a security key.
+#[tokio::test]
+async fn an_sk_user_certificate_without_user_presence_is_refused() {
+    let cp = MockCp::start().await;
+    let config = Arc::new(SshServerConfig {
+        listen_addr: "127.0.0.1:0".to_string(),
+        login_grace_secs: 30,
+        ..Default::default()
+    });
+    let deps = crate::support::outer_leg_deps(&cp, config).await;
+    let sk = make_sk_ecdsa_pubkey();
+    let cert = russh::keys::Certificate::from_openssh(&cp.sign_user_cert(
+        &sk.to_openssh().unwrap(),
+        "alice",
+        &["deploy"],
+        600,
+    ))
+    .expect("an sk-ecdsa user certificate");
+
+    for (case, sk_assertion) in [("no flags", assertion(0)), ("no assertion", None)] {
+        let conn = Arc::new(ConnState::default());
+        let mut handler = SshHandler::new(deps.clone(), "10.9.9.15".parse().unwrap(), conn);
+        let auth = handler
+            .auth_openssh_certificate_with_sk_assertion("deploy%node-bg", &cert, sk_assertion)
+            .await
+            .expect("auth_openssh_certificate");
+        assert!(matches!(auth, Auth::Reject { .. }), "{case}: refused");
+    }
+
+    // Positive control: the same certificate signed with a touch resolves.
+    let conn = Arc::new(ConnState::default());
+    let mut handler = SshHandler::new(deps, "10.9.9.15".parse().unwrap(), conn);
+    let auth = handler
+        .auth_openssh_certificate_with_sk_assertion(
+            "deploy%node-bg",
+            &cert,
+            assertion(SkAssertion::USER_PRESENT),
+        )
+        .await
+        .expect("auth_openssh_certificate");
+    assert!(
+        matches!(auth, Auth::Accept),
+        "a touched sk certificate login resolves"
+    );
+}
+
 fn ensure_docker_host() {
     if std::env::var_os("DOCKER_HOST").is_some() {
         return;
@@ -792,8 +871,10 @@ fn sk_ssh(port: u16, key_path: &str, command: &str) -> Vec<String> {
 /// signature must assert user presence AND user verification. A touch-only key
 /// (sk-dummy's default enrolment, flags 0x01) and a no-touch key enrolled with
 /// `verify-required` (0x04) are refused at the Gateway: the Control Plane is never
-/// asked to resolve them and nothing is activated. An `ed25519-sk` key enrolled
-/// with `verify-required` (0x05) opens a break-glass session.
+/// asked to resolve them and nothing is activated. A pinned no-touch key (0x00) is
+/// refused too, as sshd refuses every security key without a touch. An
+/// `ed25519-sk` key enrolled with `verify-required` (0x05) opens a break-glass
+/// session.
 /// (`sk_ecdsa_fido2_break_glass_session_e2e` is the `ecdsa-sk` 0x05 case.)
 #[tokio::test]
 async fn sk_break_glass_requires_user_presence_and_verification_e2e() -> anyhow::Result<()> {
@@ -846,6 +927,40 @@ async fn sk_break_glass_requires_user_presence_and_verification_e2e() -> anyhow:
         );
         assert_eq!(cp.breakglass_activation_count(), 0, "{case}: no activation");
     }
+
+    // sshd's default for every security key, not only break-glass: a PINNED key
+    // signed without a touch (`no-touch-required`, flags 0x00) is refused before its
+    // pin is even resolved.
+    let key = enroll_sk(
+        &client,
+        "ecdsa-sk",
+        &["no-touch-required"],
+        "/root/pinned_no_touch",
+    )
+    .await?;
+    cp.register_pin(
+        &key.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+        "alice",
+        &["deploy"],
+    );
+    let pin_resolves_before = cp.auth_rpc_counts().0;
+    let (code, stdout, _stderr) = ssh_exec(
+        &client,
+        sk_ssh(gw_port, "/root/pinned_no_touch", "echo SHOULD_NOT_RUN"),
+        vec![],
+    )
+    .await;
+    assert_ne!(
+        code,
+        Some(0),
+        "a pinned key signed without a touch is refused"
+    );
+    assert!(!stdout.contains("SHOULD_NOT_RUN"));
+    assert_eq!(
+        cp.auth_rpc_counts().0,
+        pin_resolves_before,
+        "refused before the pin is resolved"
+    );
 
     let key = enroll_sk(
         &client,

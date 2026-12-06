@@ -287,6 +287,18 @@ impl SshHandler {
         }
     }
 
+    fn note_sk_presence_missing(&self, algorithm: Algorithm, sk_assertion: Option<SkAssertion>) {
+        tracing::warn!(
+            source_ip = %self.source_ip,
+            session_id = %self.session_id,
+            algorithm = %algorithm.as_str(),
+            sk_flags = sk_assertion.map(|a| a.flags),
+            outcome = "policy_denied",
+            reason = "sk_user_presence_missing",
+            "security key signed without user presence (no touch); refusing it, as sshd does by default"
+        );
+    }
+
     fn note_cp_down(&self, method: &str) {
         self.conn.cp_unavailable.store(true, Ordering::SeqCst);
         crate::telemetry::record_span_fail_closed(&self.session_span, "cp_unavailable");
@@ -1496,15 +1508,20 @@ impl Handler for SshHandler {
         if self.attempt_cap_exceeded() {
             return Ok(self.hard_reject());
         }
+        if !security_key_presence_ok(public_key.algorithm(), sk_assertion) {
+            self.note_sk_presence_missing(public_key.algorithm(), sk_assertion);
+            return Ok(self.reject_and_degrade());
+        }
         // Break-glass FIDO2: an sk-ecdsa or sk-ed25519 security key is the PRIMARY
         // break-glass path. The registered key is PUBLIC/listable, so its security rests
         // on what the signature proves. russh has verified it before this callback:
         // POSSESSION of the authenticator. Its FIDO flags, covered by that signature, must
-        // also assert user PRESENCE (a touch) and user VERIFICATION (a PIN or biometric):
-        // without UV, a stolen authenticator alone would open a break-glass session
-        // (FR-ACC-6, Q-8=a; the rule sshd applies for `verify-required`). A signature
-        // without both is refused here, before the Control Plane is asked, so it mints no
-        // token and records no use; the key then goes on to the pin path like any other.
+        // also assert user PRESENCE (a touch, required of every security key above) and
+        // user VERIFICATION (a PIN or biometric): without UV, a stolen authenticator alone
+        // would open a break-glass session (FR-ACC-6, Q-8=a; the rule sshd applies for
+        // `verify-required`). A signature without UV is refused here, before the Control
+        // Plane is asked, so it mints no token and records no use; the key then goes on
+        // to the pin path like any other.
         // That costs one round-trip instead of two, which tells the client only about
         // the flags its own authenticator set, never whether the key is registered.
         let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
@@ -1567,15 +1584,24 @@ impl Handler for SshHandler {
         }
     }
 
-    async fn auth_openssh_certificate(
+    // As `auth_publickey_with_sk_assertion`, russh calls this, not
+    // `auth_openssh_certificate`, once the signature has verified; the Gateway does
+    // not implement the latter, whose trait default rejects.
+    async fn auth_openssh_certificate_with_sk_assertion(
         &mut self,
         user: &str,
         certificate: &Certificate,
+        sk_assertion: Option<SkAssertion>,
     ) -> Result<Auth, Self::Error> {
         self.remember_user(user);
         self.conn.record_method("publickey-cert");
         if self.attempt_cap_exceeded() {
             return Ok(self.hard_reject());
+        }
+        let certified = certificate.public_key().algorithm();
+        if !security_key_presence_ok(certified.clone(), sk_assertion) {
+            self.note_sk_presence_missing(certified, sk_assertion);
+            return Ok(self.reject_and_degrade());
         }
         let blob = match certificate.to_bytes() {
             Ok(b) => b,
@@ -2056,8 +2082,21 @@ fn classify_rec_kind(kind: &ChannelKind, cols: u16, rows: u16) -> RecChannelKind
     }
 }
 
-fn is_break_glass_algorithm(alg: Algorithm) -> bool {
+fn is_security_key_algorithm(alg: &Algorithm) -> bool {
     matches!(alg, Algorithm::SkEcdsaSha2NistP256 | Algorithm::SkEd25519)
+}
+
+fn is_break_glass_algorithm(alg: Algorithm) -> bool {
+    is_security_key_algorithm(&alg)
+}
+
+/// sshd's default for every security key, plain or certified, on every path: the
+/// signature must assert user presence (a touch). Without it, malware on the user's
+/// machine could use an authenticator left plugged in. A security key with no
+/// assertion at all (`None`, which the patched russh never produces for one) never
+/// qualifies. Other keys carry no FIDO flags and are not affected.
+fn security_key_presence_ok(alg: Algorithm, sk_assertion: Option<SkAssertion>) -> bool {
+    !is_security_key_algorithm(&alg) || sk_assertion.is_some_and(|a| a.user_present())
 }
 
 /// FR-ACC-6 as decided by Q-8=a: a break-glass signature must assert both user
@@ -2597,6 +2636,29 @@ mod tests {
         assert!(!is_break_glass_algorithm(Algorithm::Ecdsa {
             curve: ssh_key::EcdsaCurve::NistP256
         }));
+    }
+
+    #[test]
+    fn every_security_key_requires_user_presence() {
+        let with = |flags| Some(SkAssertion { flags, counter: 1 });
+        for sk in [Algorithm::SkEcdsaSha2NistP256, Algorithm::SkEd25519] {
+            assert!(security_key_presence_ok(sk.clone(), with(0x01)));
+            assert!(security_key_presence_ok(sk.clone(), with(0x05)));
+            assert!(
+                !security_key_presence_ok(sk.clone(), with(0x00)),
+                "no touch"
+            );
+            assert!(
+                !security_key_presence_ok(sk.clone(), with(0x04)),
+                "PIN without touch"
+            );
+            assert!(
+                !security_key_presence_ok(sk, None),
+                "a security key with no assertion"
+            );
+        }
+        // Plain keys carry no FIDO flags; the rule does not apply to them.
+        assert!(security_key_presence_ok(Algorithm::Ed25519, None));
     }
 
     #[test]
