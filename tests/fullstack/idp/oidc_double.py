@@ -14,10 +14,17 @@ serves just what the Control Plane uses of one:
     GET  /mint?user=NAME                     an ID token for NAME as the body. Test-only:
                                              it stands in for the token a Dashboard
                                              sign-in presents to the REST API as a bearer
+    GET  /mint-logout?user=NAME[&jti=J][&event=0]
+                                             a back-channel logout token for NAME as the
+                                             body. Test-only: a fresh jti unless one is
+                                             given (jti=none omits it); event=0 leaves
+                                             out the logout event
 
 Every ID token carries iss, aud (the client id), sub, iat (now), exp, email,
 email_verified and, for a user that has groups, the groups claim as an array. The users
-and their groups are fixed below; dave asserts no groups claim at all.
+and their groups are fixed below; dave asserts no groups claim at all. kelvin's verified
+address spells kate's with U+212A KELVIN SIGN, which a Control Plane must refuse rather
+than fold onto kate.
 
 /authorize and /token refuse anything a real provider would: an unknown client, a
 redirect URI other than the registered one, a code challenge method other than S256, a
@@ -28,8 +35,8 @@ The signing key is generated at start with the openssl command line, so this nee
 the Python standard library and openssl. One line per request is appended to LOG_FILE,
 flushed before the response is sent; tokens and codes are never written to it.
 
-Usage: oidc_double.py PORT CLIENT_ID CLIENT_SECRET REDIRECT_URI KEY_DIR LOG_FILE
-       (listens on 127.0.0.1; the issuer is http://127.0.0.1:PORT)
+Usage: oidc_double.py PORT CLIENT_ID CLIENT_SECRET REDIRECT_URI KEY_DIR LOG_FILE [ISSUER [BIND]]
+       (listens on BIND, default 127.0.0.1; the issuer defaults to http://127.0.0.1:PORT)
 """
 
 import base64
@@ -54,7 +61,11 @@ USERS = {
     "carol": ["sre"],
     "dave": None,
     "erin": ["sre"],
+    "kate": ["sre"],
+    "kelvin": ["sre"],
 }
+EMAILS = {"kelvin": "\u212aate@" + DOMAIN}
+LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
 CODE_TTL_SECS = 60
 TOKEN_TTL_SECS = 600
 
@@ -115,8 +126,8 @@ class RequestLog:
 
 
 class Provider:
-    def __init__(self, port, client_id, client_secret, redirect_uri, key_dir):
-        self.issuer = f"http://127.0.0.1:{port}"
+    def __init__(self, port, client_id, client_secret, redirect_uri, key_dir, issuer=None):
+        self.issuer = issuer or f"http://127.0.0.1:{port}"
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = redirect_uri
@@ -148,13 +159,31 @@ class Provider:
             "sub": "idp-subject-" + user,
             "iat": now,
             "exp": now + TOKEN_TTL_SECS,
-            "email": f"{user}@{DOMAIN}",
+            "email": EMAILS.get(user, f"{user}@{DOMAIN}"),
             "email_verified": True,
         }
         if USERS[user] is not None:
             claims["groups"] = list(USERS[user])
         if nonce is not None:
             claims["nonce"] = nonce
+        return self.signer.sign(claims)
+
+    def logout_token(self, user, jti, event):
+        now = int(time.time())
+        claims = {
+            "iss": self.issuer,
+            "aud": self.client_id,
+            "sub": "idp-subject-" + user,
+            "iat": now,
+            "exp": now + TOKEN_TTL_SECS,
+            "email": EMAILS.get(user, f"{user}@{DOMAIN}"),
+            "email_verified": True,
+            "sid": "sid-" + user,
+        }
+        if jti != "none":
+            claims["jti"] = jti or secrets.token_urlsafe(16)
+        if event:
+            claims["events"] = {LOGOUT_EVENT: {}}
         return self.signer.sign(claims)
 
     def issue_code(self, user, nonce, challenge):
@@ -189,6 +218,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(200, {"keys": [provider.signer.jwk]})
         elif url.path == "/authorize":
             self._authorize(query)
+        elif url.path == "/mint-logout":
+            user = query.get("user", "")
+            if user not in USERS:
+                self._text(404, "unknown user\n")
+                return
+            token = provider.logout_token(user, query.get("jti", ""), query.get("event", "1") != "0")
+            self._text(200, token, note=f"user={user}")
         elif url.path == "/mint":
             user = query.get("user", "")
             if user not in USERS:
@@ -304,9 +340,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def main():
     port, client_id, client_secret, redirect_uri, key_dir, log_path = sys.argv[1:7]
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), Handler)
+    issuer = sys.argv[7] if len(sys.argv) > 7 else None
+    bind = sys.argv[8] if len(sys.argv) > 8 else "127.0.0.1"
+    server = http.server.ThreadingHTTPServer((bind, int(port)), Handler)
     server.daemon_threads = True
-    server.provider = Provider(int(port), client_id, client_secret, redirect_uri, key_dir)
+    server.provider = Provider(int(port), client_id, client_secret, redirect_uri, key_dir, issuer)
     server.request_log = RequestLog(log_path)
     print(f"OIDC double serving issuer {server.provider.issuer} (kid {server.provider.signer.jwk['kid']})",
           flush=True)
