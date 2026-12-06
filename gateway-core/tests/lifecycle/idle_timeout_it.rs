@@ -161,7 +161,16 @@ async fn ssh_run(
     port: u16,
     command: &str,
 ) -> (Option<i64>, String, String) {
-    let args = vec![
+    ssh_run_with(client, port, command, true).await
+}
+
+async fn ssh_run_with(
+    client: &ContainerAsync<GenericImage>,
+    port: u16,
+    command: &str,
+    keepalives: bool,
+) -> (Option<i64>, String, String) {
+    let mut args = vec![
         "ssh".to_string(),
         "-p".to_string(),
         port.to_string(),
@@ -184,6 +193,13 @@ async fn ssh_run(
         format!("deploy%{NODE_ID}@127.0.0.1"),
         command.to_string(),
     ];
+    if !keepalives {
+        let at = args
+            .iter()
+            .position(|a| a.starts_with("ServerAliveInterval="))
+            .unwrap();
+        args.drain(at - 1..=at);
+    }
     let mut res = client.exec(ExecCommand::new(args)).await.expect("exec");
     let stdout = String::from_utf8_lossy(&res.stdout_to_vec().await.unwrap()).into_owned();
     let stderr = String::from_utf8_lossy(&res.stderr_to_vec().await.unwrap()).into_owned();
@@ -305,6 +321,83 @@ async fn per_identity_idle_timeout_tightens_and_never_loosens() -> anyhow::Resul
     assert_eq!(n.reason, SessionEndReason::IdleTimeout as i32);
     drop(sd);
 
+    drop(client);
+    drop(node);
+    Ok(())
+}
+
+/// The static bound with a client that sends no SSH keepalives, so nothing but the bound itself
+/// ends the session. The outer transport's own inactivity timer must sit past the bound, or it
+/// races the idle watchdog and the session is recorded as CLOSED. Which one wins a given race
+/// turns on sub-second timing, so several silent sessions run at once: each is an independent
+/// draw, and every one must come back IDLE_TIMEOUT.
+#[tokio::test]
+async fn silent_clients_at_the_static_bound_are_recorded_as_idle_timeout() -> anyhow::Result<()> {
+    const SILENT_IDLE_SECS: u64 = 11;
+    const SESSIONS: usize = 4;
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let pin = gen_key();
+    let host_key = gen_key();
+    cp.register_pin(&pin.fingerprint, "alice", &["deploy"]);
+    cp.allow("alice", NODE_ID, "deploy");
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    let (_l, cert_wire) = cp.sign_host_cert(&host_key.public_wire, &[NODE_ID], 3600);
+    let trust = cp.host_ca_verification(cert_wire, &[NODE_ID]);
+    cp.set_node_connection(NODE_ID, &format!("127.0.0.1:{node_port}"), trust);
+    cp.set_grant_expiry(now_epoch() + 3600);
+    let client = client_container(&pin).await;
+
+    let (gw, sd) =
+        start_gateway(&cp, Arc::new(gw_config(SILENT_IDLE_SECS, SILENT_IDLE_SECS))).await;
+    let started = Instant::now();
+    let runs = (0..SESSIONS)
+        .map(|_| ssh_run_with(&client, gw, "sh -c 'echo UP; sleep 60; echo LATE'", false));
+    let results = futures_util::future::join_all(runs).await;
+    let elapsed = started.elapsed();
+    for (code, stdout, stderr) in &results {
+        assert_ne!(
+            *code,
+            Some(0),
+            "an idle session must be torn down; stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("UP"),
+            "a LIVE session went idle; stdout={stdout:?}"
+        );
+        assert!(
+            !stdout.contains("LATE"),
+            "the bound cut it short; stdout={stdout:?}"
+        );
+    }
+    assert!(
+        elapsed < Duration::from_secs(40),
+        "torn down at the {SILENT_IDLE_SECS}s static bound, not the 60s sleep; elapsed={elapsed:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let ends = loop {
+        let ends = cp.session_end_notifications();
+        if ends.len() >= SESSIONS {
+            break ends;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {SESSIONS} sessions reported their end",
+            ends.len()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let reasons: Vec<i32> = ends.iter().map(|n| n.reason).collect();
+    assert!(
+        reasons
+            .iter()
+            .all(|r| *r == SessionEndReason::IdleTimeout as i32),
+        "every silent session must be recorded as IDLE_TIMEOUT ({}), got {reasons:?}",
+        SessionEndReason::IdleTimeout as i32
+    );
+
+    drop(sd);
     drop(client);
     drop(node);
     Ok(())

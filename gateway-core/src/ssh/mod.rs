@@ -333,11 +333,16 @@ pub async fn bind(
     })
 }
 
-/// The transport-level inactivity bound of an outer connection: the static idle bound, or none
-/// when it is 0 (no Gateway-side bound; the per-identity value from the Control Plane is
-/// enforced per session by the handler's idle watchdog).
+/// The transport-level inactivity bound of an outer connection: the static idle bound plus the
+/// same backstop slack the inner leg uses, or none when it is 0 (no Gateway-side bound; the
+/// per-identity value from the Control Plane is enforced per session by the handler's idle
+/// watchdog). At exactly the static bound this timer raced the watchdog, and when it won the
+/// session ended as CLOSED instead of IDLE_TIMEOUT: the watchdog is the only path that
+/// attributes the idle teardown and runs it cleanly.
 pub(crate) fn static_idle_timeout(max_session_idle_secs: u64) -> Option<Duration> {
-    (max_session_idle_secs != 0).then(|| Duration::from_secs(max_session_idle_secs))
+    (max_session_idle_secs != 0).then(|| {
+        Duration::from_secs(max_session_idle_secs.saturating_add(handler::IDLE_BACKSTOP_SLACK_SECS))
+    })
 }
 
 fn validate_config(config: &SshServerConfig) -> Result<(), SshServerError> {
@@ -557,6 +562,14 @@ mod tests {
     }
 
     #[test]
+    fn the_outer_transport_timer_sits_past_the_idle_bound() {
+        assert_eq!(
+            static_idle_timeout(600),
+            Some(Duration::from_secs(600 + handler::IDLE_BACKSTOP_SLACK_SECS))
+        );
+    }
+
+    #[test]
     fn config_validation_fails_closed_on_bad_timing() {
         use crate::config::{DeviceFlowConfig, SshServerConfig};
         let ok = SshServerConfig::default();
@@ -667,7 +680,10 @@ mod tests {
             None,
             "no transport-level idle bound"
         );
-        assert_eq!(static_idle_timeout(900), Some(Duration::from_secs(900)));
+        assert_eq!(
+            static_idle_timeout(900),
+            Some(Duration::from_secs(900 + handler::IDLE_BACKSTOP_SLACK_SECS))
+        );
 
         let mut short = SshServerConfig::default();
         short.inner.max_session_idle_secs = short.login_grace_secs - 1;
