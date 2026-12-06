@@ -197,6 +197,13 @@ pub async fn bind(
     if config.proxy.lb_cidrs.is_empty() {
         tracing::warn!("PROXY protocol is OFF (ssh.proxy.lb_cidrs empty); behind an L4 LB the LB address would become the source IP for every client - set lb_cidrs");
     }
+    if config.proxy_jump.enabled {
+        tracing::warn!(
+            outcome = "proxy_jump_experimental",
+            "{}",
+            proxyjump::EXPERIMENTAL_WARNING
+        );
+    }
 
     let host_key = load_or_generate_host_key(&config.host_key_path)?;
     let mut methods = MethodSet::empty();

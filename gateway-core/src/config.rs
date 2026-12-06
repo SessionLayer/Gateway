@@ -702,6 +702,12 @@ mod tests {
     }
 
     #[test]
+    fn proxy_jump_is_off_by_default() {
+        assert!(!SshServerConfig::default().proxy_jump.enabled);
+        assert!(!GatewayConfig::default().ssh.proxy_jump.enabled);
+    }
+
+    #[test]
     fn ssh_unknown_key_fails_closed() {
         let result: Result<GatewayConfig, _> =
             serde_json::from_str(r#"{"ssh":{"listen_port":22}}"#);

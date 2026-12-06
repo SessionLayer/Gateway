@@ -1,5 +1,8 @@
 //! ProxyJump host-cert MITM: client verifies no-TOFU, inner hop runs full seam (the inner
 //! private key is generated on the Gateway and never leaves it).
+//!
+//! EXPERIMENTAL in 1.0, off by default and outside the compatibility promise: see
+//! [`EXPERIMENTAL_WARNING`] for the gaps while it is on.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -17,6 +20,16 @@ use crate::cpauth::CpAuthClient;
 use crate::ssh::handler::{ConnState, HandlerDeps, SshHandler};
 use crate::ssh::target::strip_dns_suffix;
 use crate::telemetry::metrics::{self, UnreachableReason};
+
+/// Logged at startup whenever `ssh.proxy_jump.enabled` is on. Each gap is one an operator
+/// accepts by turning it on; the full fix is tracked for after 1.0.
+pub const EXPERIMENTAL_WARNING: &str = "ssh.proxy_jump.enabled is EXPERIMENTAL and outside the 1.0 compatibility promise. While it is on: \
+(1) ssh -L is unavailable, because every direct-tcpip request is taken as a jump hop; \
+(2) jump hops skip per-channel admission; \
+(3) the Control Plane signs a host certificate for any principal an authenticated user names, before any authorization; \
+(4) hops are outside the connection caps and each gets a fresh authentication-attempt budget; \
+(5) deny and lock enforcement on hops has no test through a real Control Plane. \
+Clients must trust the host CA with an @cert-authority line in known_hosts.";
 
 const CERT_REFRESH_SKEW_SECS: u64 = 60;
 

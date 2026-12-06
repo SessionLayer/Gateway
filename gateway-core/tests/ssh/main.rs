@@ -10,3 +10,4 @@ mod forward_e2e;
 mod inner_leg_it;
 mod outer_leg_it;
 mod proxy_it;
+mod proxyjump_experimental_it;
