@@ -1,10 +1,10 @@
 # SessionLayer Gateway - release supply chain.
 #
-# On a `v*` tag: build the `gateway` binary REPRODUCIBLY, emit a CycloneDX SBOM,
-# a SLSA build-provenance attestation, and keyless (OIDC) cosign signatures -
-# no long-lived signing key. All third-party actions are SHA-pinned; the trailing
-# `# vX.Y.Z` is the human tag. Policy: inventory + integrity, NEVER an
-# NVD/OWASP scanner.
+# On a `v*` tag: build the `sessionlayer-gateway` binary REPRODUCIBLY, emit a
+# CycloneDX SBOM, a SLSA build-provenance attestation, and keyless (OIDC) cosign
+# signatures - no long-lived signing key. All third-party actions are
+# SHA-pinned; the trailing `# vX.Y.Z` is the human tag. Policy: inventory +
+# integrity, NEVER an NVD/OWASP scanner.
 name: release
 
 on:
@@ -27,7 +27,7 @@ jobs:
       id-token: write
       attestations: write
     env:
-      BIN: gateway
+      BIN: sessionlayer-gateway
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,8 +102,8 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            target/release/gateway
-            gateway.cdx.json
+            target/release/sessionlayer-gateway
+            sessionlayer-gateway.cdx.json
 
       - name: Keyless cosign signatures (binary + SBOM)
         run: |
@@ -112,12 +112,10 @@ jobs:
           cosign sign-blob --yes --new-bundle-format \
             --bundle "${BIN}.cdx.json.cosign.sigstore.json" "${BIN}.cdx.json"
 
-      # A plain `cp target/release/$BIN "$BIN"` collides with this repo's own
-      # top-level gateway/ crate directory (same name as the binary): cp
-      # copies INTO an existing directory rather than creating a same-named
-      # file, so sha256sum then fails on "gateway: Is a directory". Stage
-      # every release asset under dist/ instead, which shares no name with
-      # anything in the checkout.
+      # Stage every release asset under dist/, which shares no name with
+      # anything in the checkout: a bare `cp target/release/$BIN "$BIN"` would
+      # copy INTO a same-named directory (the crate directory once carried the
+      # binary's name) rather than creating a file.
       - name: Assemble release artifacts
         run: |
           mkdir -p dist

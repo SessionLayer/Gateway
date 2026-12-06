@@ -96,7 +96,7 @@ jobs:
 
       - name: Build the real Gateway binary
         working-directory: Gateway
-        run: cargo build --release --bin gateway
+        run: cargo build --release --bin sessionlayer-gateway
 
       - name: Run the full-stack cross-repo E2E
         working-directory: Gateway
@@ -111,7 +111,7 @@ jobs:
           set -euo pipefail
           CP_JAR="$(ls "$GITHUB_WORKSPACE"/ControlPlane/target/*.jar | grep -vE 'sources|javadoc' | head -1)"
           AGENT_BIN="$GITHUB_WORKSPACE/Agent/target/release/sessionlayer-agent"
-          GATEWAY_BIN="$GITHUB_WORKSPACE/Gateway/target/release/gateway"
+          GATEWAY_BIN="$GITHUB_WORKSPACE/Gateway/target/release/sessionlayer-gateway"
           test -f "$CP_JAR" || { echo "CP jar not found"; exit 1; }
           test -x "$AGENT_BIN" || { echo "agent binary not found/executable"; exit 1; }
           test -x "$GATEWAY_BIN" || { echo "gateway binary not found/executable"; exit 1; }

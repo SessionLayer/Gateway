@@ -1,4 +1,5 @@
 use crate::pb::{ComponentInfo, ProtocolVersion};
+use serde::Serialize;
 
 pub const COMPONENT_NAME: &str = "SessionLayer Gateway";
 
@@ -29,6 +30,52 @@ pub fn component_info() -> ComponentInfo {
         semver: SEMVER.to_string(),
         protocol_min: Some(protocol_version(PROTOCOL_MIN)),
         protocol_max: Some(protocol_version(PROTOCOL_MAX)),
+    }
+}
+
+/// The descriptor `--version-json` prints. Its shape is the Control Plane's
+/// `GET /v1/version` body (`VersionInfo` in the OpenAPI contract), so one parser
+/// reads the version of every component.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VersionInfo {
+    pub component: &'static str,
+    pub version: &'static str,
+    pub protocols: ProtocolRanges,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolRanges {
+    pub control_plane_gateway_grpc: ProtocolRange,
+    pub agent_gateway_wire: ProtocolRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProtocolRange {
+    pub min: String,
+    pub max: String,
+}
+
+impl ProtocolRange {
+    fn of(min: (u32, u32), max: (u32, u32)) -> Self {
+        Self {
+            min: format_version(&protocol_version(min)),
+            max: format_version(&protocol_version(max)),
+        }
+    }
+}
+
+pub fn version_info() -> VersionInfo {
+    VersionInfo {
+        component: COMPONENT_NAME,
+        version: SEMVER,
+        protocols: ProtocolRanges {
+            control_plane_gateway_grpc: ProtocolRange::of(PROTOCOL_MIN, PROTOCOL_MAX),
+            agent_gateway_wire: ProtocolRange::of(
+                crate::agent::WIRE_PROTOCOL_MIN,
+                crate::agent::WIRE_PROTOCOL_MAX,
+            ),
+        },
     }
 }
 
@@ -67,6 +114,22 @@ mod tests {
     #[test]
     fn protocol_range_renders_1_0_to_1_1() {
         assert_eq!(protocol_range(), "1.0-1.1");
+    }
+
+    #[test]
+    fn version_info_has_the_v1_version_shape() {
+        let json = serde_json::to_value(version_info()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "component": "SessionLayer Gateway",
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocols": {
+                    "controlPlaneGatewayGrpc": { "min": "1.0", "max": "1.1" },
+                    "agentGatewayWire": { "min": "1.0", "max": "1.0" }
+                }
+            })
+        );
     }
 
     #[test]

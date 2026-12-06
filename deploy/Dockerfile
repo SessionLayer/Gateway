@@ -39,8 +39,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=gateway-registry-$TAR
       *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     rustup target add "$triple"; \
-    cargo build --release --locked --target "$triple" --bin gateway; \
-    install -D "target/$triple/release/gateway" /out/gateway; \
+    cargo build --release --locked --target "$triple" --bin sessionlayer-gateway; \
+    install -D "target/$triple/release/sessionlayer-gateway" /out/sessionlayer-gateway; \
     install -d -o 65532 -g 65532 /out/rootfs/var/lib/sessionlayer-gateway
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:adcd20c7b4c988b73cbfbddb26d2eee574571e6d7c9ffea29b3821e0690efb77
@@ -54,7 +54,7 @@ LABEL org.opencontainers.image.title="SessionLayer Gateway" \
       org.opencontainers.image.version="$VERSION" \
       org.opencontainers.image.revision="$REVISION"
 
-COPY --from=build /out/gateway /usr/local/bin/gateway
+COPY --from=build /out/sessionlayer-gateway /usr/local/bin/sessionlayer-gateway
 # Carries the 65532 ownership, so an anonymous volume or a PVC without an fsGroup
 # still lands writable for the runtime user.
 COPY --from=build /out/rootfs/ /
@@ -70,5 +70,5 @@ EXPOSE 2222 9444
 
 # Numeric, so Kubernetes runAsNonRoot can enforce it with no /etc/passwd lookup.
 USER 65532:65532
-ENTRYPOINT ["/usr/local/bin/gateway"]
+ENTRYPOINT ["/usr/local/bin/sessionlayer-gateway"]
 CMD ["--config", "/etc/sessionlayer/gateway.json"]

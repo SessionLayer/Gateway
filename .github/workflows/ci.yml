@@ -142,6 +142,13 @@ jobs:
           # no-shell assertion below pass for the wrong reason.
           docker run --rm "$IMG" --version
 
+          entrypoint=$(docker image inspect -f '{{json .Config.Entrypoint}}' "$IMG")
+          [ "$entrypoint" = '["/usr/local/bin/sessionlayer-gateway"]' ] \
+            || { echo "::error::entrypoint is $entrypoint, expected the sessionlayer-gateway binary"; exit 1; }
+          docker run --rm "$IMG" --version-json \
+            | jq -e '.component == "SessionLayer Gateway" and (.protocols | has("controlPlaneGatewayGrpc") and has("agentGatewayWire"))' >/dev/null \
+            || { echo "::error::the entrypoint does not print the --version-json descriptor"; exit 1; }
+
           if docker run --rm --entrypoint /bin/sh "$IMG" -c true 2>/dev/null; then
             echo "::error::/bin/sh exists in the final layer"; exit 1
           fi

@@ -34,7 +34,10 @@ Build from the repository root, not from `deploy/`:
 ```console
 $ docker build -f deploy/Dockerfile -t sessionlayer/gateway:dev .
 $ docker run --rm sessionlayer/gateway:dev --version
-gateway 0.0.2 (SessionLayer Gateway; CP<->GW protocol 1.0-1.1)
+sessionlayer-gateway 0.0.2
+component:      SessionLayer Gateway
+grpc-protocol:  1.0 - 1.1  (sessionlayer.controlplane.v1)
+wire-protocol:  1.0 - 1.0  (contracts/wire/agent-gateway-v1.md)
 ```
 
 Log output carries ANSI colour escapes whether or not stderr is a terminal, and
