@@ -11,6 +11,10 @@ const MANIFEST_VERSION: u32 = 1;
 const MANIFEST_NAME: &str = "identity.json";
 const MANIFEST_TMP: &str = "identity.json.tmp";
 const LOCK_NAME: &str = ".gateway-identity.lock";
+/// The first pause between attempts to take a data-dir lock another process
+/// holds. It doubles after each attempt, up to [`LOCK_RETRY_MAX`].
+const LOCK_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const LOCK_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// A failure in the identity lifecycle. Every variant is fail-closed: the caller
 /// keeps whatever credential it already held and never proceeds unauthenticated.
@@ -180,16 +184,70 @@ impl IdentityStore {
             .truncate(false)
             .open(&lock_path)?;
 
-        let lock: &'static mut fd_lock::RwLock<std::fs::File> =
-            Box::leak(Box::new(fd_lock::RwLock::new(file)));
-        let guard = lock.try_write().map_err(|_| IdentityError::AlreadyLocked {
+        let already_locked = || IdentityError::AlreadyLocked {
             path: data_dir.clone(),
-        })?;
+        };
+        // Probe before leaking: a lock another process holds then costs no
+        // descriptor, which matters to `open_waiting`, which asks again and again.
+        let mut lock = Box::new(fd_lock::RwLock::new(file));
+        if lock.try_write().is_err() {
+            return Err(already_locked());
+        }
+        let lock: &'static mut fd_lock::RwLock<std::fs::File> = Box::leak(lock);
+        let guard = lock.try_write().map_err(|_| already_locked())?;
 
         Ok(Self {
             data_dir,
             _lock: guard,
         })
+    }
+
+    /// [`open`](Self::open), waiting up to `wait` for another process that holds
+    /// the data dir to let go of it, with a backoff between attempts. A pod that
+    /// replaces a deleted or evicted one starts while that pod still drains, and
+    /// the draining pod holds the lock until it exits; failing at once would turn
+    /// every such replacement into a crash and a restart. A holder that outlasts
+    /// `wait` is still refused with [`IdentityError::AlreadyLocked`].
+    pub async fn open_waiting(
+        data_dir: impl AsRef<Path>,
+        wait: Duration,
+    ) -> Result<Self, IdentityError> {
+        let data_dir = data_dir.as_ref();
+        let started = tokio::time::Instant::now();
+        let mut pause = LOCK_RETRY_INITIAL;
+        let mut waited = false;
+        loop {
+            match Self::open(data_dir) {
+                Ok(store) => {
+                    if waited {
+                        tracing::info!(
+                            path = %data_dir.display(),
+                            waited_ms = started.elapsed().as_millis() as u64,
+                            "took the data-dir lock once the previous holder let go"
+                        );
+                    }
+                    return Ok(store);
+                }
+                Err(IdentityError::AlreadyLocked { path }) => {
+                    let remaining = wait.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(IdentityError::AlreadyLocked { path });
+                    }
+                    if !waited {
+                        tracing::info!(
+                            path = %data_dir.display(),
+                            wait_secs = wait.as_secs(),
+                            "the data dir is locked by another Gateway process, most likely the \
+                             one this process replaces while it drains; waiting for it to exit"
+                        );
+                        waited = true;
+                    }
+                    tokio::time::sleep(pause.min(remaining)).await;
+                    pause = (pause * 2).min(LOCK_RETRY_MAX);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -758,6 +816,47 @@ mod tests {
         let mid = not_before + Duration::from_secs(150);
         assert!((remaining_fraction(mid, not_before, not_after) - 0.5).abs() < 1e-6);
         assert_eq!(remaining_fraction(not_after, not_before, not_after), 0.0);
+    }
+
+    #[tokio::test]
+    async fn open_waiting_takes_the_lock_once_the_holder_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = IdentityStore::open(dir.path()).expect("first holder acquires the lock");
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(first);
+        });
+        let started = std::time::Instant::now();
+        let second = IdentityStore::open_waiting(dir.path(), Duration::from_secs(20))
+            .await
+            .expect("the lock is taken once the holder drops it");
+        assert!(started.elapsed() >= Duration::from_millis(400), "it waited");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "and took the lock soon after it was let go"
+        );
+        release.await.unwrap();
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn open_waiting_still_refuses_a_holder_that_outlasts_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _first = IdentityStore::open(dir.path()).expect("first holder acquires the lock");
+        let started = std::time::Instant::now();
+        let second = IdentityStore::open_waiting(dir.path(), Duration::from_millis(700)).await;
+        assert!(
+            matches!(second, Err(IdentityError::AlreadyLocked { .. })),
+            "a holder that does not let go within the wait is refused"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(700),
+            "after the wait"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "and not long after it"
+        );
     }
 
     #[test]

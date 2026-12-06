@@ -103,6 +103,7 @@ whole file in a Secret of their own.
 {{- $cfg := dict
       "cp_mtls_endpoint" (include "sessionlayer-gateway.cpMtlsEndpoint" .)
       "data_dir" .Values.dataDir
+      "identity" (dict "data_dir_lock_wait_secs" (int .Values.terminationGracePeriodSeconds))
       "ssh" $ssh
       "ha" (dict
         "mode" .Values.ha.mode
