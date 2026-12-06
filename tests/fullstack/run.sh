@@ -49,6 +49,8 @@ DECRYPT_BIN="${DECRYPT_BIN:-$GW_REPO/target/debug/examples/decrypt_recording}"
 CLIENT_IDENTITY="${CLIENT_IDENTITY:-fullstack-user}"
 MARKER="FULLSTACK_OK_$$"
 KEEP_UP="${KEEP_UP:-}"
+DRAIN_SESSION_ENDED=""
+DRAIN_PROCESS_EXITED=""
 KEYVAULT_HOSTNAME="${KEYVAULT_HOSTNAME:-sl.vault.azure.net}"
 # /etc/hosts is host-level state shared by every run on the box, so "did I
 # add it" (a single process-local boolean) is not enough to decide "may I remove it" -
@@ -1885,6 +1887,94 @@ restore_kms_and_run_a_session() {
   ok "KMS recovered: a fresh key was adopted over REST and a normal session ran on it"
 }
 
+# ── FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
+# SIGTERM the Gateway while a session is still running. With the shipped drain settings
+# (pre-drain grace 5s, deadline 30s) the session must end at the deadline, not before it
+# and not long after; the process must exit within the worst-case drain (80s with the
+# default upload timeout); and the drained session's recording must be finalized and open
+# with the customer key. The Gateway is then restarted on its persisted identity, since
+# the CP-down case after this still needs one.
+assert_sigterm_drain() {
+  log "drain: SIGTERM the Gateway with a live session; it must end by the deadline and finalize its recording"
+  local D="$WORKDIR" marker="DRAINED_$$" before recording="" ssh_pid sent deadline signed url decrypted
+  mint_admin_token
+  before="$(api_ok GET "/v1/recordings?identity=$CLIENT_IDENTITY" \
+    | python3 -c 'import json,sys; print(" ".join(i["id"] for i in json.load(sys.stdin).get("items") or []))')"
+
+  ssh_attempt "$NODE_LOGIN" "$NODE_NAME" "echo $marker; sleep 600" > "$D/drain-session.out" 2>&1 &
+  ssh_pid=$!
+  deadline=$((SECONDS + 60))
+  until grep -q "$marker" "$D/drain-session.out" 2>/dev/null; do
+    kill -0 "$ssh_pid" 2>/dev/null || die "the session to drain ended before it was live: $(cat "$D/drain-session.out")"
+    [[ $SECONDS -lt $deadline ]] || die "the session to drain never went live: $(cat "$D/drain-session.out")"
+    sleep 1
+  done
+
+  sent=$SECONDS
+  kill -TERM "$GW_PID" || die "could not signal the Gateway"
+  while kill -0 "$ssh_pid" 2>/dev/null; do
+    [[ $((SECONDS - sent)) -le 50 ]] \
+      || die "the live session was still running $((SECONDS - sent))s after SIGTERM, past the 35s drain deadline"
+    sleep 1
+  done
+  DRAIN_SESSION_ENDED=$((SECONDS - sent))
+  [[ $DRAIN_SESSION_ENDED -ge 30 ]] \
+    || die "the session ended ${DRAIN_SESSION_ENDED}s after SIGTERM, before the drain deadline: it was cut, not drained"
+  while kill -0 "$GW_PID" 2>/dev/null; do
+    [[ $((SECONDS - sent)) -le 90 ]] \
+      || die "the Gateway was still running $((SECONDS - sent))s after SIGTERM, past the 80s worst-case drain"
+    sleep 1
+  done
+  DRAIN_PROCESS_EXITED=$((SECONDS - sent))
+  grep -q "tearing down sessions still live at the drain deadline" "$D/gateway.log" \
+    || die "gateway.log does not show the drain-deadline teardown; the session ended some other way"
+
+  mint_admin_token
+  deadline=$((SECONDS + 60))
+  while [[ $SECONDS -lt $deadline ]]; do
+    recording="$(api_ok GET "/v1/recordings?identity=$CLIENT_IDENTITY" | BEFORE="$before" python3 -c '
+import json, os, sys
+before = set(os.environ["BEFORE"].split())
+for item in json.load(sys.stdin).get("items") or []:
+    if item["id"] not in before and item.get("status") == "finalized":
+        print(json.dumps(item))
+        break')"
+    [[ -n "$recording" ]] && break
+    sleep 2
+  done
+  [[ -n "$recording" ]] \
+    || die "the drained session has no finalized recording; gateway.log tail:\n$(tail -20 "$D/gateway.log")"
+  signed="$(api_ok POST "/v1/recordings/$(json_get "$recording" id)/export")"
+  url="$(json_get "$signed" url)"
+  rm -f "$D/drained.bin"
+  curl -sf -o "$D/drained.bin" "$url" || die "the drained recording's export URL did not serve the object"
+  decrypted="$("$DECRYPT_BIN" "$D/customer_key.pkcs8.der" "$D/drained.bin" 2>"$D/decrypt-drained.err")" \
+    || die "the customer key could not open the drained recording: $(cat "$D/decrypt-drained.err")"
+  grep -q "$marker" <<<"$decrypted" \
+    || die "the drained session's output is not in its decrypted recording"
+  ok "drain: the live session ended ${DRAIN_SESSION_ENDED}s after SIGTERM, the Gateway exited at ${DRAIN_PROCESS_EXITED}s, and the session's recording is finalized and decrypts"
+
+  restart_gateway
+}
+
+restart_gateway() {
+  log "restarting the Gateway on the identity it persisted"
+  local listening out
+  listening="$(grep -c "outer SSH leg listening" "$WORKDIR/gateway.log" || true)"
+  RUST_LOG="${GW_RUST_LOG:-info}" "$GATEWAY_BIN" --config "$WORKDIR/gateway.json" >> "$WORKDIR/gateway.log" 2>&1 &
+  GW_PID=$!; PIDS+=("$GW_PID")
+  local deadline=$((SECONDS + 120))
+  until [[ "$(grep -c "outer SSH leg listening" "$WORKDIR/gateway.log" || true)" -gt "$listening" ]]; do
+    kill -0 "$GW_PID" 2>/dev/null || { tail -40 "$WORKDIR/gateway.log" >&2; die "the Gateway exited while restarting"; }
+    [[ $SECONDS -lt $deadline ]] || { tail -40 "$WORKDIR/gateway.log" >&2; die "the restarted Gateway's outer leg never started"; }
+    sleep 1
+  done
+  out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo RESTARTED_OK')" \
+    || die "a session through the restarted Gateway failed: $out"
+  grep -q RESTARTED_OK <<<"$out" || die "the restarted Gateway did not carry the session: $out"
+  ok "the Gateway restarted on its persisted identity and carried a session"
+}
+
 # ── With the real CP DOWN, a new session must fail CLOSED - never fail-open. LAST case
 # (it kills the CP). The full-stack proves this in a way MockCp cannot: a real dead decision plane.
 assert_cp_down() {
@@ -1920,6 +2010,9 @@ $(printf '\033[32m========================================================\033[0
                   at $KMS_ENDPOINT; a session ran on a certificate signed there;
                   fail-closed proven with KMS stopped, then a fresh key adopted and a
                   normal session proven on it ($KMS_KEY_ARN)
+  Drain         : SIGTERM with a live session: it ended ${DRAIN_SESSION_ENDED}s after the
+                  signal, the process exited at ${DRAIN_PROCESS_EXITED}s, and its recording
+                  was finalized and decrypted; the Gateway restarted on its identity
   Logs          : $WORKDIR/{cp,gateway}.log, kms/kms.env
 EOF
 }
@@ -2274,6 +2367,7 @@ main() {
   operator_flow_end
   assert_kms_fail_closed
 
+  assert_sigterm_drain
   assert_cp_down
   report
 }
