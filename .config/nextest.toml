@@ -1,20 +1,22 @@
 # cargo-nextest configuration. Run the full suite (no fail-fast) so CI reports
 # the complete failure picture, and surface failing-test output inline.
 #
-# `retries = 2`: the Docker/testcontainers integration tests are subject to a
-# transient rootless-Docker infra flake - under parallelism (a 2-core box runs
-# ~2 Docker tests at once, each starting SeaweedFS + a node container) the RootlessKit
-# port manager races on ephemeral host ports and returns
-# `AddPort(): bind: address already in use`, failing container startup for a
-# random test. A retry re-attempts the container on a fresh port and passes.
-# Retries CANNOT mask a deterministic failure (it fails all attempts); a retried
-# pass is reported distinctly (`final-status-level = "flaky"`), so real
-# instability stays visible.
+# `retries = 0`: a test that fails once fails the run. A retried pass hides the
+# failure that matters most to a Tier-0 data path - the one that happens
+# sometimes - and the release gate counts consecutive green runs with no
+# retries. A timing or ordering assumption in a test is fixed in the test, by
+# synchronising on a real signal or deriving its margins from the clock it
+# measures, not absorbed here.
+#
+# Rootless Docker, on a development box, can still fail a container start with
+# `AddPort(): bind: address already in use` when its RootlessKit port driver
+# races on ephemeral host ports. That is the local daemon, not the suite: CI's
+# rootful Docker has no such driver. Re-run locally, or use a rootful daemon.
 [profile.default]
 fail-fast = false
 failure-output = "immediate-final"
 final-status-level = "flaky"
-retries = 2
+retries = 0
 
 [profile.ci]
 inherits = "default"
