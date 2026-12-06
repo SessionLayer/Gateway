@@ -150,6 +150,9 @@ IDP_ISSUER="http://127.0.0.1:${FS_IDP_PORT}"
 IDP_CLIENT_ID="sessionlayer-fullstack"
 IDP_CLIENT_SECRET=""
 IDP_DOMAIN="fullstack.test"
+# The break-glass operator: an identity no rule grants anything, with break-glass
+# credentials only.
+BG_IDENTITY="breakglass@$IDP_DOMAIN"
 # The lock feed's periodic resync while the groups leg runs, and the slack on top of it for
 # a teardown: a snapshot going stale is no event of its own, so the next resync is what
 # carries it to the Gateway.
@@ -176,6 +179,9 @@ BOOTSTRAP_PASSWORD_HASH=""
 
 NODE_IMAGE="sessionlayer-gw-fullstack-node:test"
 CLIENT_IMAGE="sessionlayer-gw-fullstack-client:test"
+# OpenSSH's software FIDO2 authenticator, built into the client image: a real ecdsa-sk or
+# ed25519-sk key whose assertions carry exactly the flags it was enrolled with.
+SK_PROVIDER="/usr/local/lib/sk-dummy.so"
 NODE_CONTAINER="sl-fs-node"
 
 COMPOSE=(docker compose -f "$SCRIPT_DIR/infra-compose.yml")
@@ -3151,6 +3157,233 @@ assert_groups_stale_snapshot() {
 
 # Restarts the Control Plane exactly as every other leg runs it, removes the leg's rules,
 # stops the double, and proves the run's own identity still logs in.
+# Enrols a security key of type $1 on the software authenticator and writes it to $2 and
+# $2.pub, owned by this user. Further arguments go to ssh-keygen (-O options).
+enrol_security_key() {
+  local type="$1" path="$2" dir name
+  shift 2
+  dir="$(dirname "$path")"; name="$(basename "$path")"
+  docker run --rm -v "$dir:/out" --entrypoint sh "$CLIENT_IMAGE" -c \
+    "ssh-keygen -t $type -w $SK_PROVIDER $* -N '' -f /out/$name -q && chown $(id -u):$(id -g) /out/$name /out/$name.pub" \
+    || die "could not enrol a $type key on the software authenticator"
+}
+
+# The security key $1 alone: publickey only, no prompt. Runs $2 on the node.
+sk_key_attempt() {
+  docker run --rm --network host -v "$1:/mnt/k:ro" --entrypoint sh "$CLIENT_IMAGE" -c "
+    cp /mnt/k /root/k && chmod 600 /root/k && \
+    timeout 60 ssh -p $FS_GW_SSH_PORT -i /root/k -o SecurityKeyProvider=$SK_PROVIDER -o IdentitiesOnly=yes \
+      -o PreferredAuthentications=publickey -o BatchMode=yes -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=25 \
+      '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$2' < /dev/null" 2>&1
+}
+
+# The Control Plane's break-glass alert counter (sessionlayer_security_alerts_total, kind
+# breakglass_authenticated), read from its Prometheus endpoint.
+breakglass_alerts() {
+  api_ok GET /actuator/prometheus | python3 -c '
+import sys
+total = 0.0
+for line in sys.stdin:
+    if line.startswith("sessionlayer_security_alerts_total{") and "kind=\"breakglass_authenticated\"" in line:
+        total += float(line.rsplit(" ", 1)[1])
+print(int(total))'
+}
+
+# breakglass.authenticated audit events for the operator with detail.method $1.
+breakglass_authentications() {
+  api_ok GET "/v1/audit-events?action=breakglass.authenticated&subject=$BG_IDENTITY" | METHOD="$1" python3 -c '
+import json, os, sys
+items = json.load(sys.stdin).get("items") or []
+print(sum(1 for e in items if (e.get("detail") or {}).get("method") == os.environ["METHOD"]))'
+}
+
+# The ids of the operator's activations in review state $1 (pending or reviewed).
+breakglass_activations() {
+  api_ok GET "/v1/breakglass/activations?reviewStatus=$1" | python3 -c '
+import json, sys
+print(" ".join(sorted(a["id"] for a in json.load(sys.stdin).get("activations") or []
+                      if a.get("identity") == sys.argv[1])))' "$BG_IDENTITY"
+}
+
+# The one id in $2 (space-separated) that is not in $1, or nothing if there is not exactly one.
+one_new_id() {
+  python3 -c '
+import sys
+new = set(sys.argv[2].split()) - set(sys.argv[1].split())
+print(new.pop() if len(new) == 1 else "")' "$1" "$2"
+}
+
+breakglass_diagnostics() {
+  echo "--- gateway.log (break-glass) ---"
+  gateway_log_plain | grep -iE 'break.?glass|BreakGlass|sk_user|lock (pushed|cleared)' | tail -20
+  echo "--- the operator's audit events ---"
+  api GET "/v1/audit-events?subject=$BG_IDENTITY" | sed '$d' | python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin).get("items") or []
+except ValueError:
+    items = []
+for e in sorted(items, key=lambda e: e.get("occurredAt", "")):
+    print(e.get("occurredAt"), e.get("action"), e.get("outcome"), e.get("detail"))' 2>&1 | tail -20
+}
+
+# A break-glass login with security key $1 that must run: gateway.log records it as BreakGlass
+# for the operator, the Control Plane raises the alert and records the authentication
+# (method fido2) and exactly one new pending activation, and the session is a break-glass
+# one - that activation, time-boxed - whose recording is finalized. Sets BG_ACTIVATION.
+assert_breakglass_key_session() {
+  local key="$1" what="$2" marker="BG_SESSION_$$_$RANDOM" alerts auth pending before after out sessions sid deadline status
+  alerts="$(breakglass_alerts)"; auth="$(breakglass_authentications fido2)"; pending="$(breakglass_activations pending)"
+  before="$(gateway_log_plain | grep 'method=BreakGlass' | grep -c "identity=$BG_IDENTITY" || true)"
+  out="$(sk_key_attempt "$key" "echo $marker")" \
+    || die "the break-glass login with the $what key failed:\n$out\n$(breakglass_diagnostics)"
+  grep -q "$marker" <<<"$out" || die "the $what break-glass session did not run its command: $out"
+  after="$(gateway_log_plain | grep 'method=BreakGlass' | grep -c "identity=$BG_IDENTITY" || true)"
+  [[ "$after" -gt "$before" ]] || die "the $what session ran, but gateway.log records no BreakGlass authentication"
+  [[ "$(breakglass_alerts)" -eq $((alerts + 1)) ]] \
+    || die "the $what break-glass login did not raise the alert exactly once ($alerts -> $(breakglass_alerts))"
+  [[ "$(breakglass_authentications fido2)" -eq $((auth + 1)) ]] \
+    || die "the CP recorded no breakglass.authenticated (fido2) for the $what login\n$(breakglass_diagnostics)"
+  BG_ACTIVATION="$(one_new_id "$pending" "$(breakglass_activations pending)")"
+  [[ -n "$BG_ACTIVATION" ]] || die "the $what break-glass login did not leave exactly one new pending activation\n$(breakglass_diagnostics)"
+
+  sessions="$(api_ok GET "/v1/sessions?identity=$BG_IDENTITY")"
+  sid="$(ACT="$BG_ACTIVATION" python3 -c '
+import json, os, sys
+for s in json.load(sys.stdin).get("items") or []:
+    if s.get("breakglassActivationId") == os.environ["ACT"] and s.get("accessModel") == "breakglass" and s.get("grantExpiry"):
+        print(s["id"]); break' <<<"$sessions")"
+  [[ -n "$sid" ]] \
+    || die "no time-boxed break-glass session carries activation $BG_ACTIVATION: $sessions"
+  deadline=$((SECONDS + 60))
+  until status="$(api_ok GET "/v1/recordings?sessionId=$sid" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items") or []
+print(items[0].get("status", "") if items else "")')" && [[ "$status" == finalized ]]; do
+    [[ $SECONDS -lt $deadline ]] || die "the $what break-glass session $sid has no finalized recording (status '$status')"
+    sleep 2
+  done
+}
+
+# ── FR-ACC-6: break-glass, with the IdP down. The IdP-groups leg's OIDC double stops while
+# the Control Plane is still configured for it, so no one can sign in through the browser.
+# Break-glass resolves over the Gateway's mTLS plane to the Control Plane and needs no IdP.
+#
+# The operator registers three security keys over REST, all on the software authenticator: an
+# ecdsa-sk and an ed25519-sk key enrolled with verify-required, and an ecdsa-sk key with a
+# touch only. Then:
+# - the touch-only key is refused before the Control Plane is asked - no alert, no audit, no
+#   activation - because a break-glass signature must assert user verification;
+# - each verify-required key opens a session as the operator, whom no rule grants anything:
+#   the alert counter and the breakglass.authenticated audit move, a pending activation is
+#   recorded, and the session is a time-boxed break-glass one with a finalized recording;
+# - a lock on the operator beats break-glass: the login is refused, but it still raises the
+#   alert and leaves an activation, and the denied decision names the lock;
+# - an offline code works once, through the passcode prompt, and is refused on reuse;
+# - every activation stays pending until it is reviewed over REST.
+assert_break_glass() {
+  log "break-glass: with the IdP down, FIDO2 keys and an offline code open reviewed, recorded, time-boxed sessions"
+  local D="$WORKDIR/breakglass" deadline k rc out before after alerts auth pending lock_id issued code id reviewed
+  mkdir -p "$D"
+  mint_admin_token
+
+  kill "$IDP_PID" 2>/dev/null || true
+  deadline=$((SECONDS + 15))
+  while curl -s -o /dev/null --max-time 3 "$IDP_ISSUER/.well-known/openid-configuration"; do
+    [[ $SECONDS -lt $deadline ]] || die "the OIDC double still answers at $IDP_ISSUER after it was stopped"
+    sleep 1
+  done
+
+  enrol_security_key ecdsa-sk "$D/bg-ecdsa-sk" -O verify-required
+  enrol_security_key ed25519-sk "$D/bg-ed25519-sk" -O verify-required
+  enrol_security_key ecdsa-sk "$D/bg-touch-only"
+  for k in bg-ecdsa-sk bg-ed25519-sk bg-touch-only; do
+    api_ok POST /v1/breakglass/credentials "$(json publicKey "$(awk '{print $2}' "$D/$k.pub")" \
+      identity "$BG_IDENTITY" allowedPrincipals "%$(json_list "$NODE_LOGIN")")" >/dev/null
+  done
+
+  alerts="$(breakglass_alerts)"; auth="$(breakglass_authentications fido2)"; pending="$(breakglass_activations pending)"
+  before="$(gateway_log_plain | grep -c 'breakglass_user_verification_missing' || true)"
+  rc=0; out="$(sk_key_attempt "$D/bg-touch-only" 'echo BG_TOUCH_ONLY_SHOULD_NOT_RUN')" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q BG_TOUCH_ONLY_SHOULD_NOT_RUN <<<"$out" \
+    || die "a break-glass key that signed without user verification logged in: $out"
+  after="$(gateway_log_plain | grep -c 'breakglass_user_verification_missing' || true)"
+  [[ "$after" -gt "$before" ]] \
+    || die "the touch-only key was refused, but gateway.log does not show the missing user verification\n$(breakglass_diagnostics)"
+  [[ "$(breakglass_alerts)" == "$alerts" && "$(breakglass_authentications fido2)" == "$auth" \
+     && "$(breakglass_activations pending)" == "$pending" ]] \
+    || die "a refused touch-only key raised the alert, an authentication or an activation\n$(breakglass_diagnostics)"
+
+  assert_breakglass_key_session "$D/bg-ecdsa-sk" "ecdsa-sk"
+  assert_breakglass_key_session "$D/bg-ed25519-sk" "ed25519-sk"
+
+  lock_id="$(json_get "$(api_ok POST /v1/locks "$(python3 -c '
+import json, sys
+print(json.dumps({"target": {"identities": [sys.argv[1]]}, "reason": "fullstack: a lock beats break-glass"}))' "$BG_IDENTITY")")" id)"
+  [[ -n "$lock_id" ]] || die "POST /v1/locks returned no id"
+  alerts="$(breakglass_alerts)"; pending="$(breakglass_activations pending)"
+  rc=0; out="$(sk_key_attempt "$D/bg-ecdsa-sk" 'echo BG_LOCKED_SHOULD_NOT_RUN')" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q BG_LOCKED_SHOULD_NOT_RUN <<<"$out" \
+    || die "a locked operator got in through break-glass: $out"
+  [[ "$(breakglass_alerts)" -eq $((alerts + 1)) ]] \
+    || die "the locked break-glass attempt raised no alert ($alerts -> $(breakglass_alerts))"
+  [[ -n "$(one_new_id "$pending" "$(breakglass_activations pending)")" ]] \
+    || die "the locked break-glass attempt left no activation to review\n$(breakglass_diagnostics)"
+  deadline=$((SECONDS + 15))
+  until api_ok GET "/v1/audit-events?action=authz.decision&outcome=denied&subject=$BG_IDENTITY" | LOCK="$lock_id" python3 -c '
+import json, os, sys
+items = json.load(sys.stdin).get("items") or []
+sys.exit(0 if any((e.get("detail") or {}).get("reason") == "LOCKED"
+                  and (e.get("detail") or {}).get("lock_id") == os.environ["LOCK"]
+                  and (e.get("detail") or {}).get("note") == "breakglass" for e in items) else 1)'; do
+    [[ $SECONDS -lt $deadline ]] \
+      || die "no break-glass authz.decision denied by lock $lock_id\n$(breakglass_diagnostics)"
+    sleep 1
+  done
+  api_ok DELETE "/v1/locks/$lock_id" >/dev/null
+  deadline=$((SECONDS + 30))
+  until grep -q "lock_id=$lock_id" <<<"$(gateway_log_plain | grep 'lock cleared')"; do
+    [[ $SECONDS -lt $deadline ]] || die "the Gateway's lock feed never cleared lock $lock_id"
+    sleep 1
+  done
+
+  issued="$(api_ok POST /v1/breakglass/offline-codes "$(json identity "$BG_IDENTITY" \
+    allowedPrincipals "%$(json_list "$NODE_LOGIN")" count %1 ttlSeconds %3600)")"
+  code="$(python3 -c 'import json, sys; print((json.loads(sys.argv[1]).get("codes") or [""])[0])' "$issued")"
+  [[ -n "$code" ]] || die "POST /v1/breakglass/offline-codes returned no code"
+  alerts="$(breakglass_alerts)"; auth="$(breakglass_authentications offline_code)"; pending="$(breakglass_activations pending)"
+  before="$(gateway_log_plain | grep 'method=BreakGlass' | grep -c "identity=$BG_IDENTITY" || true)"
+  out="$(otp_attempt "$code" "echo BG_CODE_OK_$$")" \
+    || die "a break-glass login with a fresh offline code failed:\n$out\n$(breakglass_diagnostics)"
+  grep -q "BG_CODE_OK_$$" <<<"$out" || die "the offline-code session did not run its command: $out"
+  after="$(gateway_log_plain | grep 'method=BreakGlass' | grep -c "identity=$BG_IDENTITY" || true)"
+  [[ "$after" -gt "$before" ]] || die "the offline-code session ran, but gateway.log records no BreakGlass authentication"
+  [[ "$(breakglass_alerts)" -eq $((alerts + 1)) && "$(breakglass_authentications offline_code)" -eq $((auth + 1)) ]] \
+    || die "the offline-code login did not raise the alert and record the authentication (offline_code)\n$(breakglass_diagnostics)"
+  [[ -n "$(one_new_id "$pending" "$(breakglass_activations pending)")" ]] \
+    || die "the offline-code login left no activation to review"
+  alerts="$(breakglass_alerts)"
+  before="$(gateway_log_plain | grep -c 'OTP did not resolve' || true)"
+  rc=0; out="$(otp_attempt "$code" 'echo BG_CODE_REPLAY_SHOULD_NOT_RUN' 20)" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q BG_CODE_REPLAY_SHOULD_NOT_RUN <<<"$out" \
+    || die "a spent offline code logged in again: $out"
+  after="$(gateway_log_plain | grep -c 'OTP did not resolve' || true)"
+  [[ "$after" -gt "$before" && "$(breakglass_alerts)" == "$alerts" ]] \
+    || die "the replayed code was not let in, but the Control Plane did not visibly refuse it\n$(breakglass_diagnostics)"
+
+  pending="$(breakglass_activations pending)"
+  [[ "$(wc -w <<<"$pending")" -eq 4 ]] \
+    || die "expected 4 pending activations (two FIDO2 sessions, the locked attempt, the offline code), got: $pending"
+  for id in $pending; do
+    reviewed="$(api_ok POST "/v1/breakglass/activations/$id/review" "$(json note "fullstack drill: reviewed")")"
+    [[ "$(json_get "$reviewed" reviewStatus)" == reviewed && -n "$(json_get "$reviewed" reviewer)" ]] \
+      || die "reviewing activation $id did not record a reviewer: $reviewed"
+  done
+  [[ -z "$(breakglass_activations pending)" ]] || die "activations still pending after review: $(breakglass_activations pending)"
+  ok "break-glass: with the IdP down, a touch-only key was refused unasked; verify-required ecdsa-sk and ed25519-sk keys each opened a time-boxed session with a finalized recording, one alert, one audit and one activation; a lock refused it but left its alert and activation; an offline code worked once; all 4 activations were reviewed"
+}
+
 end_groups_leg() {
   local id
   mint_admin_token
@@ -3293,6 +3526,9 @@ $(printf '\033[32m========================================================\033[0
                   bearer; a group lock ended a member's shell in ${GROUPS_LOCK_TEARDOWN_SECS}s and spared
                   a non-member's; unknown membership fell under it in ${GROUPS_UNKNOWN_TEARDOWN_SECS}s; a
                   snapshot gone stale ended a shell ${GROUPS_STALE_TEARDOWN_SECS}s after its TTL, no new lock
+  Break-glass   : with the IdP down, verify-required ecdsa-sk and ed25519-sk keys and a
+                  single-use offline code opened alerted, recorded, time-boxed sessions; a
+                  touch-only key and a lock were refused; every activation was reviewed
   Key Vault     : session CA rotated onto $KEYVAULT_URL over REST; a second session was
                   signed there (fail-closed proven with the vault stopped)
   AWS KMS       : session CA rotated on again, off Key Vault onto a key in local-kms
@@ -3962,6 +4198,7 @@ main() {
   assert_groups_lock_precision
   assert_groups_unknown_membership
   assert_groups_stale_snapshot
+  assert_break_glass
   end_groups_leg
 
   assert_keyvault_untouched_before_rotation
