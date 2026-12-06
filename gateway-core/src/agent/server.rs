@@ -276,7 +276,7 @@ fn server_config(
         ));
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_provider());
     // Client certificate REQUIRED: neither role is reachable without the agent identity.
     let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()

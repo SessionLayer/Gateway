@@ -66,7 +66,7 @@ impl Tls13OnlyPinnedVerifier {
                 "no CP trust anchor provided".to_string(),
             ));
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(tls::ring_provider());
         let mut roots = rustls::RootCertStore::empty();
         for der in trust_anchors_der {
             let cert = CertificateDer::from(der.clone());

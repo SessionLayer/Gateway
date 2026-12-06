@@ -148,6 +148,45 @@ message AuthorizeRequest {
   // the same reduction locally, so a Gateway that omits the field cannot obtain
   // an out-of-scope allow; sending it is what makes the refusal auditable.
   repeated string credential_principals = 10;
+
+  // AUTO-PIN (FR-AUTH-10). After an OTP or device-flow login, the key the user
+  // proved they hold is pinned, so a reconnect from the same address within the
+  // pin's lifetime authenticates silently by that key, with no browser step.
+  //
+  // pin_public_key_fingerprint is the SHA-256 fingerprint, in OpenSSH form
+  // ("SHA256:<base64>"), of a public key the client SIGNED with earlier in this
+  // connection: a publickey authentication request carrying a signature the
+  // Gateway verified (RFC 4252 §7) and that resolved no pin. A key that was only
+  // offered - a query without a signature - MUST NOT be sent. A public key is
+  // public, and pinning one the client never proved it holds would let anyone
+  // who knows it reconnect as the user. When the client proved several keys,
+  // the Gateway sends the first, the one a reconnecting client tries first.
+  //
+  // pin_token is the ResolveOtpResponse.pin_token or PollDeviceFlowResponse
+  // pin_token from the resolution that authenticated this connection. It is
+  // what limits auto-pin to OTP and device-flow logins: a connection that
+  // authenticated by a pin, a certificate or break-glass has no token, so it
+  // can never mint a pin. The Gateway sends both fields together, on the first
+  // Authorize of the connection only.
+  //
+  // CP behaviour. The CP consumes pin_token on any Authorize that carries it
+  // (single-use; a replay finds nothing). The token must be unexpired, unused
+  // and bound to the AUTHENTICATED calling Gateway, to this request's identity
+  // and to its source_ip; otherwise it is ignored. On ALLOW with a valid token
+  // the CP creates the pin, or reissues the existing pin for the same {identity,
+  // fingerprint}:
+  //   - source: the request's source_ip as a /32 (IPv4) or /64 (IPv6) prefix;
+  //   - expiry: the earlier of this decision's grant_expiry and the CP's pin
+  //     lifetime cap;
+  //   - principals: this decision's allowed_logins;
+  //   - identity: the identity this decision was made for.
+  // Nothing in this request chooses the pin's identity, principals, source or
+  // lifetime. On DENY no pin is created. A missing, invalid or mismatched token,
+  // or a malformed fingerprint, creates no pin and never changes the decision.
+  // Pins are revoked like any other pin, by an admin individually or for a
+  // whole identity, and a Lock denies a pinned key like any other credential.
+  string pin_public_key_fingerprint = 11;
+  string pin_token = 12;
 }
 
 message AuthorizeResponse {

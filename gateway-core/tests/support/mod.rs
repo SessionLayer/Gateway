@@ -1004,6 +1004,7 @@ impl OuterLegAuth for MockSvc {
         };
         Ok(Response::new(ResolveOtpResponse {
             identity: Some(identity),
+            pin_token: String::new(),
         }))
     }
 
@@ -1055,12 +1056,14 @@ impl OuterLegAuth for MockSvc {
             return Ok(Response::new(PollDeviceFlowResponse {
                 status: DeviceFlowStatus::Expired as i32,
                 identity: Some(not_resolved()),
+                pin_token: String::new(),
             }));
         };
         if SystemTime::now() >= rec.expires_at {
             return Ok(Response::new(PollDeviceFlowResponse {
                 status: DeviceFlowStatus::Expired as i32,
                 identity: Some(not_resolved()),
+                pin_token: String::new(),
             }));
         }
         rec.polls += 1;
@@ -1084,6 +1087,7 @@ impl OuterLegAuth for MockSvc {
         Ok(Response::new(PollDeviceFlowResponse {
             status: status as i32,
             identity: Some(identity),
+            pin_token: String::new(),
         }))
     }
 
@@ -2863,7 +2867,7 @@ pub fn raw_server_config(
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
         key_pkcs8_der,
     ));
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(gateway_core::tls::ring_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider);
     let mut config = match versions {
         Some(v) => builder

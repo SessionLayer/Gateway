@@ -65,15 +65,17 @@ service OuterLegAuth {
   // existence disclosure).
   rpc PollDeviceFlow(PollDeviceFlowRequest) returns (PollDeviceFlowResponse);
 
-  // ResolveBreakglassKey resolves a registered break-glass FIDO2 `sk-ecdsa` PUBLIC
-  // key to its break-glass identity + scoped principals, INDEPENDENT of the primary
-  // OIDC IdP. The key is public and russh has already verified the FIDO POSSESSION
-  // signature before the Gateway calls this (proving the hardware authenticator, whose
-  // private key never leaves it, is present) - the CP only maps the key to its
-  // registered break-glass credential. NOTE: touch (user-presence) is enforced by the
-  // AUTHENTICATOR for a standard touch-required sk key; it is NOT asserted server-side
-  // (this russh does not expose the sk flags), so break-glass keys MUST be provisioned
-  // touch-required (never `-O no-touch-required`).
+  // ResolveBreakglassKey resolves a registered break-glass FIDO2 security-key PUBLIC
+  // key (`sk-ecdsa-sha2-nistp256@openssh.com` or `sk-ssh-ed25519@openssh.com`) to
+  // its break-glass identity + scoped principals, INDEPENDENT of the primary OIDC
+  // IdP. The key is public, so before calling this the Gateway has verified the
+  // client's FIDO signature (POSSESSION of the authenticator, whose private key
+  // never leaves it) AND that the signature's flags assert both user presence
+  // (0x01) and user verification (0x04) (OpenSSH PROTOCOL.u2f; the flags are
+  // covered by the signature). A signature without both is refused at the Gateway
+  // and never reaches this RPC, so a break-glass key must be generated with
+  // `-O verify-required` and without `-O no-touch-required`. The CP only maps the
+  // key to its registered break-glass credential.
   // On success it mints a single-use `breakglass_token` (in BreakglassResolution)
   // that authorises exactly one break-glass Authorize. A key that is unknown,
   // revoked, expired, or out-of-source resolves to `resolved = false` with no token
@@ -147,6 +149,12 @@ message ResolveOtpRequest {
 
 message ResolveOtpResponse {
   ResolvedIdentity identity = 1;
+
+  // Set only when identity.resolved is true: a single-use pin token that lets
+  // the Gateway ask for one automatic pin in the Authorize that follows
+  // (AuthorizeRequest.pin_token, FR-AUTH-10). See that field for what it binds
+  // and how the CP uses it. A secret: never log it.
+  string pin_token = 2;
 }
 
 message BeginDeviceFlowRequest {
@@ -194,6 +202,11 @@ message PollDeviceFlowResponse {
   // The resolved identity + principal/group context. Populated (resolved = true)
   // only when status = APPROVED; otherwise resolved = false.
   ResolvedIdentity identity = 2;
+
+  // Set only when status = APPROVED: a single-use pin token, exactly as
+  // ResolveOtpResponse.pin_token. Bound to the source_ip the flow was begun
+  // with. A secret: never log it.
+  string pin_token = 3;
 }
 
 enum DeviceFlowStatus {
@@ -224,8 +237,9 @@ message BreakglassResolution {
 }
 
 message ResolveBreakglassKeyRequest {
-  // The OpenSSH `sk-ecdsa-sha2-nistp256@openssh.com` PUBLIC key the client offered,
-  // as the raw OpenSSH wire blob (the base64 body of the authorized-keys entry).
+  // The OpenSSH `sk-ecdsa-sha2-nistp256@openssh.com` or `sk-ssh-ed25519@openssh.com`
+  // PUBLIC key the client offered, as the raw OpenSSH wire blob (the base64 body of
+  // the authorized-keys entry).
   // PUBLIC material - the CP matches it to a registered break-glass credential.
   bytes sk_public_key_blob = 1;
 
