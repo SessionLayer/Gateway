@@ -3,7 +3,7 @@ resolver = "2"
 members = ["gateway", "gateway-core"]
 
 [workspace.package]
-version = "0.0.2"
+version = "1.0.0-alpha.1"
 edition = "2021"
 rust-version = "1.97"
 license = "GPL-3.0-only"
@@ -14,7 +14,7 @@ authors = ["SessionLayer"]
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-gateway-core = { path = "gateway-core", version = "0.0.2" }
+gateway-core = { path = "gateway-core", version = "1.0.0-alpha.1" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time", "sync", "fs"] }
 tokio-stream = { version = "0.1", features = ["net"] }
