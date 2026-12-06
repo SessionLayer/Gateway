@@ -2213,7 +2213,7 @@ fn apply_cancel_forward_outcome(
     }
 }
 
-const IDLE_BACKSTOP_SLACK_SECS: u64 = 5;
+pub(crate) const IDLE_BACKSTOP_SLACK_SECS: u64 = 5;
 
 struct ActivityTap {
     tap: Arc<dyn RecorderTap>,
