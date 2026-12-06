@@ -345,8 +345,18 @@ jobs:
             helm template chart-ci "$CHART" -f "$rendered" --set ssh.recorder.uploadCa.existingConfigMap= \
               -f "$RUNNER_TEMP/plain-http-store.yaml"
 
-          refuse "not above the drain budget" \
+          refuse "not above the worst-case drain" \
             helm template chart-ci "$CHART" -f "$rendered" --set ha.drain.deadlineSecs=60
+          # A slower object store lengthens the finalize step, and the guard must
+          # count it: 5 + 30 + 60 + 15 = 110 is over the 90s default.
+          printf 'config:\n  overrides:\n    ssh:\n      recorder:\n        upload_timeout_secs: 60\n' > "$RUNNER_TEMP/slow-upload.yaml"
+          refuse "not above the worst-case drain" \
+            helm template chart-ci "$CHART" -f "$rendered" -f "$RUNNER_TEMP/slow-upload.yaml"
+          renders "a grace above the worst-case drain with a slower object store" \
+            helm template chart-ci "$CHART" -f "$rendered" -f "$RUNNER_TEMP/slow-upload.yaml" \
+              --set terminationGracePeriodSeconds=111
+          refuse "not above the worst-case drain" \
+            helm template chart-ci "$CHART" -f "$prod" --set terminationGracePeriodSeconds=80
 
           # Without bootstrap the Gateway can only load an identity it already
           # holds, and an emptyDir never holds one.

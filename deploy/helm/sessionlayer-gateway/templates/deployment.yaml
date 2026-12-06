@@ -1,6 +1,14 @@
-{{- $drainBudget := add (int .Values.ha.drain.preDrainGraceSecs) (int .Values.ha.drain.deadlineSecs) }}
+{{- /*
+The worst-case drain, as the binary runs it on SIGTERM: the pre-drain grace,
+the session deadline, then up to 5s for sessions torn down at the deadline to
+settle and upload_timeout_secs + 10s for their recordings to finalize. The
+upload timeout is read from config.overrides; a config.existingSecret file is
+assumed to keep the 30s default.
+*/ -}}
+{{- $uploadTimeout := int (dig "ssh" "recorder" "upload_timeout_secs" 30 .Values.config.overrides) }}
+{{- $drainBudget := add (int .Values.ha.drain.preDrainGraceSecs) (int .Values.ha.drain.deadlineSecs) $uploadTimeout 15 }}
 {{- if le (int .Values.terminationGracePeriodSeconds) $drainBudget }}
-{{- fail (printf "sessionlayer-gateway: terminationGracePeriodSeconds (%d) is not above the drain budget of ha.drain.preDrainGraceSecs + ha.drain.deadlineSecs (%d), so the kubelet SIGKILLs mid-drain and live sessions lose their finalized recordings." (int .Values.terminationGracePeriodSeconds) $drainBudget) }}
+{{- fail (printf "sessionlayer-gateway: terminationGracePeriodSeconds (%d) is not above the worst-case drain of ha.drain.preDrainGraceSecs + ha.drain.deadlineSecs + ssh.recorder.upload_timeout_secs + 15 (%d), so the kubelet SIGKILLs mid-drain and live sessions lose their finalized recordings." (int .Values.terminationGracePeriodSeconds) $drainBudget) }}
 {{- end }}
 {{- if and .Values.bootstrap.enabled (not .Values.config.existingSecret) (not .Values.trustAnchor.existingConfigMap) }}
 {{- fail "sessionlayer-gateway: set trustAnchor.existingConfigMap to a ConfigMap holding the Control Plane's CA certificate. The Gateway pins this anchor and performs no trust-on-first-use, so enrollment cannot proceed without it." }}

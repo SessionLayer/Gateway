@@ -93,7 +93,7 @@ schema-checked against.
 | `bootstrap.enabled` with no `trustAnchor.existingConfigMap` | The Gateway pins the Control Plane's CA and performs no trust-on-first-use. |
 | `bootstrap.enabled=false` with `persistence.enabled=false` | Without bootstrap the Gateway can only load an identity it already holds, and an `emptyDir` starts empty on every pod, so there is never one to load. |
 | No `ssh.recorder.uploadCa.existingConfigMap` while `ssh.recorder.require_https` is on | Recordings upload over HTTPS only, and the Gateway trusts no built-in root store, so it would refuse to start. Checked after `config.overrides` merges; turning `require_https` off there, for a plain-HTTP development store, lifts it. |
-| `terminationGracePeriodSeconds` at or below the drain budget | The kubelet would SIGKILL mid-drain, and live sessions would lose their finalized recordings. |
+| `terminationGracePeriodSeconds` at or below the worst-case drain, `ha.drain.preDrainGraceSecs` + `ha.drain.deadlineSecs` + `ssh.recorder.upload_timeout_secs` + 15 | The kubelet would SIGKILL mid-drain, and live sessions would lose their finalized recordings. The upload timeout is read from `config.overrides` (default 30); with `config.existingSecret` the chart assumes the default. |
 | `replicaCount` above 1 | One release deploys one Gateway. Every pod reads the same configuration, so they enroll with the same single-use token and all but the first crash-loop on `UNAUTHENTICATED`; with `persistence.enabled` they instead share one data dir, and one identity used twice reads to the Control Plane as a clone, which auto-locks it. |
 | `podDisruptionBudget.minAvailable` not below `replicaCount` | Such a budget refuses every voluntary eviction and hangs a node drain. At one replica that is every budget above 0. |
 
@@ -176,7 +176,7 @@ allowlist.
 | `ha.drain.preDrainGraceSecs` | `5` | |
 | `ha.drain.deadlineSecs` | `30` | |
 | `ha.drain.readyzPort` | `8081` | |
-| `terminationGracePeriodSeconds` | `45` | Above the 35s drain budget, with room for a slow object-store PUT. During the drain the Gateway stops advertising ready, lets live sessions finish and finalizes their recordings. Kubernetes' 30s default would SIGKILL five seconds before the deadline and break the promise that recordings are finalized on a clean drain. |
+| `terminationGracePeriodSeconds` | `90` | Above the 80s worst-case drain: 5s pre-drain grace, the 30s session deadline, 5s for sessions torn down at the deadline to settle, then the 30s upload timeout plus 10s for their recordings to finalize. During the drain the Gateway stops advertising ready, lets live sessions finish and finalizes their recordings. Kubernetes' 30s default would SIGKILL before the session deadline and break the promise that recordings are finalized on a clean drain. |
 | `replicaCount` | `1` | Fixed at 1: one release deploys one Gateway. A second Gateway is a second release, with its own name and its own enrollment token. |
 | `podDisruptionBudget.enabled` | `false` | A budget over the single pod of one release has no middle setting: `minAvailable: 1` refuses every voluntary eviction and hangs a node drain, and `0` permits the eviction a budget exists to hold back. Session survival across a drain comes from running several Gateway releases. |
 | `podDisruptionBudget.minAvailable` | `0` | |
