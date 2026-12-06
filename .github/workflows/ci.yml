@@ -199,6 +199,13 @@ jobs:
 
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
+      # The release refuses a tag unless Cargo.toml, the chart version and the
+      # chart's appVersion all carry it, so a bump that misses one fails here first.
+      - name: Chart version tracks the app version
+        run: |
+          .github/scripts/release-preflight-test.sh
+          CHART_DIR="$CHART" .github/scripts/release-preflight.sh versions
+
       - name: Lint, render and schema-check
         run: |
           set -euo pipefail
