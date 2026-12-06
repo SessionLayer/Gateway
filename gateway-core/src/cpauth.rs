@@ -24,10 +24,22 @@ use crate::pb::{
     SignGatewayHostCertificateRequest, SignGatewayHostCertificateResponse,
 };
 
+/// Why a channel to the Control Plane could not be put to use.
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelError {
+    #[error(transparent)]
+    Mtls(#[from] MtlsError),
+
+    /// `Handshake.Negotiate` failed on the new channel, or selected a version outside our
+    /// range. No other RPC is made on it (handshake.proto, client obligations).
+    #[error("Control Plane protocol negotiation failed: {0}")]
+    Negotiation(#[from] crate::handshake::HandshakeError),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CpError {
     #[error("Control Plane unreachable")]
-    Unreachable(#[source] MtlsError),
+    Unreachable(#[source] ChannelError),
 
     #[error("Control Plane unreachable (circuit open)")]
     CircuitOpen,
@@ -102,10 +114,17 @@ impl CpChannelFactory {
         }
     }
 
-    /// The channel, and the client certificate it presents.
-    async fn connect(&self) -> Result<(Channel, Vec<u8>), MtlsError> {
+    /// The channel, and the client certificate it presents. Every new channel negotiates the
+    /// protocol version before it is handed out, so a Control Plane that was replaced by an
+    /// incompatible one since the last channel is refused here rather than spoken to.
+    async fn connect(&self) -> Result<(Channel, Vec<u8>), ChannelError> {
         let snap = self.rx.borrow().clone();
         let channel = mtls::connect_mtls(&self.params, &snap.ca_chain_der, &snap.identity).await?;
+        let negotiated = crate::handshake::negotiate_over_channel(channel.clone()).await?;
+        tracing::debug!(
+            protocol = %negotiated.version_string(),
+            "negotiated CP<->GW protocol version on a new channel"
+        );
         Ok((channel, snap.identity.cert_pem))
     }
 
@@ -113,7 +132,7 @@ impl CpChannelFactory {
         self.rx.borrow().identity.cert_pem == cert_pem
     }
 
-    pub async fn open_channel(&self) -> Result<Channel, MtlsError> {
+    pub async fn open_channel(&self) -> Result<Channel, ChannelError> {
         self.connect().await.map(|(channel, _)| channel)
     }
 

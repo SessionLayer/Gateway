@@ -13,7 +13,7 @@ use std::time::Duration;
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "\ncomponent:      SessionLayer Gateway",
-    "\ngrpc-protocol:  1.0 - 1.1  (sessionlayer.controlplane.v1)",
+    "\ngrpc-protocol:  1.1 - 1.1  (sessionlayer.controlplane.v1)",
     "\nwire-protocol:  1.0 - 1.0  (contracts/wire/agent-gateway-v1.md)"
 );
 

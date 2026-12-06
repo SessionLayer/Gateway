@@ -616,6 +616,56 @@ async fn an_oversized_frame_is_rejected_without_buffering_it() {
 }
 
 #[tokio::test]
+async fn a_payload_that_does_not_decode_gets_error_then_close() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{Bytes as WsBytes, Message};
+
+    let h = Harness::start().await;
+    let client = h.agent(AGENT, NODE);
+    let mut ws = client.connect(&h.endpoint, CONTROL_PATH).await.unwrap();
+    let n = client.hello(&mut ws).await.unwrap();
+    h.await_registered(NODE).await;
+
+    // A PONG whose payload is not a `Pong`: field 1 declared length-delimited, then cut off.
+    ws.send(Message::Binary(WsBytes::from(wire::encode(
+        n.ver,
+        MsgType::Pong,
+        &[0x0a, 0x05, 0x01],
+    ))))
+    .await
+    .unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.next_frame(&mut ws, n.ver).await {
+                Ok(f) if f.msg_type == MsgType::Ping => continue,
+                Ok(f) if f.msg_type == MsgType::Error => {
+                    let err = wire::as_wire_error(&f).unwrap();
+                    assert_eq!(err.code, WireErrorCode::Protocol as i32);
+                    assert_eq!(
+                        err.message, "protocol error",
+                        "fixed text, never peer bytes"
+                    );
+                    assert!(client.next_frame(&mut ws, n.ver).await.is_err());
+                    return;
+                }
+                Ok(f) => panic!("gateway answered a bad payload with {:?}", f.msg_type),
+                Err(e) => panic!("connection ended without ERROR: {e:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(outcome.is_ok(), "a bad payload must end the connection");
+    for _ in 0..200 {
+        if h.registry.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the agent stayed registered after a protocol error");
+}
+
+#[tokio::test]
 async fn a_peer_with_no_common_protocol_version_is_rejected() {
     use futures_util::SinkExt;
     use gateway_core::pb::{ComponentInfo, ProtocolVersion};
