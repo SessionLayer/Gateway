@@ -104,7 +104,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # push-only PeriodicReader, never an inbound listener on the Tier-0 box.
 opentelemetry = { version = "0.32", features = ["metrics"] }
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "metrics"] }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace", "metrics"] }
 tracing-opentelemetry = "0.33"
 
 serde = { version = "1", features = ["derive"] }
