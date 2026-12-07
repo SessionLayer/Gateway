@@ -153,11 +153,15 @@ containerSecurityContext:
     drop: ["ALL"]
 
 probes:
+  # The drain flips /readyz to 503 at once, but the load balancer only stops sending
+  # connections once the kubelet has seen periodSeconds x failureThreshold of it. That
+  # has to fit inside ha.drain.preDrainGraceSecs, after which the Gateway stops
+  # accepting: 2 x 2 = 4s against the 5s grace. Rendering refuses a slower probe.
   readiness:
     enabled: true
-    periodSeconds: 5
+    periodSeconds: 2
     timeoutSeconds: 1
-    failureThreshold: 3
+    failureThreshold: 2
   liveness:
     enabled: true
     periodSeconds: 15

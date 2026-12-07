@@ -49,6 +49,10 @@ CP_REST="http://127.0.0.1:$FS_CP_REST_PORT"
 PIDS=()
 API_AUTH=()
 SESSIONS_RUN=0
+# The chart's readiness probe reports unready after periodSeconds x failureThreshold
+# (2 x 2s), inside the 5s pre-drain grace; the extra second is the kubelet reporting.
+DRAIN_UNREADY_BUDGET_MS="${DRAIN_UNREADY_BUDGET_MS:-6000}"
+GW_UNREADY_MS=""
 GW_RESTARTS_AFTER_DELETE=""
 
 log()  { printf '[kind-install] %s\n' "$*"; }
@@ -684,13 +688,41 @@ assert_identity_loaded() {
   ! grep -qF "$enrolled" <<<"$logs" || die "the replacement $what pod enrolled again instead of loading its identity"
 }
 
+# Milliseconds from the delete until the pod's Ready condition reads False; fails if
+# the pod is gone first.
+await_unready() {
+  local pod="$1" since="$2" ready deadline=$((SECONDS + 60))
+  while [[ $SECONDS -lt $deadline ]]; do
+    ready="$(k get pod "$pod" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" || return 1
+    if [[ "$ready" == False ]]; then
+      echo $(( $(date +%s%3N) - since ))
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
 restart_both_pods() {
   local gw_old agent_old gw_new agent_new ids_before ids_after
   gw_old="$(pod_of sessionlayer-gateway)"
   agent_old="$(pod_of sessionlayer-agent)"
   ids_before="$(gateway_ids)"
   log "deleting the Gateway pod ($gw_old) and the Agent pod ($agent_old)"
-  k delete pod "$gw_old" "$agent_old" --wait=true --timeout=240s >/dev/null
+  local deleted_at unready_ms
+  deleted_at="$(date +%s%3N)"
+  k delete pod "$gw_old" "$agent_old" --wait=false >/dev/null
+  # The drain flips /readyz at once; the kubelet has to report the pod unready inside
+  # the 5s pre-drain grace, or the load balancer keeps sending it connections after it
+  # has stopped accepting them.
+  unready_ms="$(await_unready "$gw_old" "$deleted_at")" \
+    || die "the draining Gateway pod never reported unready"
+  (( unready_ms <= DRAIN_UNREADY_BUDGET_MS )) \
+    || die "the draining Gateway pod took ${unready_ms}ms to report unready, past the ${DRAIN_UNREADY_BUDGET_MS}ms the pre-drain grace allows"
+  ok "the draining Gateway pod reported unready ${unready_ms}ms after the delete"
+  GW_UNREADY_MS="$unready_ms"
+  k wait --for=delete "pod/$gw_old" "pod/$agent_old" --timeout=240s >/dev/null \
+    || die "the deleted pods never went away"
   k rollout status "deploy/$GW_RELEASE" --timeout=300s >/dev/null || die "the Gateway Deployment never recovered"
   k rollout status "ds/$AGENT_RELEASE" --timeout=300s >/dev/null || die "the Agent DaemonSet never recovered"
   k wait --for=condition=Ready pod -l app.kubernetes.io/name=sessionlayer-gateway --timeout=300s >/dev/null \
@@ -762,6 +794,7 @@ report() {
                 each leaving a finalized recording uploaded over HTTPS
   Restart     : Gateway and Agent pods deleted; both loaded their persisted identities
                 (the replacement Gateway waited for the data-dir lock: 0 restarts)
+  Drain       : the deleted Gateway pod reported unready after ${GW_UNREADY_MS}ms
   Rollout     : Gateway Deployment rolled under Recreate
 EOF
 }

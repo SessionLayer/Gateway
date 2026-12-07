@@ -36,7 +36,10 @@ version and SHA-256 in the workflow, and the kind node image by digest.
 8. Session 1: the runner's `ssh` through the Gateway NodePort and the Agent to the
    node. Its recording must be finalized in compliance mode and come back from the
    store over HTTPS, sealed.
-9. Both the Gateway pod and the Agent pod are deleted. Their tokens are spent, so
+9. Both the Gateway pod and the Agent pod are deleted. The draining Gateway pod
+   must report unready within 6s, inside the 5s pre-drain grace plus the
+   kubelet's reporting, so the load balancer stops sending it connections before
+   it stops accepting them. Their tokens are spent, so
    the replacements must load the identity from their volumes (the Gateway PVC,
    the Agent hostPath); both logs are checked for that, and the Gateway's Control
    Plane record must be unchanged. The replacement Gateway starts while the old

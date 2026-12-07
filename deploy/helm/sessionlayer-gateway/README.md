@@ -101,6 +101,7 @@ install a release without a checkout, replace the chart path above with
 | No `ssh.recorder.uploadCa.existingConfigMap` while `ssh.recorder.require_https` is on | Recordings upload over HTTPS only, and the Gateway trusts no built-in root store, so it would refuse to start. Checked after `config.overrides` merges; turning `require_https` off there, for a plain-HTTP development store, lifts it. |
 | `terminationGracePeriodSeconds` at or below the worst-case drain, `ha.drain.preDrainGraceSecs` + `ha.drain.deadlineSecs` + `ssh.recorder.upload_timeout_secs` + 15 | The kubelet would SIGKILL mid-drain, and live sessions would lose their finalized recordings. The upload timeout is read from `config.overrides` (default 30); with `config.existingSecret` the chart assumes the default. |
 | A startup probe budget (`probes.startup.periodSeconds` × `failureThreshold`) at or below `terminationGracePeriodSeconds` | A pod that replaces a deleted or evicted one waits up to `terminationGracePeriodSeconds` for the draining pod to release the data-dir lock, so the kubelet would restart it mid-wait. |
+| A readiness probe slower to fail (`probes.readiness.periodSeconds` × `failureThreshold`) than `ha.drain.preDrainGraceSecs` | The Gateway stops accepting at the end of the grace, so the load balancer would keep sending connections to a pod that refuses them. |
 | `replicaCount` above 1 | One release deploys one Gateway. Every pod reads the same configuration, so they enroll with the same single-use token and all but the first crash-loop on `UNAUTHENTICATED`; with `persistence.enabled` they instead share one data dir, and one identity used twice reads to the Control Plane as a clone, which auto-locks it. |
 | `podDisruptionBudget.minAvailable` not below `replicaCount` | Such a budget refuses every voluntary eviction and hangs a node drain. At one replica that is every budget above 0. |
 
@@ -255,7 +256,7 @@ the new pod is ready; serving through it takes more than one Gateway release.
 
 | Key | Default | Notes |
 |---|---|---|
-| `probes.readiness` | `/readyz`, every 5s | Reports the drain state, so a draining Gateway leaves the load balancer's rotation before its sessions end. |
+| `probes.readiness` | `/readyz`, every 2s, 2 failures | Reports the drain state, so a draining Gateway leaves the load balancer's rotation before its sessions end. The drain flips `/readyz` at once; the kubelet reports the pod unready after `periodSeconds` × `failureThreshold` (4s), inside the 5s `ha.drain.preDrainGraceSecs` during which the Gateway still accepts. |
 | `probes.liveness` | TCP on the readiness port, every 15s | Restarts a Gateway that has wedged and accepts nothing. |
 | `probes.startup` | TCP on the readiness port, 30 failures | Slack for enrollment, where the mTLS bootstrap round trip can be slow. |
 

@@ -20,6 +20,16 @@ has to outlast that wait, or the kubelet restarts the pod mid-wait.
 {{- if and .Values.probes.startup.enabled (le (int $startupBudget) (int .Values.terminationGracePeriodSeconds)) }}
 {{- fail (printf "sessionlayer-gateway: the startup probe allows %ds (probes.startup.periodSeconds x failureThreshold), not above terminationGracePeriodSeconds (%d). A replacement pod waits that long for the draining pod's data-dir lock, so the kubelet would restart it mid-wait. Raise probes.startup.failureThreshold." (int $startupBudget) (int .Values.terminationGracePeriodSeconds)) }}
 {{- end }}
+{{- /*
+The drain flips /readyz to 503 at once and keeps accepting for preDrainGraceSecs
+so the load balancer can take the pod out of rotation; the kubelet only reports
+it unready after periodSeconds x failureThreshold of failed probes. A slower
+probe leaves the pod in rotation after it has stopped accepting.
+*/ -}}
+{{- $readinessLatency := mul (int .Values.probes.readiness.periodSeconds) (int .Values.probes.readiness.failureThreshold) }}
+{{- if and .Values.probes.readiness.enabled (gt (int $readinessLatency) (int .Values.ha.drain.preDrainGraceSecs)) }}
+{{- fail (printf "sessionlayer-gateway: the readiness probe needs %ds (probes.readiness.periodSeconds x failureThreshold) to report a draining Gateway unready, longer than ha.drain.preDrainGraceSecs (%d). The Gateway would stop accepting while the load balancer still sends it connections. Shorten the probe or lengthen the grace." (int $readinessLatency) (int .Values.ha.drain.preDrainGraceSecs)) }}
+{{- end }}
 {{- if and .Values.bootstrap.enabled (not .Values.config.existingSecret) (not .Values.trustAnchor.existingConfigMap) }}
 {{- fail "sessionlayer-gateway: set trustAnchor.existingConfigMap to a ConfigMap holding the Control Plane's CA certificate. The Gateway pins this anchor and performs no trust-on-first-use, so enrollment cannot proceed without it." }}
 {{- end }}
