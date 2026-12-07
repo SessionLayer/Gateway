@@ -4,12 +4,15 @@ groups:
       # SATURATION/AVAILABILITY - the pushed lock-feed gauge, not a span metric. While
       # this is 0 the Gateway is refusing what it cannot verify (new registrations,
       # dial-backs): correct fail-closed behaviour, and an outage from the user's side.
-      # `min_over_time` rather than the instantaneous value so a reconnect blip, which
-      # self-heals in 0.5-10s by design, does not page.
+      # `max_over_time` over 5m, so the feed has to have been down for the whole window:
+      # a reconnect blip, which self-heals in 0.5-10s by design but stays exported until
+      # the next push, leaves a healthy sample in the window and never pages, while a
+      # feed that stays down fires about 6m after it went down. `min_over_time` did the
+      # opposite: one unhealthy sample made it true for 5m, and the `for` then fired.
       - alert: GatewayLockFeedUnhealthy
         expr: >
-          min_over_time(sessionlayer_gateway_lock_feed_healthy{service_name="sessionlayer-gateway"}[5m]) == 0
-        for: 5m
+          max_over_time(sessionlayer_gateway_lock_feed_healthy{service_name="sessionlayer-gateway"}[5m]) == 0
+        for: 1m
         labels: { severity: critical }
         annotations:
           summary: "Gateway lock feed unhealthy - deny-list stream from the Control Plane is down"
