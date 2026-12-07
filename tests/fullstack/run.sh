@@ -1652,6 +1652,38 @@ assert_keyvault_untouched_before_rotation() {
 # A Key Vault CA's private key never leaves the vault, so adoption is necessarily a
 # ROTATION onto a new key (POST /v1/cas is refused once a kind has an active CA), with
 # the trust-distribution consequences that follow (redistribute_trust_for_keyvault_ca).
+# ── Staged CA rotation. POST /v1/cas/{id}/rotate stores the new key as `incoming`: trusted
+# and exported, but nothing signs with it. The operator distributes trust in it, then
+# POST /v1/cas/{id}/promote makes it `active` and the old key `outgoing`, and
+# POST /v1/cas/{id}/drain retires the outgoing key once nothing it signed can still be valid.
+# A kind holds at most one incoming CA.
+
+# Field $3 of kind $1's key in rotation state $2, from the CP's public-key export (its
+# `trusted` list); nothing if the kind trusts no key in that state.
+ca_trusted_key() {
+  api_ok GET "/v1/cas/$1/public-key" | python3 -c '
+import json, sys
+for k in json.load(sys.stdin).get("trusted") or []:
+    if k.get("rotationState") == sys.argv[1]:
+        print(k.get(sys.argv[2]) or ""); break' "$2" "$3"
+}
+
+# The id of kind $1's CA in rotation state $2.
+ca_id_in_state() {
+  api_ok GET /v1/cas | python3 -c '
+import json, sys
+for ca in json.load(sys.stdin).get("items") or []:
+    if ca.get("caKind") == sys.argv[1] and ca.get("rotationState") == sys.argv[2]:
+        print(ca["id"]); break' "$1" "$2"
+}
+
+# Promotes CA $1, the kind's incoming CA, to active; $2 names it in messages.
+promote_ca() {
+  local promoted
+  promoted="$(api_ok POST "/v1/cas/$1/promote")"
+  [[ "$(json_get "$promoted" rotationState)" == active ]] || die "promoting the $2 did not make it active: $promoted"
+}
+
 adopt_session_ca_onto_keyvault() {
   operator_step "rotate the session CA onto Key Vault" rest-only
   local D="$WORKDIR/keyvault" session_ca_id rotated backend state ref pubkey fp
@@ -1669,21 +1701,24 @@ for ca in json.load(sys.stdin).get("items") or []:
   state="$(json_get "$rotated" rotationState)"
   ref="$(json_get "$rotated" keyReference)"
   [[ "$backend" == azure_keyvault ]] || die "rotate did not move the backend to azure_keyvault: $rotated"
-  [[ "$state" == active ]] || die "the rotated CA is not active: $rotated"
+  [[ "$state" == incoming ]] || die "the rotated CA is not incoming: $rotated"
   [[ "$ref" == "$KEY_ID" ]] || die "the rotated CA's keyReference is not the vault key: $ref vs $KEY_ID"
+  KEYVAULT_SESSION_CA_ID="$(json_get "$rotated" id)"
 
+  [[ "$(ca_trusted_key session incoming publicKeySpkiDer)" == "$PUBKEY_SPKI_B64" ]] \
+    || die "the CP does not export the vault's public key as the incoming session CA: $(api_ok GET /v1/cas/session/public-key)"
   pubkey="$(api_ok GET /v1/cas/session/public-key)"
-  [[ "$(json_get "$pubkey" publicKeySpkiDer)" == "$PUBKEY_SPKI_B64" ]] \
-    || die "the CP is not publishing the vault's public key: $(json_get "$pubkey" publicKeySpkiDer) vs $PUBKEY_SPKI_B64"
-  KEYVAULT_SESSION_CA_LINE="$(json_get "$pubkey" opensshPublicKey)"
+  [[ "$(json_get "$pubkey" publicKeySpkiDer)" != "$PUBKEY_SPKI_B64" ]] \
+    || die "the incoming Key Vault key is already the active session CA; nothing may sign with it before it is promoted"
+  KEYVAULT_SESSION_CA_LINE="$(ca_trusted_key session incoming opensshPublicKey)"
   printf '%s\n' "$KEYVAULT_SESSION_CA_LINE" > "$D/session_ca.line"
   fp="$(ssh-keygen -lf "$D/session_ca.line" | awk '{print $2}')"
-  [[ "$fp" == "$(json_get "$pubkey" fingerprint)" ]] \
-    || die "the served fingerprint does not match the served Key-Vault-backed key: $fp vs $(json_get "$pubkey" fingerprint)"
+  [[ "$fp" == "$(ca_trusted_key session incoming fingerprint)" ]] \
+    || die "the served fingerprint does not match the served Key-Vault-backed key: $fp vs $(ca_trusted_key session incoming fingerprint)"
 
   grep -qE '^GET .*/keys/.*bearer=true' "$KEYVAULT_REQUEST_LOG" \
     || die "the Control Plane never authenticated a read of the key from the vault at adoption - request log: $KEYVAULT_REQUEST_LOG"
-  ok "session CA rotated onto Key Vault over REST (backend=$backend keyReference=$ref, fingerprint $fp); the vault's request log recorded the read"
+  ok "session CA rotated onto Key Vault over REST, as the incoming CA (backend=$backend keyReference=$ref, fingerprint $fp); the vault's request log recorded the read"
 }
 
 # The documented rotation procedure (the overlap window): the node already trusts the
@@ -1702,6 +1737,17 @@ redistribute_trust_for_keyvault_ca() {
   docker exec "$NODE_CONTAINER" sh -c 'kill -HUP 1' \
     || die "could not SIGHUP the node's sshd after trust redistribution"
   ok "node now trusts both the original local CA and the Key-Vault-backed session CA (appended; sshd SIGHUP'd)"
+}
+
+# The rotation's second step, now that the node trusts the incoming key: promote it. From
+# here every inner-leg certificate is signed in the vault, and the local CA is outgoing.
+promote_keyvault_session_ca() {
+  operator_step "promote the Key-Vault-backed session CA"
+  mint_admin_token
+  promote_ca "$KEYVAULT_SESSION_CA_ID" "Key-Vault-backed session CA"
+  [[ "$(json_get "$(api_ok GET /v1/cas/session/public-key)" publicKeySpkiDer)" == "$PUBKEY_SPKI_B64" ]] \
+    || die "after its promotion the CP does not export the vault's key as the active session CA"
+  ok "the Key-Vault-backed session CA is active; the local CA is outgoing"
 }
 
 # The proof that sessions really do work when the CA lives in Key Vault: this session
@@ -1896,14 +1942,27 @@ adopt_session_ca_onto_kms() {
   # and this is a harness assertion rather than anything an operator does.
   KMS_PUBKEYS_BEFORE_ADOPTION="$(kms_get_public_key_count)"
   operator_step "rotate the session CA onto AWS KMS" rest-only
-  local D="$WORKDIR/kms" session_ca_id rotated backend state ref pubkey fp
+  local D="$WORKDIR/kms" session_ca_id rotated backend state ref pubkey fp outgoing drain code
   mint_admin_token
 
-  session_ca_id="$(api_ok GET /v1/cas | python3 -c '
-import json, sys
-for ca in json.load(sys.stdin).get("items") or []:
-    if ca.get("caKind") == "session" and ca.get("rotationState") == "active":
-        print(ca["id"]); break')"
+  # The kind's outgoing CA - the local key, outgoing since the Key Vault promotion - is
+  # retired before the session CA rotates again. A normal drain waits until certificates
+  # the key signed can no longer be valid: 5 minutes for the session CA, counted from its
+  # demotion. The run gets here sooner than that, so the drain the Control Plane refuses
+  # (409) is followed by a forced one rather than five idle minutes; no live session holds
+  # a certificate from that key by now.
+  outgoing="$(ca_id_in_state session outgoing)"
+  [[ -n "$outgoing" ]] || die "no outgoing session CA after the Key Vault promotion: $(api_ok GET /v1/cas)"
+  drain="$(api POST "/v1/cas/$outgoing/drain")"; code="$(tail -1 <<<"$drain")"
+  if [[ "$code" == 409 ]]; then
+    drain="$(api_ok POST "/v1/cas/$outgoing/drain" "$(json force %true)")"
+  else
+    [[ "$code" == 2?? ]] || die "draining the outgoing session CA failed (HTTP $code): $(sed '$d' <<<"$drain")"
+    drain="$(sed '$d' <<<"$drain")"
+  fi
+  [[ "$(json_get "$drain" rotationState)" == expired ]] || die "the drained session CA is not expired: $drain"
+
+  session_ca_id="$(ca_id_in_state session active)"
   [[ -n "$session_ca_id" ]] || die "no active session CA found to rotate (GET /v1/cas)"
 
   rotated="$(api_ok POST "/v1/cas/$session_ca_id/rotate" "$(json backend aws_kms keyReference "$KMS_KEY_ARN")")"
@@ -1911,19 +1970,22 @@ for ca in json.load(sys.stdin).get("items") or []:
   state="$(json_get "$rotated" rotationState)"
   ref="$(json_get "$rotated" keyReference)"
   [[ "$backend" == aws_kms ]] || die "rotate did not move the backend to aws_kms: $rotated"
-  [[ "$state" == active ]] || die "the rotated CA is not active: $rotated"
+  [[ "$state" == incoming ]] || die "the rotated CA is not incoming: $rotated"
   [[ "$ref" == "$KMS_KEY_ARN" ]] || die "the rotated CA's keyReference is not the KMS key ARN: $ref vs $KMS_KEY_ARN"
+  KMS_SESSION_CA_ID="$(json_get "$rotated" id)"
 
   pubkey="$(api_ok GET /v1/cas/session/public-key)"
-  [[ "$(json_get "$pubkey" publicKeySpkiDer)" == "$KMS_PUBKEY_SPKI_B64" ]] \
-    || die "the CP is not publishing the KMS key's public half: $(json_get "$pubkey" publicKeySpkiDer) vs $KMS_PUBKEY_SPKI_B64"
-  KMS_SESSION_CA_LINE="$(json_get "$pubkey" opensshPublicKey)"
+  [[ "$(ca_trusted_key session incoming publicKeySpkiDer)" == "$KMS_PUBKEY_SPKI_B64" ]] \
+    || die "the CP does not export the KMS key's public half as the incoming session CA: $pubkey"
+  [[ "$(json_get "$pubkey" publicKeySpkiDer)" != "$KMS_PUBKEY_SPKI_B64" ]] \
+    || die "the incoming KMS key is already the active session CA; nothing may sign with it before it is promoted"
+  KMS_SESSION_CA_LINE="$(ca_trusted_key session incoming opensshPublicKey)"
   printf '%s\n' "$KMS_SESSION_CA_LINE" > "$D/session_ca.line"
   fp="$(ssh-keygen -lf "$D/session_ca.line" | awk '{print $2}')"
-  [[ "$fp" == "$(json_get "$pubkey" fingerprint)" ]] \
-    || die "the served fingerprint does not match the served KMS-backed key: $fp vs $(json_get "$pubkey" fingerprint)"
+  [[ "$fp" == "$(ca_trusted_key session incoming fingerprint)" ]] \
+    || die "the served fingerprint does not match the served KMS-backed key: $fp vs $(ca_trusted_key session incoming fingerprint)"
   ! grep -qi 'PRIVATE' <<<"$pubkey" || die "the CA public-key response contained private key material"
-  ok "session CA rotated onto AWS KMS over REST (backend=$backend keyReference=$ref, fingerprint $fp)"
+  ok "session CA rotated onto AWS KMS over REST, as the incoming CA, after the outgoing local CA was drained (backend=$backend keyReference=$ref, fingerprint $fp)"
 }
 
 redistribute_trust_for_kms_ca() {
@@ -1935,6 +1997,15 @@ redistribute_trust_for_kms_ca() {
   docker exec "$NODE_CONTAINER" sh -c 'kill -HUP 1' \
     || die "could not SIGHUP the node's sshd after trust redistribution"
   ok "node now trusts the KMS-backed session CA as well (appended; sshd SIGHUP'd)"
+}
+
+promote_kms_session_ca() {
+  operator_step "promote the KMS-backed session CA"
+  mint_admin_token
+  promote_ca "$KMS_SESSION_CA_ID" "KMS-backed session CA"
+  [[ "$(json_get "$(api_ok GET /v1/cas/session/public-key)" publicKeySpkiDer)" == "$KMS_PUBKEY_SPKI_B64" ]] \
+    || die "after its promotion the CP does not export the KMS key as the active session CA"
+  ok "the KMS-backed session CA is active; the Key-Vault-backed CA is outgoing"
 }
 
 # The headline claim of this leg: a real SSH session, through the real Gateway, to the real
@@ -2042,6 +2113,7 @@ assert_kms_wrong_key_rejected() {
   kms_create_key
   adopt_session_ca_onto_kms
   redistribute_trust_for_kms_ca
+  promote_kms_session_ca
   assert_kms_backed_session
   ok "a normal session succeeded immediately after restoring KMS to a correctly-pinned key"
 }
@@ -2103,6 +2175,7 @@ restore_kms_and_run_a_session() {
   kms_restart_with_fresh_key
   adopt_session_ca_onto_kms
   redistribute_trust_for_kms_ca
+  promote_kms_session_ca
   assert_kms_backed_session
   operator_flow_end
   ok "KMS recovered: a fresh key was adopted over REST and a normal session ran on it"
@@ -2391,7 +2464,7 @@ usercert_resolutions() {
 # Vault server.
 assert_vault_user_cert_login() {
   log "user certificate: a user signs their own key in Vault, which backs the user-facing CA, and logs in with it"
-  local D="$WORKDIR/vault" password user_token listing user_ca_id rotated served vault_line
+  local D="$WORKDIR/vault" password user_token listing user_ca_id rotated served vault_line outgoing
   local before after resolved_before out rc marker="USERCERT_LOGIN_$$"
 
   vault_user_ca_mount "$VAULT_USER_MOUNT"
@@ -2435,13 +2508,24 @@ for ca in json.load(sys.stdin).get("items") or []:
   rotated="$(api_ok POST "/v1/cas/$user_ca_id/rotate" \
     "$(json backend vault keyReference "$VAULT_USER_MOUNT/roles/users" algorithm ecdsa-p256)")"
   [[ "$(json_get "$rotated" backend)" == vault ]] || die "rotate did not move the user-facing CA onto vault: $rotated"
-  [[ "$(json_get "$rotated" rotationState)" == active ]] || die "the rotated user-facing CA is not active: $rotated"
+  [[ "$(json_get "$rotated" rotationState)" == incoming ]] || die "the rotated user-facing CA is not incoming: $rotated"
   [[ "$(json_get "$rotated" keyReference)" == "$VAULT_USER_MOUNT/roles/users" ]] \
     || die "the rotated user-facing CA does not name the Vault role: $rotated"
-  served="$(json_get "$(api_ok GET /v1/cas/user/public-key)" opensshPublicKey | awk '{print $1, $2}')"
   vault_line="$(json_get "$(json_get "$(vault_admin GET "$VAULT_USER_MOUNT/config/ca")" data)" public_key | awk '{print $1, $2}')"
+  served="$(ca_trusted_key user incoming opensshPublicKey | awk '{print $1, $2}')"
   [[ -n "$served" && "$served" == "$vault_line" ]] \
-    || die "the CP does not serve the Vault mount's key as the user CA: '$served' vs '$vault_line'"
+    || die "the CP does not export the Vault mount's key as the incoming user CA: '$served' vs '$vault_line'"
+  # Nothing verifies user certificates but the Control Plane, so there is no trust to
+  # distribute: promote at once, then drain the outgoing local key, which for the
+  # user-facing kind needs no wait.
+  promote_ca "$(json_get "$rotated" id)" "Vault-backed user-facing CA"
+  served="$(json_get "$(api_ok GET /v1/cas/user/public-key)" opensshPublicKey | awk '{print $1, $2}')"
+  [[ -n "$served" && "$served" == "$vault_line" ]] \
+    || die "the CP does not serve the Vault mount's key as the active user CA: '$served' vs '$vault_line'"
+  outgoing="$(ca_id_in_state user outgoing)"
+  [[ -n "$outgoing" ]] || die "no outgoing user-facing CA after the promotion: $(api_ok GET /v1/cas)"
+  [[ "$(json_get "$(api_ok POST "/v1/cas/$outgoing/drain")" rotationState)" == expired ]] \
+    || die "the outgoing user-facing CA did not drain"
   operator_flow_end
 
   resolved_before="$(usercert_resolutions "$CLIENT_IDENTITY")"
@@ -3883,6 +3967,7 @@ main() {
   assert_keyvault_untouched_before_rotation
   adopt_session_ca_onto_keyvault
   redistribute_trust_for_keyvault_ca
+  promote_keyvault_session_ca
   assert_keyvault_backed_session
   assert_keyvault_wrong_key_rejected
   assert_keyvault_credential_flow
@@ -3894,6 +3979,7 @@ main() {
   assert_kms_untouched_before_rotation
   adopt_session_ca_onto_kms
   redistribute_trust_for_kms_ca
+  promote_kms_session_ca
   assert_kms_backed_session
   assert_kms_wrong_key_rejected
   operator_flow_end
