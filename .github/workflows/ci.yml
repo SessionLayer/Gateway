@@ -282,6 +282,13 @@ jobs:
           grep -q '"data_dir_lock_wait_secs": 90' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
             || { echo "::error::terminationGracePeriodSeconds did not reach identity.data_dir_lock_wait_secs"; exit 1; }
 
+          # The kubelet probes from the node's address, which the SSH allowlist
+          # leaves out, so liveness and startup must not connect to the SSH port.
+          for probe in livenessProbe startupProbe; do
+            grep -q 'port: readyz$' <<<"$(grep -A3 "^          $probe:" "$RUNNER_TEMP/production-values.rendered.yaml")" \
+              || { echo "::error::$probe does not use the readiness port"; exit 1; }
+          done
+
           # The readiness probe reads /readyz, which the binary serves only when
           # ha.drain.readyz_addr is set; it is off by default outside the chart.
           grep -q '"readyz_addr": "0.0.0.0:8081"' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \

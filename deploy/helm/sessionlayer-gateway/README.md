@@ -254,8 +254,15 @@ the new pod is ready; serving through it takes more than one Gateway release.
 | Key | Default | Notes |
 |---|---|---|
 | `probes.readiness` | `/readyz`, every 5s | Reports the drain state, so a draining Gateway leaves the load balancer's rotation before its sessions end. |
-| `probes.liveness` | TCP on the SSH port, every 15s | Restarts a Gateway that has wedged and accepts nothing. |
-| `probes.startup` | TCP on the SSH port, 30 failures | Slack for enrollment, where the mTLS bootstrap round trip can be slow. |
+| `probes.liveness` | TCP on the readiness port, every 15s | Restarts a Gateway that has wedged and accepts nothing. |
+| `probes.startup` | TCP on the readiness port, 30 failures | Slack for enrollment, where the mTLS bootstrap round trip can be slow. |
+
+Liveness and startup connect to the readiness port rather than the SSH port.
+The kubelet probes from the node's address, which `ssh.sourceIpAllowlist`
+should not include, so a probe on the SSH port is refused by the allowlist and
+logged as `blocked_source` every time. The readiness listener comes up with
+the SSH listener and stays up through the drain, so the probes see the same
+process.
 
 ### NetworkPolicy
 
