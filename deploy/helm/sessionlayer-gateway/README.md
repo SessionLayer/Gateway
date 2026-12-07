@@ -288,29 +288,21 @@ what is currently denied.
 Statically, on every push: `helm lint`, `helm template`, `values.schema.json`
 and `kubeconform -strict` against the Kubernetes schemas.
 
-By installation, once, on a 2 vCPU / 8 GB machine:
+By installation, nightly and on every pull request that touches the chart: the
+`kind-install` workflow (`tests/kind/`) builds the image from
+`deploy/Dockerfile`, side-loads it into a one-node kind cluster whose CNI
+(`kindnet`) enforces NetworkPolicy, and installs this chart beside the Control
+Plane, Agent and Dashboard charts. The Gateway enrolls with a single-use token,
+carries SSH sessions through an Agent to a node with their recordings uploaded
+over HTTPS, and keeps its identity across a pod delete and a rollout under
+`Recreate`. No image is pulled from a registry, so the run says nothing about
+the published artifact or registry access.
 
-- A `kind` cluster (v0.30.0, Kubernetes v1.34.0, one node), with the image
-  **built locally from `deploy/Dockerfile` and side-loaded** with
-  `kind load docker-image`. **No image was pulled from a registry**, so nothing
-  here says anything about the published artifact or about registry access.
-- The chart installed and its pods reached **Ready** — the readiness probe
-  answered, not merely that the objects rendered.
-- `terminationGracePeriodSeconds`, the PodDisruptionBudget and the
-  NetworkPolicy were checked on the live objects, and the cluster CNI
-  (`kindnet`) enforces NetworkPolicy, so the policies were live rather than
-  decorative.
-- The cluster was destroyed afterwards. There is no standing environment and no
-  CI job that repeats this: a later change to this chart is covered by the
-  static checks above and by nothing else.
-
-Also proven for this chart specifically: the Gateway enrolled against a live
-Control Plane over mTLS using a single-use token, obtained its identity and its
-agent-facing serverAuth certificate, established the lock feed, applied its
-seccomp allow-list, and served both the SSH front door and the agent transport.
-Landlock reported **partial** enforcement on that kernel (`abi_target=V1`,
-11 read-only and 1 read-write rights downgraded) — full enforcement was not
-demonstrated. No SSH session was carried end-to-end through this install.
+Landlock: every regular file in the read-only and read-write lists, such as
+`/etc/resolv.conf` and the binary, is given only the rights a file can hold, so
+the default lists are fully enforced wherever the kernel supports Landlock, and
+`hardening.landlock.required` can be turned on with them.
+`gateway/tests/hardening_e2e.rs` checks this with `required` on.
 
 ## See also
 

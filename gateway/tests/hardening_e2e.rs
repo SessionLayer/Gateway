@@ -74,6 +74,40 @@ fn landlock_confines_to_allowed_paths() {
     );
 }
 
+/// The chart's default read-only set lists regular files (/etc/resolv.conf,
+/// /etc/hosts, the binary). Each gets the rights a file can hold, so the ruleset
+/// is fully enforced rather than downgraded: `landlock.required` starts, the
+/// file is readable, and a file beside it that was not listed is not.
+#[test]
+fn landlock_is_fully_enforced_with_a_file_in_the_read_only_set() {
+    let rw = tempfile::tempdir().unwrap();
+    let etc = tempfile::tempdir().unwrap();
+    let file = etc.path().join("resolv.conf");
+    let sibling = etc.path().join("shadow");
+    std::fs::write(&file, b"nameserver 10.96.0.10\n").unwrap();
+    std::fs::write(&sibling, b"secret\n").unwrap();
+    let r = run(
+        &[
+            "landlock-file",
+            rw.path().to_str().unwrap(),
+            file.to_str().unwrap(),
+            sibling.to_str().unwrap(),
+        ],
+        rw.path(),
+    );
+    assert!(
+        r.status.success() && r.stdout.contains("FILE_READABLE"),
+        "a listed file under landlock.required: status={:?} stdout={:?}",
+        r.status,
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("SIBLING_DENIED") && !r.stdout.contains("SIBLING_LEAK"),
+        "the rule on the file reached beyond it: {:?}",
+        r.stdout
+    );
+}
+
 #[test]
 fn coredumps_disabled_rlimit_zero_and_not_dumpable() {
     let r = run(&["coredump-check"], &std::env::temp_dir());

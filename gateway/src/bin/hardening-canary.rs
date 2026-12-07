@@ -44,6 +44,32 @@ fn main() {
                 Err(_) => println!("LANDLOCK_CONFINED"),
             }
         }
+        // A regular file in the read-only set, as the chart lists /etc/resolv.conf,
+        // with `required` on: the ruleset has to be fully enforced to start at
+        // all, the listed file stays readable, and its unlisted sibling does not.
+        "landlock-file" => {
+            let file = std::env::args().nth(3).unwrap_or_default();
+            let sibling = std::env::args().nth(4).unwrap_or_default();
+            let cfg = HardeningConfig {
+                landlock: LandlockConfig {
+                    enabled: true,
+                    required: true,
+                    read_only_paths: vec![file.clone().into()],
+                    read_write_paths: vec![arg.clone().into()],
+                },
+                disable_coredumps: false,
+                ..Default::default()
+            };
+            hardening::apply(&cfg, false).unwrap_or_else(|e| fail(&format!("APPLY_FAIL: {e}")));
+            match std::fs::read(&file) {
+                Ok(_) => println!("FILE_READABLE"),
+                Err(e) => fail(&format!("FILE_DENIED: {e}")),
+            }
+            match std::fs::read(&sibling) {
+                Ok(_) => println!("SIBLING_LEAK"),
+                Err(_) => println!("SIBLING_DENIED"),
+            }
+        }
         "coredump-check" => {
             hardening::disable_coredumps(&HardeningConfig::default())
                 .unwrap_or_else(|e| fail(&format!("DISABLE_FAIL: {e}")));
