@@ -328,6 +328,9 @@ struct MockState {
     // otherwise latency alone discloses that fact.
     resolve_pin_calls: std::sync::atomic::AtomicUsize,
     resolve_breakglass_key_calls: std::sync::atomic::AtomicUsize,
+    // The sk_flags of every ResolveBreakglassKey request, in order. MockCp mints for
+    // any registered key regardless: the Gateway must refuse on its own.
+    breakglass_sk_flags: Mutex<Vec<Option<u32>>>,
     negotiate_calls: std::sync::atomic::AtomicUsize,
     pins: Mutex<HashMap<String, ResolvedRecord>>,
     otps: Mutex<HashMap<String, ResolvedRecord>>,
@@ -1100,6 +1103,7 @@ impl OuterLegAuth for MockSvc {
         let gid = require_gateway(&request, self)?;
         resolve_down(self)?;
         let r = request.into_inner();
+        self.breakglass_sk_flags.lock().unwrap().push(r.sk_flags);
         let resolution = {
             let keys = self.break_glass_keys.lock().unwrap();
             match keys.get(&r.sk_public_key_blob) {
@@ -1927,6 +1931,7 @@ impl MockCpBuilder {
             user_ca_pem,
             resolve_pin_calls: std::sync::atomic::AtomicUsize::new(0),
             resolve_breakglass_key_calls: std::sync::atomic::AtomicUsize::new(0),
+            breakglass_sk_flags: Mutex::new(Vec::new()),
             negotiate_calls: std::sync::atomic::AtomicUsize::new(0),
             pins: Mutex::new(HashMap::new()),
             otps: Mutex::new(HashMap::new()),
@@ -2592,6 +2597,11 @@ impl MockCp {
                 .resolve_breakglass_key_calls
                 .load(Ordering::SeqCst),
         )
+    }
+
+    /// The `sk_flags` each ResolveBreakglassKey request carried, in order.
+    pub fn breakglass_sk_flags_seen(&self) -> Vec<Option<u32>> {
+        self.state.breakglass_sk_flags.lock().unwrap().clone()
     }
 
     pub fn breakglass_token_count(&self) -> usize {

@@ -347,6 +347,7 @@ impl SshHandler {
         &self,
         public_key: &PublicKey,
         fingerprint: &str,
+        sk_assertion: Option<SkAssertion>,
     ) -> (
         Option<Result<BreakglassResolution, CpError>>,
         Result<ResolvedIdentity, CpError>,
@@ -356,14 +357,52 @@ impl SshHandler {
         let pin = self.deps.cpauth.resolve_pin(fingerprint, &source_ip);
         match public_key.to_bytes() {
             Ok(blob) => {
-                let bg = self
-                    .deps
-                    .cpauth
-                    .resolve_break_glass_key(blob, &source_ip, &node_id);
+                let bg = self.deps.cpauth.resolve_break_glass_key(
+                    blob,
+                    &source_ip,
+                    &node_id,
+                    sk_assertion.map(|a| a.flags),
+                );
                 let (bg, pin) = tokio::join!(bg, pin);
                 (Some(bg), pin)
             }
             Err(_) => (None, pin.await),
+        }
+    }
+
+    /// Tells the Control Plane about a break-glass-eligible key whose signature this
+    /// Gateway refused, so that it can audit and alert on a registered one: a key used
+    /// without its touch or PIN is what a stolen authenticator looks like. The refusal
+    /// stands whatever the answer.
+    async fn report_refused_break_glass(
+        &self,
+        public_key: &PublicKey,
+        sk_assertion: Option<SkAssertion>,
+    ) {
+        let Ok(blob) = public_key.to_bytes() else {
+            return;
+        };
+        let answer = self
+            .deps
+            .cpauth
+            .resolve_break_glass_key(
+                blob,
+                &self.source_ip(),
+                &self.break_glass_node_id(),
+                sk_assertion.map(|a| a.flags),
+            )
+            .await;
+        self.ignore_refused_break_glass(Some(answer));
+    }
+
+    /// A break-glass answer for a signature this Gateway refused is never used. A
+    /// Control Plane that minted a token anyway (one that predates the flags rule)
+    /// is worth a loud line, never a session.
+    fn ignore_refused_break_glass(&self, answer: Option<Result<BreakglassResolution, CpError>>) {
+        if let Some(Ok(res)) = answer {
+            if break_glass_resolved(&res) {
+                tracing::error!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "policy_denied", reason = "breakglass_token_for_refused_signature", "the Control Plane returned a break-glass token for a signature this Gateway refused; ignored");
+            }
         }
     }
 
@@ -1513,8 +1552,14 @@ impl Handler for SshHandler {
         if self.attempt_cap_exceeded() {
             return Ok(self.hard_reject());
         }
+        let break_glass_key = self.deps.config.break_glass.enabled
+            && is_break_glass_algorithm(public_key.algorithm());
         if !security_key_presence_ok(public_key.algorithm(), sk_assertion) {
             self.note_sk_presence_missing(public_key.algorithm(), sk_assertion);
+            if break_glass_key {
+                self.report_refused_break_glass(public_key, sk_assertion)
+                    .await;
+            }
             return Ok(self.reject_and_degrade());
         }
         // Break-glass FIDO2: an sk-ecdsa or sk-ed25519 security key is the PRIMARY
@@ -1524,11 +1569,12 @@ impl Handler for SshHandler {
         // also assert user PRESENCE (a touch, required of every security key above) and
         // user VERIFICATION (a PIN or biometric): without UV, a stolen authenticator alone
         // would open a break-glass session (FR-ACC-6, Q-8=a; the rule sshd applies for
-        // `verify-required`). A signature without UV is refused here, before the Control
-        // Plane is asked, so it mints no token and records no use; the key then goes on
-        // to the pin path like any other.
-        // That costs one round-trip instead of two, which tells the client only about
-        // the flags its own authenticator set, never whether the key is registered.
+        // `verify-required`). A signature without UV is refused here whatever the Control
+        // Plane answers, and the key goes on to the pin path like any other. The Control
+        // Plane is still asked, with the flags, so that it audits and alerts on a
+        // registered key used without its PIN; it mints no token for one. The calls are
+        // the ones a verified break-glass key costs, so neither their number nor their
+        // latency tells the client whether the key is registered.
         let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
         // Resolved eagerly alongside the break-glass lookup below so BOTH outcomes cost the
         // same number of CP round-trips. Resolving the pin only after a break-glass miss
@@ -1537,8 +1583,6 @@ impl Handler for SshHandler {
         // whether it is provisioned for break-glass -- without tripping the alert path that
         // makes break-glass probing visible. The OTP path already keeps this uniform.
         let mut pin = None;
-        let break_glass_key = self.deps.config.break_glass.enabled
-            && is_break_glass_algorithm(public_key.algorithm());
         if break_glass_key && !break_glass_assertion_accepted(sk_assertion) {
             tracing::warn!(
                 source_ip = %self.source_ip,
@@ -1549,10 +1593,15 @@ impl Handler for SshHandler {
                 reason = "breakglass_user_verification_missing",
                 "break-glass security key signed without both user presence and user verification; not a break-glass login - trying the pin path"
             );
+            let (bg, resolved_pin) = self
+                .resolve_break_glass_and_pin(public_key, &fingerprint, sk_assertion)
+                .await;
+            self.ignore_refused_break_glass(bg);
+            pin = Some(resolved_pin);
         } else if break_glass_key {
             self.conn.record_method("publickey-breakglass");
             let (bg, resolved_pin) = self
-                .resolve_break_glass_and_pin(public_key, &fingerprint)
+                .resolve_break_glass_and_pin(public_key, &fingerprint, sk_assertion)
                 .await;
             pin = Some(resolved_pin);
             if let Some(auth) = self.apply_break_glass(bg) {
