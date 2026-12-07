@@ -50,7 +50,7 @@ version and SHA-256 in the workflow, and the kind node image by digest.
 ## Running it locally
 
 It needs about 4 GB of free memory and `kind`, `kubectl`, `helm`, `docker`,
-`openssl`, `ssh`, `curl`, `python3` and a JDK (`java`, `keytool`).
+`openssl`, `ssh`, `curl`, `python3` and `java`.
 
 Build each image from the root of its own repo, then run the harness from this one:
 

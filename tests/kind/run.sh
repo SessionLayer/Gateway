@@ -162,7 +162,7 @@ pod_of() { k get pods -l "app.kubernetes.io/name=$1" -o jsonpath='{.items[0].met
 # ── preflight and cluster ─────────────────────────────────────────────────────
 preflight() {
   local tool
-  for tool in kind kubectl helm docker openssl ssh ssh-keygen curl python3 java keytool; do
+  for tool in kind kubectl helm docker openssl ssh ssh-keygen curl python3 java; do
     command -v "$tool" >/dev/null || die "missing required tool: $tool"
   done
   [[ -d "$CP_CHART" ]] || die "CP_CHART must point at the Control Plane chart (got '$CP_CHART')"
@@ -221,9 +221,6 @@ subjectAltName=DNS:seaweedfs.$NS.svc,DNS:seaweedfs.$NS.svc.cluster.local,DNS:sea
 EOF
   openssl x509 -req -in "$D/seaweedfs.csr" -CA "$D/worm-ca.pem" -CAkey "$D/worm-ca.key" \
     -CAcreateserial -days 2 -extfile "$D/seaweedfs.ext" -out "$D/seaweedfs.crt" 2>/dev/null
-  rm -f "$D/worm-truststore.p12"
-  keytool -importcert -noprompt -alias sessionlayer-kind-worm-ca -file "$D/worm-ca.pem" \
-    -keystore "$D/worm-truststore.p12" -storetype PKCS12 -storepass changeit >/dev/null
 
   PG_OWNER_PASSWORD="$(openssl rand -hex 16)"
   CP_RUNTIME_PASSWORD="$(openssl rand -hex 16)"
@@ -231,7 +228,7 @@ EOF
   WORM_SECRET_KEY="$(openssl rand -hex 20)"
   BOOTSTRAP_PASSWORD="$(openssl rand -hex 24)"
   bcrypt_bootstrap_password
-  ok "per-run CA, store certificate, truststore and credentials generated"
+  ok "per-run CA, store certificate and credentials generated"
 }
 
 # The escape hatch takes a bcrypt hash. It is computed with the Control Plane's own
@@ -289,10 +286,9 @@ print(json.dumps({"identities": [{"name": "sessionlayer",
   WORM_POD_IP="$(k get pod -l app.kubernetes.io/name=seaweedfs -o jsonpath='{.items[0].status.podIP}')"
   WORM_SVC_IP="$(k get svc seaweedfs -o jsonpath='{.spec.clusterIP}')"
   [[ -n "$WORM_POD_IP" && -n "$WORM_SVC_IP" ]] || die "could not read the WORM store's addresses"
-  # The trust both components are given: a ConfigMap for the Gateway's
-  # ssh.recorder.uploadCa, a PKCS12 truststore for the Control Plane's JVM.
+  # The one CA bundle both charts read: the Gateway's ssh.recorder.uploadCa and
+  # the Control Plane's recording.worm.tls.caBundle.
   k create configmap sl-worm-ca --from-file=ca.pem="$D/worm-ca.pem" >/dev/null
-  k create secret generic sl-worm-truststore --from-file=truststore.p12="$D/worm-truststore.p12" >/dev/null
   ok "SeaweedFS ready (https://seaweedfs.$NS.svc, pod $WORM_POD_IP)"
 }
 
