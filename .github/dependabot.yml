@@ -10,6 +10,12 @@ updates:
       - rust
     commit-message:
       prefix: deps
+    ignore:
+      # nix is the Gateway's syscall layer; its next breaking release (0.32)
+      # waits until after the 1.0.0 GA release, so nothing at that level moves
+      # during the release candidates. Remove after GA.
+      - dependency-name: "nix"
+        versions: [">= 0.32.0"]
     groups:
       # The opentelemetry crates and tracing-opentelemetry only work at matching
       # versions, so they move together in one pull request, majors included.
