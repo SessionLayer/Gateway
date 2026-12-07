@@ -3178,16 +3178,32 @@ sk_key_attempt() {
       '$NODE_LOGIN%$NODE_NAME@127.0.0.1' '$2' < /dev/null" 2>&1
 }
 
-# The Control Plane's break-glass alert counter (sessionlayer_security_alerts_total, kind
-# breakglass_authenticated), read from its Prometheus endpoint.
-breakglass_alerts() {
-  api_ok GET /actuator/prometheus | python3 -c '
-import sys
+# The Control Plane's security alert counter of kind $1 (sessionlayer_security_alerts_total),
+# read from its Prometheus endpoint.
+security_alerts() {
+  api_ok GET /actuator/prometheus | KIND="$1" python3 -c '
+import os, sys
 total = 0.0
 for line in sys.stdin:
-    if line.startswith("sessionlayer_security_alerts_total{") and "kind=\"breakglass_authenticated\"" in line:
+    if line.startswith("sessionlayer_security_alerts_total{") and "kind=\"%s\"" % os.environ["KIND"] in line:
         total += float(line.rsplit(" ", 1)[1])
 print(int(total))'
+}
+
+# The alert a break-glass authentication raises.
+breakglass_alerts() { security_alerts breakglass_authenticated; }
+
+# Denied breakglass.resolve audit events for the operator with detail.reason $1, signature
+# flags $2 and credential $3.
+breakglass_resolve_denials() {
+  api_ok GET "/v1/audit-events?action=breakglass.resolve&outcome=denied&subject=$BG_IDENTITY" \
+    | REASON="$1" FLAGS="$2" CRED="$3" python3 -c '
+import json, os, sys
+items = json.load(sys.stdin).get("items") or []
+print(sum(1 for e in items
+          if (e.get("detail") or {}).get("reason") == os.environ["REASON"]
+          and (e.get("detail") or {}).get("sk_flags") == os.environ["FLAGS"]
+          and (e.get("detail") or {}).get("credential_id") == os.environ["CRED"]))'
 }
 
 # breakglass.authenticated audit events for the operator with detail.method $1.
@@ -3285,6 +3301,7 @@ print(items[0].get("status", "") if items else "")')" && [[ "$status" == finaliz
 assert_break_glass() {
   log "break-glass: with the IdP down, FIDO2 keys and an offline code open reviewed, recorded, time-boxed sessions"
   local D="$WORKDIR/breakglass" deadline k rc out before after alerts auth pending lock_id issued code id reviewed
+  local cred touch_only_cred="" unverified denials
   mkdir -p "$D"
   mint_admin_token
 
@@ -3299,11 +3316,19 @@ assert_break_glass() {
   enrol_security_key ed25519-sk "$D/bg-ed25519-sk" -O verify-required
   enrol_security_key ecdsa-sk "$D/bg-touch-only"
   for k in bg-ecdsa-sk bg-ed25519-sk bg-touch-only; do
-    api_ok POST /v1/breakglass/credentials "$(json publicKey "$(awk '{print $2}' "$D/$k.pub")" \
-      identity "$BG_IDENTITY" allowedPrincipals "%$(json_list "$NODE_LOGIN")")" >/dev/null
+    cred="$(json_get "$(api_ok POST /v1/breakglass/credentials "$(json publicKey "$(awk '{print $2}' "$D/$k.pub")" \
+      identity "$BG_IDENTITY" allowedPrincipals "%$(json_list "$NODE_LOGIN")")")" id)"
+    [[ "$k" == bg-touch-only ]] && touch_only_cred="$cred"
   done
+  [[ -n "$touch_only_cred" ]] || die "registering the touch-only break-glass key returned no credential id"
 
+  # A registered break-glass key signing without user verification is what a stolen
+  # authenticator looks like. The Gateway refuses it and reports its flags; the Control
+  # Plane mints no token and records no activation, but audits the refusal against the
+  # credential and pages (breakglass_unverified, not breakglass_authenticated).
   alerts="$(breakglass_alerts)"; auth="$(breakglass_authentications fido2)"; pending="$(breakglass_activations pending)"
+  unverified="$(security_alerts breakglass_unverified)"
+  denials="$(breakglass_resolve_denials user_verification_missing 0x01 "$touch_only_cred")"
   before="$(gateway_log_plain | grep -c 'breakglass_user_verification_missing' || true)"
   rc=0; out="$(sk_key_attempt "$D/bg-touch-only" 'echo BG_TOUCH_ONLY_SHOULD_NOT_RUN')" || rc=$?
   [[ $rc -ne 0 ]] && ! grep -q BG_TOUCH_ONLY_SHOULD_NOT_RUN <<<"$out" \
@@ -3313,7 +3338,11 @@ assert_break_glass() {
     || die "the touch-only key was refused, but gateway.log does not show the missing user verification\n$(breakglass_diagnostics)"
   [[ "$(breakglass_alerts)" == "$alerts" && "$(breakglass_authentications fido2)" == "$auth" \
      && "$(breakglass_activations pending)" == "$pending" ]] \
-    || die "a refused touch-only key raised the alert, an authentication or an activation\n$(breakglass_diagnostics)"
+    || die "a refused touch-only key raised the authentication alert, minted a token or left an activation\n$(breakglass_diagnostics)"
+  [[ "$(breakglass_resolve_denials user_verification_missing 0x01 "$touch_only_cred")" -eq $((denials + 1)) ]] \
+    || die "the CP did not audit the touch-only key's refusal (breakglass.resolve denied, user_verification_missing, sk_flags 0x01, credential $touch_only_cred)\n$(breakglass_diagnostics)"
+  [[ "$(security_alerts breakglass_unverified)" -eq $((unverified + 1)) ]] \
+    || die "the touch-only key's refusal did not raise the breakglass_unverified alert exactly once ($unverified -> $(security_alerts breakglass_unverified))"
 
   assert_breakglass_key_session "$D/bg-ecdsa-sk" "ecdsa-sk"
   assert_breakglass_key_session "$D/bg-ed25519-sk" "ed25519-sk"
