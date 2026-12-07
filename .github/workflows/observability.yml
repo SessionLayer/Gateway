@@ -1,0 +1,89 @@
+name: observability
+
+# The shipped collector config and the alert rules, checked together: the pinned
+# collector has to start with the config, and every series the Gateway RED rules and
+# the Control Plane's SLO dashboard select has to be one it produces. Nightly too,
+# so a pinned image that disappears upstream fails here first.
+on:
+  pull_request:
+    paths:
+      - "deploy/observability/**"
+      - ".github/scripts/check-observability.sh"
+      - ".github/workflows/observability.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/observability/**"
+      - ".github/scripts/check-observability.sh"
+      - ".github/workflows/observability.yml"
+  schedule:
+    - cron: "40 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The nightly run gets its own group so it never cancels, or is cancelled by, a
+# push run on main.
+concurrency:
+  group: observability-${{ github.event_name == 'schedule' && 'nightly-' || '' }}${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  collector-and-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Gateway
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout the Control Plane's SLO dashboard
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SessionLayer/ControlPlane
+          path: ControlPlane
+          sparse-checkout: deploy/observability
+
+      - name: Start the collector, feed it, and check the rules against what it produced
+        env:
+          OBS_EVIDENCE_DIR: ${{ runner.temp }}/observability
+        run: .github/scripts/check-observability.sh ControlPlane/deploy/observability/grafana-slo-dashboard.json
+
+      - name: Upload the collector's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: observability-check
+          path: ${{ runner.temp }}/observability
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # A failed nightly run on main opens one tracking issue labelled
+  # nightly-failure, or comments on the one already open, so a red night is seen
+  # the next morning. 1.0 needs seven green nights in a row before rc.1 (EC-7).
+  nightly-failure:
+    needs: [collector-and-rules]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the nightly-failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh label create nightly-failure --color B60205 \
+            --description "A scheduled run on main failed" 2>/dev/null || true
+          printf -v body "The nightly \`%s\` run on \`main\` failed: %s" "$WORKFLOW" "$RUN_URL"
+          issue=$(gh issue list --label nightly-failure --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "Nightly CI is failing on main" --label nightly-failure \
+              --body "$body"$'\n\n'"Each later failed night is added here as a comment. Close this issue once main is green again."
+          fi

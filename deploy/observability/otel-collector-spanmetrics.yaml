@@ -1,5 +1,11 @@
 # Span names are carried verbatim as the `span_name` label value, so a selector that drops
 # the `gateway.` / `cp.` / `agent.` prefix matches nothing.
+#
+# Written for, and checked in CI against, the collector
+# otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+# (.github/workflows/observability.yml): CI starts it with this file, feeds it spans and
+# gauges, and requires every series prometheus-gateway-red-rules.yaml and the Control
+# Plane's SLO dashboard select to be one this file produces.
 
 receivers:
   otlp:
@@ -9,7 +15,16 @@ receivers:
 
 connectors:
   spanmetrics:
+    # No metric-name prefix. The connector's default namespace, `traces.span.metrics`,
+    # renames the series to traces_span_metrics_calls_total and
+    # traces_span_metrics_duration_milliseconds_*, which the alert rules and the dashboard
+    # do not select: the alerts would never fire.
+    namespace: ""
     histogram:
+      # Stated rather than defaulted: the connector's default unit is moving from ms to
+      # s, which would rename duration_milliseconds_* to duration_seconds_* under the
+      # rules' feet.
+      unit: ms
       explicit:
         # Buckets straddle the 250 ms session-establishment budget so the data-path
         # legs (host_verify, node.connect, bridge_setup) are queryable against it.
@@ -26,8 +41,11 @@ connectors:
 exporters:
   prometheus:
     endpoint: 0.0.0.0:9464
-    resource_to_telemetry_conversion:
-      enabled: true
+    # Every resource attribute as a label, so the pushed gauges carry service_name like
+    # the span metrics do. This replaces resource_to_telemetry_conversion, which this
+    # collector version refuses unless a feature gate is turned back off.
+    resource_constant_labels:
+      included: ["*"]
 
   # The trace store. Substitute your own endpoint - Tempo, Jaeger and any other
   # OTLP-native backend take this unchanged. It exists because `spanmetrics` is a
