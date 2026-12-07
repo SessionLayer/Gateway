@@ -169,6 +169,27 @@ impl Outcome {
     pub fn authenticated(&self) -> bool {
         self.authenticity == Authenticity::Anchored
     }
+
+    /// What a reader may present of an INCOMPLETE object (spec 10.5), for a forensic
+    /// view: the plaintext of the DATA frames that authenticated, in order, up to and
+    /// including the last LF. A record cut short at the end is left out, and bytes after
+    /// the last whole frame are never decrypted. `None` for every other outcome,
+    /// including an INCOMPLETE object that contradicts the Control Plane record. The
+    /// caller labels it INCOMPLETE and, unless [`Outcome::authenticated`], not
+    /// authenticated.
+    pub fn incomplete_prefix(&self) -> Option<&[u8]> {
+        if !matches!(self.structure, Structure::Incomplete(_))
+            || matches!(self.authenticity, Authenticity::Mismatch(_))
+        {
+            return None;
+        }
+        let end = self
+            .payload
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        Some(&self.payload[..end])
+    }
 }
 
 struct Frames {

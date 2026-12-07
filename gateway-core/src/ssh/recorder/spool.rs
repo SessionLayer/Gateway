@@ -1413,6 +1413,60 @@ mod tests {
         );
     }
 
+    /// The forensic view of a quarantined spool file (spec 10.5): the records that were
+    /// whole when the Gateway died, from frames that verify. The record the crash cut,
+    /// and the start of a frame that was being written, never reach it.
+    #[test]
+    fn a_quarantined_spool_shows_only_its_whole_verified_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let writers = SpoolWriters::start(1).unwrap();
+        let key = p256::SecretKey::generate();
+        let (file, path) =
+            create_spool_file(Some(dir.path().to_path_buf()), "r-forensic", "s").unwrap();
+        let sink = SpoolSink::new(file, path, 64 * 1024, writers.clone());
+        let mut w = Writer::open(
+            &key.public_key(),
+            "r-forensic",
+            Params {
+                frame_pt_max: 4096,
+                budget: 1 << 30,
+            },
+            &HedgeSecret::from_bytes([1; 32]),
+            Randomness::Os,
+            0,
+            sink,
+            super::super::writer::Unlimited,
+            false,
+        )
+        .unwrap();
+        let whole = b"{\"version\":2}\n[0.1,\"o\",\"captured\"]\n".to_vec();
+        w.push(&whole);
+        w.push(b"[0.2,\"o\",\"cut by the cra");
+        w.timer_flush();
+        w.sink_mut().settle();
+        std::mem::forget(w);
+
+        let q = quarantine(dir.path());
+        assert_eq!(q.len(), 1);
+        // The crash also cut the next frame's header short.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&q[0].path)
+            .unwrap()
+            .write_all(&[0x00, 0x00, 0x01])
+            .unwrap();
+        let object = std::fs::read(&q[0].path).unwrap();
+        let mut ring = Keyring::new();
+        ring.insert(key);
+        let out = reader::read(&object, &ring, None);
+        assert_eq!(
+            out.structure,
+            Structure::Incomplete(reader::IncompleteReason::PartialFrame)
+        );
+        assert!(!out.authenticated());
+        assert_eq!(out.incomplete_prefix(), Some(&whole[..]));
+    }
+
     /// Recording bytes live in the capped spool, not in memory: many recordings of one
     /// identity, each pushing megabytes and pacing on its own queue as the data path
     /// does, hold a small, bounded amount of memory each.

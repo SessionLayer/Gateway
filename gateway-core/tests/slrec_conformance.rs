@@ -10,11 +10,12 @@
 
 mod slrec2_common;
 
+use gateway_core::ssh::recorder::reader;
 use gateway_core::ssh::recorder::slrec2::{self, aad, nonce};
 use gateway_core::ssh::recorder::{hedge, hpke};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use slrec2_common::{hex, parse_keys, read_vector, replay, unb64, unhex};
+use slrec2_common::{cp_record, hex, keyring, parse_keys, read_vector, replay, unb64, unhex};
 
 const DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -93,6 +94,61 @@ fn every_vector_reads_as_expected() {
         n += 1;
     }
     assert_eq!(n, 102);
+}
+
+/// The forensic view (spec 10.5): an INCOMPLETE object that does not contradict its
+/// record yields the plaintext of its verified frames up to the last complete record;
+/// no other outcome yields anything.
+#[test]
+fn only_an_incomplete_object_yields_a_prefix_of_whole_verified_records() {
+    let m = manifest();
+    let keys = parse_keys(&m);
+    let mut shown = Vec::new();
+    for v in vectors(&m).filter(|v| kind(v) == "object") {
+        let name = v["name"].as_str().unwrap();
+        let names: Vec<String> = v["reader_keys"]
+            .as_array()
+            .map(|a| a.iter().map(|n| n.as_str().unwrap().to_owned()).collect())
+            .unwrap_or_default();
+        let record = cp_record(&v["cp_record"]);
+        let out = reader::read(&object_of(v), &keyring(&keys, &names), record.as_ref());
+        let e = &v["expected"];
+        if e["structure"] != "incomplete" || e["authenticity"] == "mismatch" {
+            assert!(
+                out.incomplete_prefix().is_none(),
+                "{name}: a prefix for {e}"
+            );
+            continue;
+        }
+        let prefix = out
+            .incomplete_prefix()
+            .unwrap_or_else(|| panic!("{name}: no prefix"));
+        assert_eq!(
+            hex(&Sha256::digest(&out.payload[..])),
+            e["payload_sha256_hex"].as_str().unwrap(),
+            "{name}: the verified frames are the vector's payload"
+        );
+        assert!(out.payload.starts_with(prefix), "{name}");
+        assert!(
+            prefix.is_empty() || prefix.ends_with(b"\n"),
+            "{name}: whole records"
+        );
+        assert!(
+            !out.payload[prefix.len()..].contains(&b'\n'),
+            "{name}: up to the last complete record"
+        );
+        shown.push(name);
+    }
+    assert_eq!(
+        shown,
+        [
+            "missing-final",
+            "cut-in-final",
+            "cut-in-data",
+            "header-only",
+            "incomplete-forged"
+        ]
+    );
 }
 
 #[test]

@@ -233,9 +233,11 @@ node), the next start moves its spool file to `recording-spool/quarantine/`
 instead of deleting it. Each one raises the `recording_spool_quarantined`
 alert, a log line naming its recording and session IDs, and the
 `sessionlayer.gateway.recording_spool_quarantined` counter. The file is an
-INCOMPLETE recording that the customer key reads (`decrypt_recording`); the
-Control Plane marks its row failed. **Nothing clears the quarantine on its
-own: recover each file, then delete it.** Quarantined bytes do not count
+INCOMPLETE recording, and the Control Plane's reaper marks its row failed.
+`decrypt_slrec.py --forensic` (the Documentation repository's quickstart tools)
+writes what the customer key can verify of it: the records whole at the crash,
+labelled INCOMPLETE and NOT AUTHENTICATED, with exit status 9. **Nothing clears
+the quarantine on its own: recover each file, then delete it.** Quarantined bytes do not count
 against the caps, but while they exceed `ssh.recorder.spool_quarantine_bytes`
 (by default the same as `spool_capacity_bytes`, and never less), no recorded
 session is admitted and each refusal raises `recording_spool_exhausted`. The

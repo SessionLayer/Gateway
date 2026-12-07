@@ -5,7 +5,7 @@
 //! Plane's record of it.
 //!
 //! Usage: decrypt_recording [--record <record.json>] [--allow-unanchored] [--payload]
-//!                          <customer_key.pkcs8.der> <object>
+//!                          [--forensic] <customer_key.pkcs8.der> <object>
 //!
 //! `record.json` is the Control Plane's `RecordingResource` (or the export file of spec
 //! 13.3), handed over by the operator: `id`, `status`, `sizeBytes`, `contentDigest`,
@@ -14,8 +14,16 @@
 //! Output: `KEY=value` lines (`STRUCTURE`, `ERROR`, `INCOMPLETE_REASON`,
 //! `AUTHENTICITY`, `MISMATCH`, `AUTHENTICATED`, `RECORD_SOURCE`, `KID`, `CHAIN_HEAD`),
 //! then, with `--payload`, a line `PAYLOAD:` and the decrypted payload as raw bytes
-//! (terminal control sequences included, spec 15.6). The exit status follows spec
-//! 10.6: 0 only for COMPLETE and authenticated, unless `--allow-unanchored`.
+//! (terminal control sequences included, spec 15.6). The payload is written only for a
+//! COMPLETE or TRUNCATED object that does not contradict the record (spec 10.5).
+//!
+//! `--forensic` implies `--payload`, and for an INCOMPLETE object (a spool file the
+//! Gateway kept in quarantine after a crash, say) writes `FORENSIC=` lines and then,
+//! after `PAYLOAD:`, the plaintext of the frames that verified, in order, up to the last
+//! complete record (`Outcome::incomplete_prefix`). It exits 9 for that, never 0.
+//!
+//! The exit status follows spec 10.6: 0 only for COMPLETE and authenticated, unless
+//! `--allow-unanchored`; 9 for an INCOMPLETE prefix written under `--forensic`.
 
 use std::io::Write;
 
@@ -25,7 +33,10 @@ use gateway_core::ssh::recorder::reader::{
 use gateway_core::ssh::recorder::slrec2;
 use p256::pkcs8::DecodePrivateKey;
 
-const USAGE: &str = "usage: decrypt_recording [--record <record.json>] [--allow-unanchored] [--payload] <customer_key.pkcs8.der> <object>";
+const USAGE: &str = "usage: decrypt_recording [--record <record.json>] [--allow-unanchored] [--payload] [--forensic] <customer_key.pkcs8.der> <object>";
+
+/// The exit status for an INCOMPLETE object whose verified prefix `--forensic` wrote.
+const EXIT_FORENSIC: i32 = 9;
 
 fn record_from(path: &str) -> anyhow::Result<CpRecord> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -48,6 +59,7 @@ fn main() -> anyhow::Result<()> {
     let mut record_path = None;
     let mut allow_unanchored = false;
     let mut payload = false;
+    let mut forensic = false;
     let mut positional = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -55,6 +67,10 @@ fn main() -> anyhow::Result<()> {
             "--record" => record_path = Some(args.next().ok_or_else(|| anyhow::anyhow!(USAGE))?),
             "--allow-unanchored" => allow_unanchored = true,
             "--payload" => payload = true,
+            "--forensic" => {
+                forensic = true;
+                payload = true;
+            }
             _ => positional.push(a),
         }
     }
@@ -117,9 +133,37 @@ fn main() -> anyhow::Result<()> {
         writeln!(w, "KID={}", slrec2::hex_lower(&kid))?;
     }
     writeln!(w, "CHAIN_HEAD={}", slrec2::format_sha256(&out.chain_head))?;
-    if payload {
+    let presentable = matches!(out.structure, Structure::Complete | Structure::Truncated)
+        && !matches!(out.authenticity, Authenticity::Mismatch(_));
+    let prefix = if forensic {
+        out.incomplete_prefix()
+    } else {
+        None
+    };
+    if let (Some(prefix), Structure::Incomplete(reason)) = (prefix, out.structure) {
+        writeln!(
+            w,
+            "FORENSIC=INCOMPLETE ({}): the frames that verified, up to the last complete record; not a complete recording{}",
+            reason.as_str(),
+            if out.authenticated() {
+                ""
+            } else {
+                ", NOT AUTHENTICATED"
+            }
+        )?;
+        writeln!(
+            w,
+            "FORENSIC_BYTES={} of {}",
+            prefix.len(),
+            out.payload.len()
+        )?;
+        writeln!(w, "PAYLOAD:")?;
+        w.write_all(prefix)?;
+    } else if payload && presentable {
         writeln!(w, "PAYLOAD:")?;
         w.write_all(&out.payload)?;
+    } else if payload {
+        eprintln!("the payload is not written: the object is not a COMPLETE or TRUNCATED recording that matches the record");
     }
     w.flush()?;
 
@@ -148,6 +192,7 @@ fn main() -> anyhow::Result<()> {
             _,
         ) => 7,
         (Structure::Invalid { .. }, _) => 1,
+        (Structure::Incomplete(_), _) if prefix.is_some() => EXIT_FORENSIC,
         (Structure::Incomplete(_), _) => 4,
         (Structure::Truncated, _) if not_authenticated => 8,
         (Structure::Truncated, _) => 3,
