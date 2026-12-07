@@ -33,6 +33,11 @@ jobs:
       - name: Contracts drift check
         run: ./scripts/vendor-contracts.sh --check
 
+      # Every image a test, compose file, Dockerfile or workflow pulls is pinned by
+      # digest, so a moved, re-pushed or deleted tag cannot change what CI runs.
+      - name: Image references are pinned by digest
+        run: ./scripts/check-image-pins.sh
+
       # Toolchain pinned to match rust-toolchain.toml (1.97.1). dtolnay's action
       # requires an explicit `toolchain` input (it does not read the toml), so
       # keep this in sync with rust-toolchain.toml.

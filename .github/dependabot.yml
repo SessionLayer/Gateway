@@ -30,7 +30,10 @@ updates:
           - patch
 
   - package-ecosystem: docker
-    directory: "/deploy"
+    directories:
+      - "/deploy"
+      - "/tests/fixtures/sshd"
+      - "/tests/fixtures/ssh-client"
     schedule:
       interval: weekly
     labels:
