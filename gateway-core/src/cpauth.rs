@@ -289,6 +289,9 @@ impl CpAuthClient {
         sk_public_key_blob: Vec<u8>,
         source_ip: &str,
         node_id: &str,
+        // The FIDO flags of the verified signature; the Control Plane mints a token
+        // only when they assert user presence and user verification.
+        sk_flags: Option<u8>,
     ) -> Result<BreakglassResolution, CpError> {
         let source_ip = source_ip.to_string();
         let node_id = node_id.to_string();
@@ -298,6 +301,7 @@ impl CpAuthClient {
                     sk_public_key_blob,
                     source_ip,
                     node_id,
+                    sk_flags: sk_flags.map(u32::from),
                 };
                 async move {
                     OuterLegAuthClient::new(ch)

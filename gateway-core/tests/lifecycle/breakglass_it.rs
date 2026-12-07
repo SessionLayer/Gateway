@@ -182,19 +182,28 @@ async fn sk_ecdsa_non_breakglass_key_falls_through_to_pin() {
 }
 
 /// FR-ACC-6 / Q-8=a: a registered break-glass key whose verified signature does not
-/// assert both user presence and user verification is no break-glass login. It is
-/// refused before the Control Plane is asked, so no token is minted and no use is
-/// recorded, and it degrades like any unpinned key.
+/// assert both user presence and user verification is no break-glass login, even when
+/// the Control Plane answers with a token (MockCp mints for any registered key, as a
+/// Control Plane older than the flags rule would). The Control Plane is still asked,
+/// once, with the signature's flags, so it can audit and alert on a registered key
+/// used without its PIN or touch.
 #[tokio::test]
-async fn break_glass_without_user_presence_and_verification_is_refused_before_the_cp() {
-    for (case, sk_assertion) in [
+async fn break_glass_without_user_presence_and_verification_is_refused_and_reported() {
+    for (case, sk_assertion, pin_calls) in [
+        // UP alone: the pin path still runs, alongside the report.
         (
             "touch without PIN (the sk-dummy default)",
             assertion(SkAssertion::USER_PRESENT),
+            1,
         ),
-        ("PIN without touch", assertion(SkAssertion::USER_VERIFIED)),
-        ("no flags", assertion(0)),
-        ("not a security-key signature", None),
+        // No UP: refused like any security key without a touch; no pin lookup.
+        (
+            "PIN without touch",
+            assertion(SkAssertion::USER_VERIFIED),
+            0,
+        ),
+        ("no flags", assertion(0), 0),
+        ("not a security-key signature", None, 0),
     ] {
         let cp = MockCp::start().await;
         let config = Arc::new(SshServerConfig {
@@ -214,12 +223,56 @@ async fn break_glass_without_user_presence_and_verification_is_refused_before_th
             .expect("auth_publickey");
         assert!(matches!(auth, Auth::Reject { .. }), "{case}: refused");
         assert_eq!(
-            cp.auth_rpc_counts().1,
-            0,
-            "{case}: the CP is never asked to resolve the key"
+            cp.auth_rpc_counts(),
+            (pin_calls, 1),
+            "{case}: one break-glass report to the CP"
         );
-        assert_eq!(cp.breakglass_token_count(), 0, "{case}: no token");
+        assert_eq!(
+            cp.breakglass_sk_flags_seen(),
+            vec![sk_assertion.map(|a| u32::from(a.flags))],
+            "{case}: the report carries the signature's flags"
+        );
+        assert_eq!(
+            cp.breakglass_activation_count(),
+            0,
+            "{case}: nothing activated"
+        );
     }
+}
+
+/// The report for a key without user verification costs what a verified break-glass
+/// attempt costs, whether or not the key is registered.
+#[tokio::test]
+async fn an_unverified_break_glass_report_costs_the_same_whether_or_not_registered() {
+    async fn rpcs_for(registered: bool) -> (usize, usize) {
+        let cp = MockCp::start().await;
+        let config = Arc::new(SshServerConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            login_grace_secs: 30,
+            ..Default::default()
+        });
+        let deps = crate::support::outer_leg_deps(&cp, config).await;
+        let sk = make_sk_ecdsa_pubkey();
+        if registered {
+            cp.register_break_glass_key(sk.to_bytes().unwrap(), "breakglass-admin", &["deploy"]);
+        }
+        let conn = Arc::new(ConnState::default());
+        let mut handler = SshHandler::new(deps, "10.9.9.16".parse().unwrap(), conn);
+        let _ = handler
+            .auth_publickey_with_sk_assertion(
+                "deploy%node-bg",
+                &sk,
+                assertion(SkAssertion::USER_PRESENT),
+            )
+            .await;
+        cp.auth_rpc_counts()
+    }
+    assert_eq!(rpcs_for(true).await, rpcs_for(false).await);
+    assert_eq!(
+        rpcs_for(false).await,
+        (1, 1),
+        "the same two calls a verified attempt makes"
+    );
 }
 
 #[tokio::test]
@@ -245,6 +298,11 @@ async fn sk_ed25519_publickey_resolves_to_break_glass() {
         "a registered break-glass sk-ed25519 key with UP and UV must authenticate"
     );
     assert_eq!(cp.breakglass_token_count(), 1);
+    assert_eq!(
+        cp.breakglass_sk_flags_seen(),
+        vec![Some(u32::from(UP_UV))],
+        "the Control Plane is told the flags it mints on"
+    );
 }
 
 /// The user-verification rule is break-glass's. A security key pinned for an ordinary
@@ -305,7 +363,11 @@ async fn a_pinned_security_key_without_user_presence_is_refused() {
             .await
             .expect("auth_publickey");
         assert!(matches!(auth, Auth::Reject { .. }), "{case}: refused");
-        assert_eq!(cp.auth_rpc_counts(), (0, 0), "{case}: no CP call");
+        assert_eq!(
+            cp.auth_rpc_counts(),
+            (0, 1),
+            "{case}: the pin is never resolved; one break-glass report"
+        );
     }
 }
 
@@ -899,14 +961,18 @@ async fn sk_break_glass_requires_user_presence_and_verification_e2e() -> anyhow:
     let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config(recorder))).await;
     let client = client_container().await;
 
-    for (case, options) in [
-        ("touch_only", &[][..]),
-        ("no_touch", &["no-touch-required", "verify-required"][..]),
+    for (case, options, flags) in [
+        ("touch_only", &[][..], 0x01u32),
+        (
+            "no_touch",
+            &["no-touch-required", "verify-required"][..],
+            0x04,
+        ),
     ] {
         let path = format!("/root/{case}");
         let key = enroll_sk(&client, "ecdsa-sk", options, &path).await?;
         cp.register_break_glass_key(key.to_bytes()?, "breakglass-admin", &["deploy"]);
-        let resolves_before = cp.auth_rpc_counts().1;
+        let reports_before = cp.breakglass_sk_flags_seen().len();
 
         let (code, stdout, _stderr) = ssh_exec(
             &client,
@@ -920,10 +986,14 @@ async fn sk_break_glass_requires_user_presence_and_verification_e2e() -> anyhow:
             "{case}: a break-glass key without UP and UV is refused"
         );
         assert!(!stdout.contains("SHOULD_NOT_RUN"), "{case}: no session");
-        assert_eq!(
-            cp.auth_rpc_counts().1,
-            resolves_before,
-            "{case}: refused at the Gateway, so the CP is never asked to resolve the key"
+        // Refused at the Gateway even though MockCp would mint for a registered key;
+        // the Control Plane is told, with the flags sk-dummy signed with, so that it
+        // can audit and alert. The client may offer the key more than once.
+        let reports = cp.breakglass_sk_flags_seen();
+        assert!(reports.len() > reports_before, "{case}: the CP is told");
+        assert!(
+            reports[reports_before..].iter().all(|f| *f == Some(flags)),
+            "{case}: every report carries flags {flags:#04x}: {reports:?}"
         );
         assert_eq!(cp.breakglass_activation_count(), 0, "{case}: no activation");
     }
