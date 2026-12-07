@@ -173,8 +173,8 @@ message AuthorizeRequest {
   // (single-use; a replay finds nothing). The token must be unexpired, unused
   // and bound to the AUTHENTICATED calling Gateway, to this request's identity
   // and to its source_ip; otherwise it is ignored. On ALLOW with a valid token
-  // the CP creates the pin, or reissues the existing pin for the same {identity,
-  // fingerprint}:
+  // the CP reissues the identity's unrevoked auto pin for this fingerprint, or
+  // creates a new pin if there is none:
   //   - source: the request's source_ip as a /32 (IPv4) or /64 (IPv6) prefix;
   //   - expiry: the earlier of this decision's grant_expiry and the CP's pin
   //     lifetime cap;
@@ -183,8 +183,13 @@ message AuthorizeRequest {
   // Nothing in this request chooses the pin's identity, principals, source or
   // lifetime. On DENY no pin is created. A missing, invalid or mismatched token,
   // or a malformed fingerprint, creates no pin and never changes the decision.
+  // Neither does a key that has an unrevoked admin pin for this identity (the
+  // admin pin is left as it is), a live pin for another identity, or a
+  // registration as a break-glass credential.
   // Pins are revoked like any other pin, by an admin individually or for a
   // whole identity, and a Lock denies a pinned key like any other credential.
+  // A revoked pin is never reinstated: it stays revoked, as history, and a
+  // later login with the same key creates a new pin with a new id.
   string pin_public_key_fingerprint = 11;
   string pin_token = 12;
 }

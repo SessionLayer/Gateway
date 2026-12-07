@@ -70,16 +70,22 @@ service OuterLegAuth {
   // its break-glass identity + scoped principals, INDEPENDENT of the primary OIDC
   // IdP. The key is public, so before calling this the Gateway has verified the
   // client's FIDO signature (POSSESSION of the authenticator, whose private key
-  // never leaves it) AND that the signature's flags assert both user presence
-  // (0x01) and user verification (0x04) (OpenSSH PROTOCOL.u2f; the flags are
-  // covered by the signature). A signature without both is refused at the Gateway
-  // and never reaches this RPC, so a break-glass key must be generated with
-  // `-O verify-required` and without `-O no-touch-required`. The CP only maps the
-  // key to its registered break-glass credential.
-  // On success it mints a single-use `breakglass_token` (in BreakglassResolution)
-  // that authorises exactly one break-glass Authorize. A key that is unknown,
-  // revoked, expired, or out-of-source resolves to `resolved = false` with no token
-  // (generic). This is the primary break-glass auth path.
+  // never leaves it) and reports the signature's flags in `sk_flags`. The CP mints
+  // a single-use `breakglass_token` (in BreakglassResolution), which authorises
+  // exactly one break-glass Authorize, ONLY when the key is a registered, usable
+  // break-glass credential AND `sk_flags` asserts both user presence (0x01) and
+  // user verification (0x04) (OpenSSH PROTOCOL.u2f; the flags are covered by the
+  // signature). So a break-glass key must be generated with `-O verify-required`
+  // and without `-O no-touch-required`.
+  // A registered key presented without both is refused and, because it means the
+  // authenticator signed without its touch or PIN - what a stolen key looks like -
+  // audited and alerted on (`breakglass.resolve`, outcome `denied`, reason
+  // `user_verification_missing` or `user_presence_missing`). The Gateway therefore
+  // still calls this RPC for a break-glass key whose flags it refuses, and refuses
+  // the login itself whatever the answer. A key that is unknown, revoked, expired,
+  // or out-of-source resolves to `resolved = false` with no token (generic): the
+  // answer, and what it costs the caller, never disclose whether a key is
+  // registered. This is the primary break-glass auth path.
   rpc ResolveBreakglassKey(ResolveBreakglassKeyRequest) returns (ResolveBreakglassKeyResponse);
 
   // ResolveBreakglassCode validates a pre-issued single-use break-glass OFFLINE CODE
@@ -249,6 +255,12 @@ message ResolveBreakglassKeyRequest {
   // credential (a credential may be node-scoped) and binds the minted token. An empty
   // value is tolerated for a fleet-scoped break-glass credential.
   string node_id = 3;
+
+  // The FIDO flags byte of the client's verified signature over this key (OpenSSH
+  // PROTOCOL.u2f): 0x01 user presence, 0x04 user verification; other bits are
+  // ignored. Absent - a Gateway that does not report it - counts as neither set,
+  // so the CP mints no token.
+  optional uint32 sk_flags = 4;
 }
 
 message ResolveBreakglassKeyResponse {
