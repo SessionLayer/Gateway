@@ -48,12 +48,34 @@ message SignContext {
 // CA so a stock OpenSSH client that installed one `@cert-authority` line accepts
 // the Gateway as the target node with NO TOFU.
 //
-// AUTHORIZATION. Unlike SessionSigning this RPC is NOT session-bound (a host cert
-// is presented before the inner hop authenticates, so there is no session token
-// yet). It is authorized purely by the caller's Gateway mTLS identity, which the
-// interceptor resolves to an ACTIVE, UNLOCKED gateway_identity (a locked/revoked
-// Gateway is refused - the lock is the revocation). The host CA is the
-// operator-consented MITM trust anchor; the CP TTL-bounds and audits issuance.
+// AUTHORIZATION. A host certificate is presented before the inner hop
+// authenticates, so there is no session yet. Each certificate is signed
+// against a ProxyJump hop decision instead (Authorization.Authorize with
+// purpose AUTHORIZE_PURPOSE_PROXY_JUMP_HOP; see AuthorizePurpose). The CP
+// signs only when all of these hold:
+//   - the caller's Gateway mTLS identity is ACTIVE and UNLOCKED, and presents
+//     its pinned certificate (a locked or revoked Gateway is refused: the lock
+//     is the revocation);
+//   - hop_decision_id names an ALLOW hop decision that this same
+//     authenticated Gateway obtained, and node_id is that decision's node;
+//   - the decision is inside its signing window, a few seconds from the
+//     decision (DecisionContext.grant_expiry_epoch_seconds of the hop), and
+//     unused. The first request that names it consumes it, whether or not a
+//     certificate is then issued, so a replay is refused;
+//   - the node is still registered and active.
+// Otherwise the answer is PERMISSION_DENIED, with the reason only in the audit
+// log (`gateway.host_cert.sign`). A request missing hop_decision_id or
+// node_id, either not a UUID, or with a non-empty host_principals, is
+// INVALID_ARGUMENT, and no decision is consumed.
+//
+// PRINCIPALS. The CP chooses them; nothing in the request can. A certificate
+// certifies the node's registered name, and <registered name>.<suffix> for
+// each DNS suffix the CP is configured with
+// (`sessionlayer.proxy-jump.host-cert-dns-suffixes`, none by default). A
+// client that dials the node by any other name refuses the certificate, so
+// this Gateway key is never accepted as a node the hop was not allowed to
+// reach. The host CA is the operator-consented MITM trust anchor; the CP
+// TTL-bounds and audits issuance.
 //
 // KEY CUSTODY. The Gateway generates the outer host keypair locally and
 // sends ONLY the public key; the CP returns a certificate only.
@@ -67,12 +89,18 @@ message SignGatewayHostCertificateRequest {
   // private key never leaves the Gateway.
   bytes host_public_key = 1;
 
-  // The host principal(s) to certify - the exact hostname(s) the client dials on
-  // the ProxyJump inner hop (the `direct-tcpip` host_to_connect, e.g. "web-01" or
-  // the wildcard-DNS "web-01.ssh.corp"). OpenSSH verifies the presented cert's
-  // principals against the hostname it connected to. Non-empty; each is
-  // length/charset-bounded by the CP.
-  repeated string host_principals = 2;
+  // Deprecated, and must be empty: the CP chooses the principals (see
+  // HostCertSigning). A request that sets it is refused with INVALID_ARGUMENT.
+  // Kept so the field number is never reused.
+  repeated string host_principals = 2 [deprecated = true];
+
+  // The hop_decision_id of the ALLOW ProxyJump hop decision this certificate is
+  // for (UUID), from that decision's signed context. Required.
+  string hop_decision_id = 3;
+
+  // The node_id of that decision's signed context (UUID). Required; a request
+  // whose node_id is not the decision's node is refused.
+  string node_id = 4;
 }
 
 message SignGatewayHostCertificateResponse {
@@ -83,7 +111,8 @@ message SignGatewayHostCertificateResponse {
   bytes certificate_blob = 2;
 
   // Certificate validity as Unix epoch seconds (UTC). valid_after is backdated for
-  // skew; the Gateway re-fetches before valid_before to rotate.
+  // skew. A certificate is for the one hop it was signed against; its validity
+  // is the CP's host-certificate lifetime, not the hop's signing window.
   int64 valid_after_epoch_seconds = 3;
   int64 valid_before_epoch_seconds = 4;
 }
