@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::support::MockCp;
 use gateway_core::config::{InnerLegServerConfig, SshServerConfig};
-use gateway_core::pb::Capability;
+use gateway_core::pb::{AuthorizePurpose, Capability};
 use gateway_core::ssh;
 use getrandom::SysRng;
 use rand_core::UnwrapErr;
@@ -574,6 +574,11 @@ fn cert_authority_line(cp: &MockCp) -> String {
 /// and verified STRICTLY against `known_hosts` (the `@cert-authority` line). This
 /// separation is what proves the *node* is cert-verified with no TOFU.
 fn proxyjump_ssh_config(gw_port: u16, known_hosts: &str) -> String {
+    proxyjump_ssh_config_for(gw_port, "web-01", known_hosts)
+}
+
+/// [`proxyjump_ssh_config`] for a client that dials `target` through the jump.
+fn proxyjump_ssh_config_for(gw_port: u16, target: &str, known_hosts: &str) -> String {
     format!(
         "Host jump\n\
          \tHostName 127.0.0.1\n\
@@ -586,7 +591,7 @@ fn proxyjump_ssh_config(gw_port: u16, known_hosts: &str) -> String {
          \tUserKnownHostsFile /dev/null\n\
          \tBatchMode yes\n\
          \n\
-         Host web-01\n\
+         Host {target}\n\
          \tProxyJump jump\n\
          \tUser deploy\n\
          \tIdentityFile /root/pin_key\n\
@@ -653,6 +658,190 @@ async fn proxyjump_host_cert_mitm_runs_on_node() -> anyhow::Result<()> {
         req.node_name, ADDR_NODE,
         "the direct-tcpip node name is authorized"
     );
+    assert_eq!(
+        req.purpose,
+        AuthorizePurpose::Session as i32,
+        "the inner hop's own Authorize decides the session"
+    );
+
+    // The hop was authorized first, for the node alone, and the certificate was signed
+    // against that decision: the Gateway named no principal.
+    let hops = cp.hop_authorize_requests();
+    assert_eq!(hops.len(), 1, "one hop decision before the certificate");
+    assert_eq!(hops[0].node_name, ADDR_NODE);
+    assert!(
+        hops[0].requested_principal.is_empty() && hops[0].pin_token.is_empty(),
+        "a hop names no login and carries nothing to consume"
+    );
+    let signs = cp.host_cert_requests();
+    assert_eq!(signs.len(), 1, "one host certificate, signed once");
+    // The deprecated field is read only to prove the Gateway leaves it empty.
+    #[allow(deprecated)]
+    let principals_sent = signs[0].host_principals.clone();
+    assert!(
+        principals_sent.is_empty(),
+        "the Gateway chooses no principal; the CP certifies the registered name"
+    );
+    assert!(!signs[0].hop_decision_id.is_empty());
+    assert_eq!(
+        signs[0].node_id, ADDR_NODE,
+        "bound to the allowed hop's node"
+    );
+
+    // A second jump is authorized again, and is served from the certificate cache.
+    let (code, stdout, stderr) = ssh_exec(
+        &client,
+        vec![
+            "ssh".into(),
+            "-F".into(),
+            "/root/ssh_config".into(),
+            "web-01".into(),
+            "echo PROXYJUMP_AGAIN".into(),
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(0), "the second jump runs; stderr={stderr}");
+    assert!(stdout.contains("PROXYJUMP_AGAIN"), "stdout={stdout:?}");
+    assert_eq!(
+        cp.hop_authorize_requests().len(),
+        2,
+        "every hop is authorized, cached certificate or not"
+    );
+    assert_eq!(
+        cp.host_cert_requests().len(),
+        1,
+        "the cached certificate is reused, not re-signed"
+    );
+
+    drop(node);
+    Ok(())
+}
+
+/// A hop the Control Plane refuses (no rule permits the identity any login on the node)
+/// is refused before the channel opens: the Gateway never asks for a host certificate,
+/// so the client has nothing to verify and the jump fails.
+#[tokio::test]
+async fn a_refused_proxyjump_hop_never_reaches_the_host_certificate_signer() -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let pin = gen_key(Algorithm::Ed25519);
+    let host_key = gen_key(Algorithm::Ed25519);
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    cp.register_pin(&pin.fingerprint, "alice", &["deploy"]);
+    let trust = cp.pinned_verification(host_key.public_wire.clone());
+    cp.set_node_connection(ADDR_NODE, &format!("127.0.0.1:{node_port}"), trust);
+
+    let (gw_port, _sd) = start_proxyjump_gateway(&cp).await;
+    let client = client_container(&pin).await;
+    write_client_file(&client, "/root/known_hosts_ca", &cert_authority_line(&cp)).await;
+    write_client_file(
+        &client,
+        "/root/ssh_config",
+        &proxyjump_ssh_config(gw_port, "/root/known_hosts_ca"),
+    )
+    .await;
+
+    let (code, stdout, _stderr) = ssh_exec(
+        &client,
+        vec![
+            "ssh".into(),
+            "-F".into(),
+            "/root/ssh_config".into(),
+            "web-01".into(),
+            "echo SHOULD_NOT_RUN".into(),
+        ],
+    )
+    .await;
+    assert_ne!(code, Some(0), "a refused hop must not open");
+    assert!(!stdout.contains("SHOULD_NOT_RUN"));
+    assert_eq!(
+        cp.hop_authorize_requests().len(),
+        1,
+        "the hop was asked for"
+    );
+    assert!(
+        cp.host_cert_requests().is_empty(),
+        "no host certificate is requested for a refused hop"
+    );
+
+    drop(node);
+    Ok(())
+}
+
+/// A client-chosen name that is no registered node is never certified: the hop for it is
+/// refused, so the Gateway's key is never presented as that host.
+#[tokio::test]
+async fn a_proxyjump_name_that_is_no_registered_node_is_never_certified() -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let pin = gen_key(Algorithm::Ed25519);
+    let host_key = gen_key(Algorithm::Ed25519);
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    wire_named_node(&cp, &pin, &host_key, ADDR_NODE, node_port).await;
+
+    let (gw_port, _sd) = start_proxyjump_gateway(&cp).await;
+    let client = client_container(&pin).await;
+    write_client_file(&client, "/root/known_hosts_ca", &cert_authority_line(&cp)).await;
+    write_client_file(
+        &client,
+        "/root/ssh_config",
+        &proxyjump_ssh_config_for(gw_port, "ghost-01", "/root/known_hosts_ca"),
+    )
+    .await;
+
+    let (code, stdout, _stderr) = ssh_exec(
+        &client,
+        vec![
+            "ssh".into(),
+            "-F".into(),
+            "/root/ssh_config".into(),
+            "ghost-01".into(),
+            "echo SHOULD_NOT_RUN".into(),
+        ],
+    )
+    .await;
+    assert_ne!(
+        code,
+        Some(0),
+        "a jump to an unregistered name must not open"
+    );
+    assert!(!stdout.contains("SHOULD_NOT_RUN"));
+    let hops = cp.hop_authorize_requests();
+    assert_eq!(hops.len(), 1);
+    assert_eq!(
+        hops[0].node_name, "ghost-01",
+        "the dialed name is what is resolved"
+    );
+    assert!(
+        cp.host_cert_requests().is_empty(),
+        "an unregistered name is never sent to the signer"
+    );
+
+    drop(node);
+    Ok(())
+}
+
+/// A ProxyJump hop decision authorizes no session: a session answered with one is
+/// refused, so neither kind of decision can stand in for the other.
+#[tokio::test]
+async fn a_session_answered_with_a_hop_decision_is_refused() -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let pin = gen_key(Algorithm::Ed25519);
+    let host_key = gen_key(Algorithm::Ed25519);
+    let (node, node_port) = start_node(&cp, &host_key).await?;
+    wire_named_node(&cp, &pin, &host_key, ADDR_NODE, node_port).await;
+    cp.answer_sessions_with_hop_decisions(true);
+
+    let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config())).await;
+    let client = client_container(&pin).await;
+    let (code, stdout, _stderr) = ssh_exec(
+        &client,
+        ssh_cmd(gw_port, &[], "deploy%web-01", "echo SHOULD_NOT_RUN"),
+    )
+    .await;
+    assert_ne!(code, Some(0), "a session must not run on a hop decision");
+    assert!(!stdout.contains("SHOULD_NOT_RUN"));
 
     drop(node);
     Ok(())

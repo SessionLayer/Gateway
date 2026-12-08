@@ -18,7 +18,6 @@ use tokio::sync::Mutex;
 
 use crate::cpauth::CpAuthClient;
 use crate::ssh::handler::{ConnState, HandlerDeps, SshHandler};
-use crate::ssh::target::strip_dns_suffix;
 use crate::telemetry::metrics::{self, UnreachableReason};
 
 /// Logged at startup whenever `ssh.proxy_jump.enabled` is on. Each gap is one an operator
@@ -26,9 +25,8 @@ use crate::telemetry::metrics::{self, UnreachableReason};
 pub const EXPERIMENTAL_WARNING: &str = "ssh.proxy_jump.enabled is EXPERIMENTAL and outside the 1.0 compatibility promise. While it is on: \
 (1) ssh -L is unavailable, because every direct-tcpip request is taken as a jump hop; \
 (2) jump hops skip per-channel admission; \
-(3) the Control Plane signs a host certificate for any principal an authenticated user names, before any authorization; \
-(4) hops are outside the connection caps and each gets a fresh authentication-attempt budget; \
-(5) deny and lock enforcement on hops has no test through a real Control Plane. \
+(3) hops are outside the connection caps and each gets a fresh authentication-attempt budget; \
+(4) deny and lock enforcement on hops has no test through a real Control Plane. \
 Clients must trust the host CA with an @cert-authority line in known_hosts.";
 
 const CERT_REFRESH_SKEW_SECS: u64 = 60;
@@ -41,6 +39,18 @@ pub enum ProxyJumpError {
     HostCertUnavailable,
     #[error("outer host key generation failed")]
     KeyGen,
+}
+
+/// A ProxyJump hop the Control Plane allowed, read from its verified signed context. A host
+/// certificate is requested only against such a decision, and certifies only the node it
+/// names: the Control Plane chooses the principals from the node's registered name.
+#[derive(Debug, Clone)]
+pub struct AuthorizedHop {
+    pub hop_decision_id: String,
+    pub node_id: String,
+    /// The node's registered name: the certificate's principal, the cache key, and the
+    /// node the inner hop's own session decision is asked for.
+    pub node_name: String,
 }
 
 struct CachedCert {
@@ -84,11 +94,15 @@ impl ProxyJumpState {
         })
     }
 
+    /// The host certificate for an allowed hop's node: cached per registered node name, and
+    /// otherwise signed against this hop's decision, which the signature consumes. Every
+    /// hop is authorized before this is reached, cache hit or not.
     async fn cert_for(
         &self,
         cpauth: &CpAuthClient,
-        principal: &str,
+        hop: &AuthorizedHop,
     ) -> Result<Certificate, ProxyJumpError> {
+        let principal = hop.node_name.as_str();
         let now = now_epoch_secs();
         {
             let cache = self.certs.lock().await;
@@ -101,15 +115,17 @@ impl ProxyJumpState {
         let resp = cpauth
             .sign_gateway_host_certificate(
                 self.host_public_key_wire.clone(),
-                vec![principal.to_string()],
+                hop.hop_decision_id.clone(),
+                hop.node_id.clone(),
             )
             .await
             .map_err(|_| ProxyJumpError::HostCertUnavailable)?;
         let cert = Certificate::from_bytes(&resp.certificate_blob)
             .map_err(|_| ProxyJumpError::HostCertUnavailable)?;
         let mut cache = self.certs.lock().await;
-        // Bound the cache (the key is attacker-controlled): drop expired entries, then
-        // if still at the cap, evict the soonest-to-expire before inserting.
+        // Bound the cache: drop expired entries, then if still at the cap, evict the
+        // soonest-to-expire before inserting. Keys are registered node names a hop was
+        // allowed to, so the bound is defence in depth.
         if cache.len() >= MAX_CACHED_HOST_CERTS && !cache.contains_key(principal) {
             cache.retain(|_, c| c.valid_before > now);
             if cache.len() >= MAX_CACHED_HOST_CERTS {
@@ -137,16 +153,13 @@ pub async fn serve_inner_hop<S>(
     deps: HandlerDeps,
     pj: Arc<ProxyJumpState>,
     source_ip: IpAddr,
-    host_to_connect: String,
+    hop: AuthorizedHop,
     stream: S,
     login_grace: Duration,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let principal = host_to_connect.clone();
-    let node = strip_dns_suffix(&host_to_connect, &deps.config.node_dns_suffixes);
-
-    let cert = match pj.cert_for(&deps.cpauth, &principal).await {
+    let cert = match pj.cert_for(&deps.cpauth, &hop).await {
         Ok(cert) => cert,
         Err(_) => {
             let m = metrics::node_unreachable(UnreachableReason::HostCertUnavailable);
@@ -169,7 +182,7 @@ pub async fn serve_inner_hop<S>(
     });
 
     let conn = Arc::new(ConnState::default());
-    let handler = SshHandler::new_proxyjump(deps, source_ip, conn.clone(), node);
+    let handler = SshHandler::new_proxyjump(deps, source_ip, conn.clone(), hop.node_name);
 
     match russh::server::run_stream(config, stream, handler).await {
         Ok(running) => {

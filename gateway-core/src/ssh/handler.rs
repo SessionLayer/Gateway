@@ -15,8 +15,9 @@ use crate::config::SshServerConfig;
 use crate::cpauth::{CpAuthClient, CpError};
 use crate::decisionctx;
 use crate::pb::{
-    AccessModel, AuthorizeRequest, BreakglassResolution, Capability, ConnectorKind, Decision,
-    DecisionContext, DeviceFlowStatus, ResolvedIdentity, SessionEndReason, SignContext,
+    AccessModel, AuthorizePurpose, AuthorizeRequest, BreakglassResolution, Capability,
+    ConnectorKind, Decision, DecisionContext, DeviceFlowStatus, ResolvedIdentity, SessionEndReason,
+    SignContext,
 };
 use crate::signing::InnerKeyPair;
 use crate::ssh::bridge::{
@@ -1216,6 +1217,70 @@ impl SshHandler {
         )));
     }
 
+    /// Asks the Control Plane whether this connection's identity may reach the node a
+    /// ProxyJump client dialed, before the Gateway asks for any host certificate. The
+    /// client verifies that certificate during the inner hop's key exchange, before it
+    /// sends the login it wants, so this decision is for the node alone: no login, no
+    /// session, no lease. The node is named as dialed (any configured DNS suffix
+    /// stripped); the Control Plane resolves it to a registered node, and everything
+    /// returned is read from the verified signed context.
+    async fn authorize_proxy_jump_hop(
+        &self,
+        host_to_connect: &str,
+    ) -> Result<crate::ssh::proxyjump::AuthorizedHop, SshOutcome> {
+        let Some(auth) = &self.authenticated else {
+            return Err(SshOutcome::AuthFailed);
+        };
+        let req = AuthorizeRequest {
+            purpose: AuthorizePurpose::ProxyJumpHop as i32,
+            identity: auth.identity.clone(),
+            identity_groups: auth.groups.clone(),
+            node_name: strip_dns_suffix(host_to_connect, &self.deps.config.node_dns_suffixes),
+            credential_principals: auth.principals.clone(),
+            source_ip: self.source_ip(),
+            client: Some(version::component_info()),
+            ..Default::default()
+        };
+        let resp = match self.deps.cpauth.authorize(req).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                self.note_cp_down("authorize_hop");
+                tracing::warn!(error = %e, source_ip = %self.source_ip, outcome = "cp_unavailable", "ProxyJump hop authorization failed; refusing the hop (fail closed)");
+                return Err(SshOutcome::ServiceUnavailable);
+            }
+        };
+        if resp.decision != Decision::Allow as i32 {
+            tracing::info!(source_ip = %self.source_ip, session_id = %self.session_id, node = %sanitize(host_to_connect), outcome = "policy_denied", reason = "proxyjump_hop_denied", "generic denial");
+            return Err(SshOutcome::PolicyDenied);
+        }
+        let context = match decisionctx::verify_decision_context(
+            &resp.signed_context,
+            &resp.signature,
+            &resp.signer_certificate,
+            &self.deps.cpauth.current_ca_chain(),
+        ) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, error = %e, outcome = "policy_denied", reason = "decision_context_unverified", "rejecting an unverified ProxyJump hop decision (fail closed)");
+                return Err(SshOutcome::PolicyDenied);
+            }
+        };
+        if !decisionctx::is_proxy_jump_hop_decision(&context)
+            || context.identity != auth.identity
+            || context.hop_decision_id.is_empty()
+            || context.node_id.is_empty()
+            || context.node_name.is_empty()
+        {
+            tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "policy_denied", reason = "hop_context_mismatch", "the allowed context is not a ProxyJump hop decision for this identity (fail closed)");
+            return Err(SshOutcome::PolicyDenied);
+        }
+        Ok(crate::ssh::proxyjump::AuthorizedHop {
+            hop_decision_id: context.hop_decision_id,
+            node_id: context.node_id,
+            node_name: context.node_name,
+        })
+    }
+
     async fn decide(&self) -> Result<Authorized, SshOutcome> {
         let Some(auth) = &self.authenticated else {
             return Err(SshOutcome::AuthFailed);
@@ -1253,6 +1318,7 @@ impl SshHandler {
             );
         }
         let req = AuthorizeRequest {
+            purpose: AuthorizePurpose::Session as i32,
             pin_public_key_fingerprint,
             pin_token,
             identity: auth.identity.clone(),
@@ -1300,6 +1366,10 @@ impl SshHandler {
                         return Err(SshOutcome::PolicyDenied);
                     }
                 };
+                if !decisionctx::is_session_decision(&context) {
+                    tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "policy_denied", reason = "context_purpose_mismatch", "decision context is not a session decision (fail closed)");
+                    return Err(SshOutcome::PolicyDenied);
+                }
                 if context.session_id != self.session_id {
                     tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "policy_denied", reason = "context_session_mismatch", "decision context bound to a different session (fail closed)");
                     return Err(SshOutcome::PolicyDenied);
@@ -1992,19 +2062,28 @@ impl Handler for SshHandler {
                 tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "channel_cap", "per-connection channel cap exceeded; refusing ProxyJump direct-tcpip");
                 return Ok(());
             }
+            // The hop is authorized before the channel is accepted, and so before any host
+            // certificate is asked for: a refused hop never reaches the signer, and the
+            // certificate can only name the registered node the hop was allowed to.
+            let hop = match self.authorize_proxy_jump_hop(host_to_connect).await {
+                Ok(hop) => hop,
+                Err(_) => {
+                    self.open_channels.remove(&channel.id());
+                    return Ok(());
+                }
+            };
             reply.accept().await;
             let stream = channel.into_stream();
             let deps = self.deps.clone();
             let source_ip = self.source_ip;
-            let host = host_to_connect.to_string();
             let login_grace = Duration::from_secs(self.deps.config.login_grace_secs);
-            tracing::info!(source_ip = %self.source_ip, session_id = %self.session_id, node = %sanitize(host_to_connect), outcome = "proxyjump_inner", "ProxyJump: terminating inner hop with a host-CA host cert (no TOFU)");
+            tracing::info!(source_ip = %self.source_ip, session_id = %self.session_id, node = %sanitize(&hop.node_name), outcome = "proxyjump_inner", "ProxyJump: terminating inner hop with a host-CA host cert (no TOFU)");
             tokio::spawn(async move {
                 crate::ssh::proxyjump::serve_inner_hop(
                     deps,
                     pj,
                     source_ip,
-                    host,
+                    hop,
                     stream,
                     login_grace,
                 )

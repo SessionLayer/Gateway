@@ -4,7 +4,7 @@
 //! signature encoding.
 
 use gateway_core::decisionctx::{self, VerifyError};
-use gateway_core::pb::{AccessModel, Capability, DecisionContext};
+use gateway_core::pb::{AccessModel, AuthorizePurpose, Capability, DecisionContext};
 use prost::Message;
 use serde_json::Value;
 
@@ -55,6 +55,11 @@ fn expected_context(c: &Value) -> DecisionContext {
             as i32,
         idle_timeout_seconds: c["idle_timeout_seconds"].as_i64().unwrap(),
         session_deadline_epoch_seconds: c["session_deadline_epoch_seconds"].as_i64().unwrap(),
+        purpose: c["purpose"]
+            .as_str()
+            .map(|p| AuthorizePurpose::from_str_name(p).unwrap() as i32)
+            .unwrap_or_default(),
+        hop_decision_id: c["hop_decision_id"].as_str().unwrap_or_default().into(),
     }
 }
 

@@ -16,23 +16,23 @@ use gateway_core::pb::presence_server::{Presence, PresenceServer};
 use gateway_core::pb::recording_server::{Recording, RecordingServer};
 use gateway_core::pb::session_signing_server::{SessionSigning, SessionSigningServer};
 use gateway_core::pb::{
-    lock_event, AccessModel, AuthorizeRequest, AuthorizeResponse, BeginDeviceFlowRequest,
-    BeginDeviceFlowResponse, BeginRecordingRequest, BeginRecordingResponse, BreakglassResolution,
-    Capability, ClientHello, ComponentInfo, ConnectorKind, CustomerKey, Decision, DecisionContext,
-    DeviceFlowStatus, EnrollGatewayRequest, EnrollGatewayResponse, ExtendSessionLeaseRequest,
-    ExtendSessionLeaseResponse, FinalizeRecordingRequest, FinalizeRecordingResponse, Heartbeat,
-    HostVerification, IssueGatewayServerCertificateRequest, IssueGatewayServerCertificateResponse,
-    KeySealAlgorithm, Lock, LockEvent, LockRemoval, LockSnapshot, NodeConnection,
-    NotifySessionEndRequest, NotifySessionEndResponse, PollDeviceFlowRequest,
-    PollDeviceFlowResponse, PresenceHeartbeatRequest, PresenceHeartbeatResponse,
-    PresenceReleaseRequest, PresenceReleaseResponse, ProtocolVersion, RenewGatewayIdentityRequest,
-    RenewGatewayIdentityResponse, RequestUploadRequest, RequestUploadResponse,
-    ResolveBreakglassCodeRequest, ResolveBreakglassCodeResponse, ResolveBreakglassKeyRequest,
-    ResolveBreakglassKeyResponse, ResolveOtpRequest, ResolveOtpResponse, ResolvePinRequest,
-    ResolvePinResponse, ResolveUserCertRequest, ResolveUserCertResponse, ResolvedIdentity,
-    ServerHello, SignGatewayHostCertificateRequest, SignGatewayHostCertificateResponse,
-    SignSessionCertificateRequest, SignSessionCertificateResponse, StreamLocksRequest,
-    UploadCredential, WormMode,
+    lock_event, AccessModel, AuthorizePurpose, AuthorizeRequest, AuthorizeResponse,
+    BeginDeviceFlowRequest, BeginDeviceFlowResponse, BeginRecordingRequest, BeginRecordingResponse,
+    BreakglassResolution, Capability, ClientHello, ComponentInfo, ConnectorKind, CustomerKey,
+    Decision, DecisionContext, DeviceFlowStatus, EnrollGatewayRequest, EnrollGatewayResponse,
+    ExtendSessionLeaseRequest, ExtendSessionLeaseResponse, FinalizeRecordingRequest,
+    FinalizeRecordingResponse, Heartbeat, HostVerification, IssueGatewayServerCertificateRequest,
+    IssueGatewayServerCertificateResponse, KeySealAlgorithm, Lock, LockEvent, LockRemoval,
+    LockSnapshot, NodeConnection, NotifySessionEndRequest, NotifySessionEndResponse,
+    PollDeviceFlowRequest, PollDeviceFlowResponse, PresenceHeartbeatRequest,
+    PresenceHeartbeatResponse, PresenceReleaseRequest, PresenceReleaseResponse, ProtocolVersion,
+    RenewGatewayIdentityRequest, RenewGatewayIdentityResponse, RequestUploadRequest,
+    RequestUploadResponse, ResolveBreakglassCodeRequest, ResolveBreakglassCodeResponse,
+    ResolveBreakglassKeyRequest, ResolveBreakglassKeyResponse, ResolveOtpRequest,
+    ResolveOtpResponse, ResolvePinRequest, ResolvePinResponse, ResolveUserCertRequest,
+    ResolveUserCertResponse, ResolvedIdentity, ServerHello, SignGatewayHostCertificateRequest,
+    SignGatewayHostCertificateResponse, SignSessionCertificateRequest,
+    SignSessionCertificateResponse, StreamLocksRequest, UploadCredential, WormMode,
 };
 use gateway_core::ssh::bridge::{NullRecorderFactory, RecorderFactory};
 use gateway_core::ssh::connector::{AgentlessDial, NodeConnector};
@@ -284,6 +284,16 @@ struct AllowRule {
     principal: String,
 }
 
+/// A ProxyJump hop decision this mock allowed: single-use for signing, bound to the
+/// Gateway that obtained it and its node, and good for a few seconds, as the real CP's.
+struct HopRecord {
+    gateway_id: String,
+    node_id: String,
+    node_name: String,
+    expires_at: i64,
+    used: bool,
+}
+
 struct BreakglassTokenRecord {
     gateway_id: String,
     identity: String,
@@ -384,6 +394,11 @@ struct MockState {
 
     node_name_to_id: Mutex<HashMap<String, String>>,
     authorize_requests: Mutex<Vec<AuthorizeRequest>>,
+    hop_decisions: Mutex<HashMap<String, HopRecord>>,
+    host_cert_requests: Mutex<Vec<SignGatewayHostCertificateRequest>>,
+    /// Fault injection: sign every session decision with the hop purpose, as a confused
+    /// or hostile CP might, to prove the Gateway refuses one for a session.
+    answer_sessions_with_hop_decisions: Mutex<bool>,
     /// The source_ip of every ResolveOtp, in order.
     resolve_otp_sources: Mutex<Vec<String>>,
 
@@ -886,6 +901,70 @@ impl MockState {
     /// The CP-side credential-principal reduction: deny-only, applied after the
     /// node-status gate and before any grant / JIT / break-glass evaluation, exactly
     /// where the real CP applies it.
+    /// A ProxyJump hop decision, as the real CP makes it: the node must be registered, and
+    /// some rule must permit the identity a login there (inside the credential's scope when
+    /// one is sent). A hop names no login and carries nothing to consume. The allow is a
+    /// signed context only, with no session token, lease or node connection.
+    fn authorize_hop(&self, gid: &str, r: &AuthorizeRequest) -> AuthorizeResponse {
+        if !r.requested_principal.is_empty()
+            || !r.breakglass_token.is_empty()
+            || !r.pin_public_key_fingerprint.is_empty()
+            || !r.pin_token.is_empty()
+            || r.node_name.is_empty()
+        {
+            return deny_response();
+        }
+        let node_id = self.resolve_node_name(&r.node_name);
+        if !self.known_nodes.lock().unwrap().contains(&node_id) {
+            return deny_response();
+        }
+        let permitted = self.allow_rules.lock().unwrap().iter().any(|rule| {
+            rule.identity == r.identity
+                && rule.node_id == node_id
+                && (r.credential_principals.is_empty()
+                    || r.credential_principals.contains(&rule.principal))
+        });
+        if !permitted {
+            return deny_response();
+        }
+        let now = unix_now() as i64;
+        let hop_decision_id = random_token("hop");
+        let context = DecisionContext {
+            purpose: AuthorizePurpose::ProxyJumpHop as i32,
+            hop_decision_id: hop_decision_id.clone(),
+            node_id: node_id.clone(),
+            node_name: r.node_name.clone(),
+            gateway_id: gid.to_string(),
+            identity: r.identity.clone(),
+            source_address: r.source_ip.clone(),
+            policy_epoch: 1,
+            issued_at_epoch_seconds: now,
+            grant_expiry_epoch_seconds: now + 10,
+            ..Default::default()
+        };
+        self.hop_decisions.lock().unwrap().insert(
+            hop_decision_id,
+            HopRecord {
+                gateway_id: gid.to_string(),
+                node_id,
+                node_name: r.node_name.clone(),
+                expires_at: now + 10,
+                used: false,
+            },
+        );
+        let (signed_context, signature, signer_certificate, signer_ca_chain) =
+            self.sign_context(&context);
+        AuthorizeResponse {
+            decision: Decision::Allow as i32,
+            context: Some(context),
+            signed_context,
+            signature,
+            signer_certificate,
+            signer_ca_chain,
+            ..Default::default()
+        }
+    }
+
     fn credential_scope_denies(&self, r: &AuthorizeRequest) -> bool {
         if *self.ignore_credential_scope.lock().unwrap() {
             return false;
@@ -982,9 +1061,30 @@ impl HostCertSigning for MockSvc {
             }
         }
         let r = request.into_inner();
-        if r.host_principals.is_empty() {
-            return Err(Status::invalid_argument("host_principals required"));
+        self.host_cert_requests.lock().unwrap().push(r.clone());
+        // Deprecated, and must be empty: the CP chooses the principals.
+        #[allow(deprecated)]
+        if !r.host_principals.is_empty() {
+            return Err(Status::invalid_argument("host_principals must be empty"));
         }
+        if r.hop_decision_id.is_empty() || r.node_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "hop_decision_id and node_id are required",
+            ));
+        }
+        // The first request that names a hop decision consumes it, signed or not.
+        let node_name = {
+            let mut hops = self.hop_decisions.lock().unwrap();
+            let Some(hop) = hops.get_mut(&r.hop_decision_id) else {
+                return Err(Status::permission_denied("host certificate refused"));
+            };
+            let fresh = !hop.used && hop.expires_at >= unix_now() as i64;
+            hop.used = true;
+            if !fresh || hop.gateway_id != gid || hop.node_id != r.node_id {
+                return Err(Status::permission_denied("host certificate refused"));
+            }
+            hop.node_name.clone()
+        };
         let pubkey = ssh_key::PublicKey::from_bytes(&r.host_public_key)
             .map_err(|_| Status::invalid_argument("bad host public key"))?;
         let ca = ssh_key::PrivateKey::from_openssh(&self.host_ca_pem).unwrap();
@@ -1001,9 +1101,7 @@ impl HostCertSigning for MockSvc {
         builder
             .cert_type(ssh_key::certificate::CertType::Host)
             .unwrap();
-        for p in &r.host_principals {
-            builder.valid_principal(p).unwrap();
-        }
+        builder.valid_principal(&node_name).unwrap();
         builder.key_id("sessionlayer-gateway-host-cert").unwrap();
         let cert = builder.sign(&ca).unwrap();
         Ok(Response::new(SignGatewayHostCertificateResponse {
@@ -1306,6 +1404,12 @@ impl MockState {
             access_model: access_model as i32,
             idle_timeout_seconds: *self.idle_timeout_secs.lock().unwrap(),
             session_deadline_epoch_seconds: session_deadline,
+            purpose: if *self.answer_sessions_with_hop_decisions.lock().unwrap() {
+                AuthorizePurpose::ProxyJumpHop as i32
+            } else {
+                AuthorizePurpose::Session as i32
+            },
+            hop_decision_id: String::new(),
         }
     }
 
@@ -1474,6 +1578,9 @@ impl Authorization for MockSvc {
         }
         let mut r = request.into_inner();
         self.authorize_requests.lock().unwrap().push(r.clone());
+        if r.purpose == AuthorizePurpose::ProxyJumpHop as i32 {
+            return Ok(Response::new(self.authorize_hop(&gid, &r)));
+        }
         // Consumed by any Authorize that carries it, as the real CP does: a replay finds nothing.
         let pin_grant = self.consume_pin_token(&gid, &r);
         self.check_credential_scope_forwarded(&r)?;
@@ -2052,6 +2159,9 @@ impl MockCpBuilder {
             presence_staleness: self.presence_staleness,
             node_name_to_id: Mutex::new(HashMap::new()),
             authorize_requests: Mutex::new(Vec::new()),
+            hop_decisions: Mutex::new(HashMap::new()),
+            host_cert_requests: Mutex::new(Vec::new()),
+            answer_sessions_with_hop_decisions: Mutex::new(false),
             resolve_otp_sources: Mutex::new(Vec::new()),
             resolved_scopes: Mutex::new(HashMap::new()),
             ignore_credential_scope: Mutex::new(false),
@@ -2330,6 +2440,32 @@ impl MockCp {
             .unwrap()
             .get(fingerprint)
             .map(|p| p.identity.clone())
+    }
+
+    /// Every ProxyJump hop Authorize the Gateway sent, in order.
+    pub fn hop_authorize_requests(&self) -> Vec<AuthorizeRequest> {
+        self.state
+            .authorize_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.purpose == AuthorizePurpose::ProxyJumpHop as i32)
+            .cloned()
+            .collect()
+    }
+
+    /// Every SignGatewayHostCertificate request the Gateway sent, in order.
+    pub fn host_cert_requests(&self) -> Vec<SignGatewayHostCertificateRequest> {
+        self.state.host_cert_requests.lock().unwrap().clone()
+    }
+
+    /// Sign every session decision with the ProxyJump hop purpose (fault injection).
+    pub fn answer_sessions_with_hop_decisions(&self, on: bool) {
+        *self
+            .state
+            .answer_sessions_with_hop_decisions
+            .lock()
+            .unwrap() = on;
     }
 
     pub fn last_authorize_request(&self) -> Option<AuthorizeRequest> {

@@ -5,7 +5,7 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::FromDer;
 
-use crate::pb::DecisionContext;
+use crate::pb::{AuthorizePurpose, DecisionContext};
 
 /// Domain-separation prefix the CP signs before the canonical context bytes. MUST
 /// byte-match the CP's `DecisionContextSigning.DOMAIN_PREFIX` (note the trailing
@@ -149,6 +149,22 @@ fn is_code_signer(leaf: &X509Certificate) -> bool {
     })
 }
 
+/// Whether a verified context is a session decision: purpose SESSION, or UNSPECIFIED from
+/// a Control Plane older than the field. A ProxyJump hop decision, or a purpose this
+/// Gateway does not know, is not one, so it can never stand in for a session.
+pub fn is_session_decision(ctx: &DecisionContext) -> bool {
+    matches!(
+        AuthorizePurpose::try_from(ctx.purpose),
+        Ok(AuthorizePurpose::Session | AuthorizePurpose::Unspecified)
+    )
+}
+
+/// Whether a verified context is a ProxyJump hop decision, the only kind a host
+/// certificate may be signed against.
+pub fn is_proxy_jump_hop_decision(ctx: &DecisionContext) -> bool {
+    AuthorizePurpose::try_from(ctx.purpose) == Ok(AuthorizePurpose::ProxyJumpHop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +236,8 @@ mod tests {
             access_model: crate::pb::AccessModel::Standing as i32,
             idle_timeout_seconds: 0,
             session_deadline_epoch_seconds: 0,
+            purpose: crate::pb::AuthorizePurpose::Session as i32,
+            hop_decision_id: String::new(),
         }
     }
 
@@ -313,5 +331,27 @@ mod tests {
             verify_decision_context(&signed, &[], &leaf, std::slice::from_ref(&ca.der)),
             Err(VerifyError::MissingMaterial)
         ));
+    }
+
+    #[test]
+    fn a_hop_decision_and_a_session_decision_never_stand_in_for_each_other() {
+        use crate::pb::AuthorizePurpose;
+        let with = |purpose: i32| DecisionContext {
+            purpose,
+            ..sample_context()
+        };
+        for session in [
+            AuthorizePurpose::Unspecified as i32,
+            AuthorizePurpose::Session as i32,
+        ] {
+            assert!(is_session_decision(&with(session)));
+            assert!(!is_proxy_jump_hop_decision(&with(session)));
+        }
+        let hop = with(AuthorizePurpose::ProxyJumpHop as i32);
+        assert!(is_proxy_jump_hop_decision(&hop));
+        assert!(!is_session_decision(&hop));
+        // A purpose from a newer contract is neither: it fails closed both ways.
+        assert!(!is_session_decision(&with(99)));
+        assert!(!is_proxy_jump_hop_decision(&with(99)));
     }
 }

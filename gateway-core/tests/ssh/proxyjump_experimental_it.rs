@@ -72,11 +72,16 @@ async fn enabling_proxy_jump_logs_the_experimental_gaps_at_startup() {
     for gap in [
         "ssh -L is unavailable",
         "skip per-channel admission",
-        "host certificate for any principal",
         "outside the connection caps",
         "no test through a real Control Plane",
         "@cert-authority",
     ] {
         assert!(EXPERIMENTAL_WARNING.contains(gap), "missing gap: {gap}");
     }
+    // Closed: a host certificate is signed only against an allowed hop decision, for the
+    // node's registered name, so the warning no longer lists it.
+    assert!(
+        !EXPERIMENTAL_WARNING.contains("any principal"),
+        "the host-certificate gap is closed"
+    );
 }
