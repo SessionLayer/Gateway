@@ -3784,19 +3784,29 @@ PY
   restart_gateway
 }
 
-# `ssh -J` through the Gateway to $NODE_LOGIN@$NODE_NAME, running $1. The jump host (the
-# Gateway's own front door) is not what is under test, so its key is not checked. The inner
-# host is checked strictly against $2, the only known_hosts the client has for it.
+# `ssh -J` through the Gateway to $NODE_LOGIN@$3 (default $NODE_NAME), running $1. The jump
+# host (the Gateway's own front door) is not what is under test, so its key is not checked.
+# The inner host is checked strictly against $2, the only known_hosts the client has for it.
 proxyjump_attempt() {
+  local target="${3:-$NODE_NAME}"
   docker run --rm --network host -v "$WORKDIR/client_key:/mnt/client_key:ro" -e KNOWN_HOSTS="$2" \
     --entrypoint sh "$CLIENT_IMAGE" -c "
     cp /mnt/client_key /root/k && chmod 600 /root/k && printf '%s\n' \"\$KNOWN_HOSTS\" > /root/known_hosts && \
     printf '%s\n' 'Host sl-gateway' '  HostName 127.0.0.1' '  Port $FS_GW_SSH_PORT' '  User jump' \
       '  StrictHostKeyChecking no' '  UserKnownHostsFile /dev/null' \
-      'Host $NODE_NAME' '  ProxyJump sl-gateway' '  StrictHostKeyChecking yes' '  UserKnownHostsFile /root/known_hosts' \
+      'Host $target' '  ProxyJump sl-gateway' '  StrictHostKeyChecking yes' '  UserKnownHostsFile /root/known_hosts' \
       'Host *' '  IdentityFile /root/k' '  IdentitiesOnly yes' '  PreferredAuthentications publickey' \
       '  BatchMode yes' '  ConnectTimeout 25' > /root/ssh_config && \
-    timeout 60 ssh -F /root/ssh_config '$NODE_LOGIN@$NODE_NAME' '$1' < /dev/null" 2>&1
+    timeout 60 ssh -F /root/ssh_config '$NODE_LOGIN@$target' '$1' < /dev/null" 2>&1
+}
+
+# ProxyJump hop decisions the CP recorded for the client's identity with outcome $1: the
+# authz.decision events whose detail carries purpose proxy_jump_hop.
+hop_decisions() {
+  api_ok GET "/v1/audit-events?action=authz.decision&outcome=$1&subject=$CLIENT_IDENTITY" | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items") or []
+print(sum(1 for e in items if (e.get("detail") or {}).get("purpose") == "proxy_jump_hop"))'
 }
 
 host_cert_signatures() {
@@ -3813,13 +3823,14 @@ print(sum(1 for e in items if (e.get("detail") or {}).get("principals") == os.en
 # other CA refuses it. The Gateway runs with ssh.proxy_jump.enabled only for this leg.
 assert_proxy_jump() {
   log "ProxyJump: ssh -J through the Gateway, the inner hop verified against the host CA alone"
-  local host_ca other_ca signed before after out rc marker="PROXYJUMP_OK_$$"
+  local host_ca other_ca signed allowed denied lock_id deadline before after out rc marker="PROXYJUMP_OK_$$"
   restart_gateway_with_proxy_jump true
   mint_admin_token
   host_ca="$(json_get "$(api_ok GET /v1/cas/host/public-key)" opensshPublicKey)"
   [[ -n "$host_ca" ]] || die "the Control Plane exports no host CA public key"
 
   signed="$(host_cert_signatures "$NODE_NAME")"
+  allowed="$(hop_decisions success)"; denied="$(hop_decisions denied)"
   before="$(gateway_log_plain | grep -c 'ProxyJump: terminating inner hop' || true)"
   out="$(proxyjump_attempt "echo $marker" "@cert-authority $NODE_NAME $host_ca")" \
     || die "a ProxyJump session verified against the host CA failed:\n$out\n--- gateway.log ---\n$(tail -20 "$WORKDIR/gateway.log")"
@@ -3828,6 +3839,35 @@ assert_proxy_jump() {
   [[ "$after" -gt "$before" ]] || die "the session ran, but gateway.log shows no ProxyJump inner hop: the jump was not terminated at the Gateway"
   [[ "$(host_cert_signatures "$NODE_NAME")" -gt "$signed" ]] \
     || die "the CP recorded no gateway.host_cert.sign for $NODE_NAME"
+  [[ "$(hop_decisions success)" -gt "$allowed" ]] \
+    || die "the CP recorded no allowed ProxyJump hop decision before signing the host certificate"
+
+  # A name that is no registered node: the hop is refused before any certificate, so the
+  # Gateway's key is never certified as that host.
+  rc=0; out="$(proxyjump_attempt 'echo PROXYJUMP_GHOST_SHOULD_NOT_RUN' "@cert-authority * $host_ca" ghost-01)" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q PROXYJUMP_GHOST_SHOULD_NOT_RUN <<<"$out" \
+    || die "a ProxyJump to an unregistered name ran: $out"
+  [[ "$(hop_decisions denied)" -gt "$denied" ]] \
+    || die "the CP recorded no denied ProxyJump hop decision for an unregistered name"
+  [[ "$(host_cert_signatures ghost-01)" -eq 0 ]] || die "the CP certified the unregistered name ghost-01"
+
+  # A lock on the identity is checked in the hop decision: refused, with no certificate.
+  signed="$(host_cert_signatures "$NODE_NAME")"; denied="$(hop_decisions denied)"
+  lock_id="$(json_get "$(api_ok POST /v1/locks "$(python3 -c '
+import json, sys
+print(json.dumps({"target": {"identities": [sys.argv[1]]}, "reason": "fullstack: a lock beats a ProxyJump hop"}))' "$CLIENT_IDENTITY")")" id)"
+  [[ -n "$lock_id" ]] || die "POST /v1/locks returned no id"
+  rc=0; out="$(proxyjump_attempt 'echo PROXYJUMP_LOCKED_SHOULD_NOT_RUN' "@cert-authority $NODE_NAME $host_ca")" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q PROXYJUMP_LOCKED_SHOULD_NOT_RUN <<<"$out" \
+    || die "a locked identity got through a ProxyJump hop: $out"
+  [[ "$(hop_decisions denied)" -gt "$denied" && "$(host_cert_signatures "$NODE_NAME")" -eq "$signed" ]] \
+    || die "the locked identity's hop was not refused at the hop decision, or a certificate was still signed"
+  api_ok DELETE "/v1/locks/$lock_id" >/dev/null
+  deadline=$((SECONDS + 30))
+  until grep -q "lock_id=$lock_id" <<<"$(gateway_log_plain | grep 'lock cleared')"; do
+    [[ $SECONDS -lt $deadline ]] || die "the Gateway's lock feed never cleared lock $lock_id"
+    sleep 1
+  done
 
   ssh-keygen -t ed25519 -N '' -f "$WORKDIR/other-ca" -q -C other-ca
   other_ca="$(cut -d' ' -f1,2 "$WORKDIR/other-ca.pub")"
@@ -3838,7 +3878,7 @@ assert_proxy_jump() {
     || die "the hop was refused, but not by the client's host-key check: $out"
 
   restart_gateway_with_proxy_jump false
-  ok "ProxyJump: ssh -J ran a session through the Gateway's inner hop, whose host certificate the CP's host CA signed for $NODE_NAME and the client verified with no TOFU; a client trusting another CA refused the hop"
+  ok "ProxyJump: ssh -J ran a session through the Gateway's inner hop after an allowed hop decision; its host certificate, signed by the host CA for $NODE_NAME, was verified with no TOFU; an unregistered name and a locked identity were refused at the hop decision with no certificate; a client trusting another CA refused the hop"
 }
 
 # ── With the real CP DOWN, a new session must fail CLOSED - never fail-open. LAST case
@@ -3878,8 +3918,9 @@ $(printf '\033[32m========================================================\033[0
   FIDO2 pin     : a touch-only and a verify-required ecdsa-sk key, each proven before a
                   device-flow sign-in, were auto-pinned; the next connection authenticated
                   with the key alone; after a revoke the key fell back to the device flow
-  ProxyJump     : ssh -J ran through the Gateway's inner hop, its host certificate signed by
-                  the host CA and verified by the client with no TOFU; another CA was refused
+  ProxyJump     : ssh -J ran through the Gateway's inner hop after an allowed hop decision,
+                  its host certificate signed by the host CA and verified with no TOFU; an
+                  unregistered name and a locked identity got no certificate; another CA was refused
   Recording     : exported over REST and opened with the offline customer private key
   IdP groups    : membership from the CP's own snapshot of an OIDC double's tokens: a
                   device-flow sign-in let alice in (${GROUPS_DEVICE_ALLOW_SECS}s after approval) and
