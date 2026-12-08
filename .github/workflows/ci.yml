@@ -399,6 +399,16 @@ jobs:
 
           # The startup probe has to outlast a replacement pod's wait for the data-dir
           # lock, which is the termination grace period.
+          # The load balancer has to see a draining Gateway unready before it stops
+          # accepting at the end of the pre-drain grace.
+          refuse "Shorten the probe or lengthen the grace" \
+            helm template chart-ci "$CHART" -f "$rendered" --set probes.readiness.periodSeconds=5 \
+              --set probes.readiness.failureThreshold=3
+          renders "a slower probe with a grace long enough for it" \
+            helm template chart-ci "$CHART" -f "$rendered" --set probes.readiness.periodSeconds=5 \
+              --set probes.readiness.failureThreshold=3 --set ha.drain.preDrainGraceSecs=15 \
+              --set terminationGracePeriodSeconds=100
+
           refuse "Raise probes.startup.failureThreshold" \
             helm template chart-ci "$CHART" -f "$rendered" --set probes.startup.failureThreshold=18
           renders "a startup probe that outlasts the lock wait" \

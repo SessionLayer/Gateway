@@ -141,9 +141,12 @@ spec:
             - { name: data, mountPath: /var/lib/sessionlayer-gateway }
             - { name: config, mountPath: /etc/sessionlayer, readOnly: true }
             - { name: tmp, mountPath: /tmp }
+          # The drain flips /readyz at once; 2 x 2s keeps the kubelet's verdict inside
+          # the 5s pre-drain grace, after which the Gateway stops accepting.
           readinessProbe:
             httpGet: { path: /readyz, port: 8081 }
-            periodSeconds: 5
+            periodSeconds: 2
+            failureThreshold: 2
           # Liveness and startup use the readiness port, not SSH: the kubelet
           # probes from the node's address, which the SSH source allowlist
           # leaves out, so a probe on 2222 is refused and logged every time.
