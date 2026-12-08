@@ -103,14 +103,68 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           cargo check --workspace --all-features --target aarch64-unknown-linux-gnu
 
+  # The release binaries are built inside the digest-pinned image of
+  # scripts/release-build.sh, which the release workflow and every independent
+  # rebuild use, and the image job below copies them in as they are. Two fresh
+  # containers per platform must produce the same digest, so non-determinism
+  # shows up on a pull request rather than on a release tag.
+  release-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      # glibc of the runtime image, gcr.io/distroless/cc-debian12 (Debian 12). The
+      # build image is Debian 13, so a binary that picked up a newer symbol would
+      # link here and fail to start in the image.
+      RUNTIME_GLIBC: "2.36"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build twice in the pinned build image and compare
+        run: |
+          set -euo pipefail
+          scripts/release-build.sh "$RUNNER_TEMP/build-1"
+          scripts/release-build.sh "$RUNNER_TEMP/build-2"
+          for arch in amd64 arm64; do
+            bin="linux-$arch/sessionlayer-gateway"
+            d1=$(sha256sum "$RUNNER_TEMP/build-1/$bin" | cut -d' ' -f1)
+            d2=$(sha256sum "$RUNNER_TEMP/build-2/$bin" | cut -d' ' -f1)
+            echo "linux/$arch digest #1: $d1"; echo "linux/$arch digest #2: $d2"
+            [ "$d1" = "$d2" ] || { echo "::error::the linux/$arch release build is not reproducible"; exit 1; }
+            # readelf, unlike objdump, reads the aarch64 binary on this host too.
+            glibc=$(readelf -W --version-info "$RUNNER_TEMP/build-1/$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1)
+            echo "linux/$arch: highest glibc symbol version required: $glibc"
+            [ "$(printf '%s\n' "$glibc" "$RUNTIME_GLIBC" | sort -V | tail -1)" = "$RUNTIME_GLIBC" ] \
+              || { echo "::error::the linux/$arch binary needs glibc $glibc, newer than the runtime image's $RUNTIME_GLIBC"; exit 1; }
+          done
+
+      - name: Upload the binaries for the image job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries
+          path: |
+            ${{ runner.temp }}/build-1/linux-amd64/sessionlayer-gateway
+            ${{ runner.temp }}/build-1/linux-arm64/sessionlayer-gateway
+          if-no-files-found: error
+          retention-days: 1
+
   image:
+    needs: release-build
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       IMG: sessionlayer/gateway:ci
+      IMG_ARM64: sessionlayer/gateway:ci-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # deploy/Dockerfile copies these as they are; it compiles nothing.
+      - name: Download the release-build binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binaries
+          path: dist
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
@@ -135,9 +189,29 @@ jobs:
           file: deploy/Dockerfile
           platforms: linux/arm64
           push: false
+          load: true
+          tags: ${{ env.IMG_ARM64 }}
           build-args: |
             VERSION=${{ github.ref_name }}
             REVISION=${{ github.sha }}
+
+      # The image must run the very bytes release-build built and checked, not a
+      # binary compiled some other way. Read without running it, so the arm64
+      # image needs no emulator.
+      - name: Assert each platform carries the release-build binary
+        run: |
+          set -euo pipefail
+          for pair in "amd64 $IMG" "arm64 $IMG_ARM64"; do
+            read -r arch img <<<"$pair"
+            got_arch=$(docker image inspect -f '{{.Architecture}}' "$img")
+            [ "$got_arch" = "$arch" ] || { echo "::error::$img is $got_arch, expected $arch"; exit 1; }
+            cid=$(docker create --platform "linux/$arch" "$img")
+            got=$(docker cp "$cid:/usr/local/bin/sessionlayer-gateway" - | tar -xO | sha256sum | cut -d' ' -f1)
+            docker rm "$cid" >/dev/null
+            want=$(sha256sum "dist/linux-$arch/sessionlayer-gateway" | cut -d' ' -f1)
+            echo "linux/$arch image binary: $got    release-build: $want"
+            [ "$got" = "$want" ] || { echo "::error::the linux/$arch image does not carry the release-build binary"; exit 1; }
+          done
 
       - name: Assert the runtime posture
         env:
@@ -168,6 +242,17 @@ jobs:
             echo "::error::/bin/sh exists in the final layer"; exit 1
           fi
           echo "no shell in the final layer"
+
+          # The data directory is the runtime user's, so an anonymous volume or a
+          # PVC without an fsGroup lands writable; its parents stay root's.
+          cid=$(docker create "$IMG")
+          owners=$(docker export "$cid" | tar --numeric-owner -tvf - \
+            | awk '$6 == "var/" || $6 == "var/lib/" || $6 == "var/lib/sessionlayer-gateway/" { print $1, $2, $6 }')
+          docker rm "$cid" >/dev/null
+          printf '%s\n' "$owners"
+          want=$(printf '%s\n' 'drwxr-xr-x 0/0 var/' 'drwxr-xr-x 0/0 var/lib/' 'drwxr-xr-x 65532/65532 var/lib/sessionlayer-gateway/')
+          [ "$owners" = "$want" ] \
+            || { echo "::error::expected only /var/lib/sessionlayer-gateway owned by 65532:65532, under root-owned /var and /var/lib"; exit 1; }
 
           labels=$(docker image inspect -f '{{json .Config.Labels}}' "$IMG")
           for key in title description source licenses version revision; do
@@ -638,7 +723,7 @@ jobs:
   # nightly-failure, or comments on the one already open, so a red night is seen
   # the next morning. 1.0 needs seven green nights in a row before rc.1 (EC-7).
   nightly-failure:
-    needs: [gate, image, chart, alert-rules]
+    needs: [gate, release-build, image, chart, alert-rules]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -6,11 +6,14 @@
 #   preflight     the tag is a release version above every other tag;
 #                 Cargo.toml and the chart carry it; no image or chart exists for
 #                 it yet
-#   release       reproducible binary, SBOM and SHA256SUMS, each signed and
+#   release       the amd64 and arm64 binaries, each built twice in the pinned
+#                 build image of scripts/release-build.sh with matching digests;
+#                 the amd64 binary, its SBOM and SHA256SUMS, each signed and
 #                 covered by provenance, uploaded to a DRAFT release
-#   image         the multi-arch image, pushed as exactly :<tag>, signed, attested
-#   verify        signatures, provenance, SBOM, platforms, embedded version, tag
-#                 policy, and an anonymous pull
+#   image         the multi-arch image of exactly those two binaries, pushed as
+#                 exactly :<tag>, signed, attested
+#   verify        signatures, provenance, SBOM, platforms, each platform's binary
+#                 digest, embedded version, tag policy, and an anonymous pull
 #   chart         the Helm chart, pushed to oci://ghcr.io/sessionlayer/charts, signed
 #   verify-chart  signature, tag, and an anonymous pull of the chart
 #   publish       the draft becomes the release; an -alpha.N, -beta.N or -rc.N
@@ -53,7 +56,7 @@ env:
 
 jobs:
   preflight:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -92,8 +95,8 @@ jobs:
 
   release:
     needs: preflight
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       contents: write
       id-token: write
@@ -103,9 +106,14 @@ jobs:
       VERSION: ${{ needs.preflight.outputs.version }}
       PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
       BIN: sessionlayer-gateway
-      # The release binary is built natively on this runner; the asset name says
-      # which target that is (Q-14: <bin>-<version>-<os>-<arch>).
+      # The release binary is built for x86_64 Linux inside the pinned build image
+      # (scripts/release-build.sh); the asset name says which target that is
+      # (Q-14: <bin>-<version>-<os>-<arch>). The arm64 binary from the same build
+      # goes into the image only.
       TARGET: linux-amd64
+    outputs:
+      amd64_sha256: ${{ steps.build.outputs.amd64_sha256 }}
+      arm64_sha256: ${{ steps.build.outputs.arm64_sha256 }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,11 +125,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/release-preflight.sh release-absent
 
-      - name: Install protoc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
-
+      # Only for the SBOM below: cargo-cyclonedx reads the lockfile and the
+      # package metadata. The release binaries are not built with this toolchain.
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
@@ -133,41 +138,52 @@ jobs:
         if: github.event_name == 'push'
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
-      # SOURCE_DATE_EPOCH (tagged commit) + remapping the workspace, the cargo
-      # registry, AND the double-build's alternate $RUNNER_TEMP/repro target dir
-      # (below) out of the binary make it byte-reproducible for an independent
-      # rebuilder on a different $HOME/$CARGO_HOME. The third rule exists because
-      # build.rs (tonic-prost-build) generates code under OUT_DIR - which lives
-      # under the target dir, not under $PWD - and a panic/track_caller location
-      # in that generated code embeds OUT_DIR's absolute path; without this rule
-      # the two builds' target dirs diverge and the digests never match. (Residual:
-      # the std sysroot path - bounded by pinning the exact toolchain, documented.)
-      - name: Compute deterministic build env
+      # Both binaries are built inside the build image scripts/release-build.sh
+      # pins by digest, with protoc and the aarch64 cross toolchain from a fixed
+      # package snapshot, so the runner contributes nothing that reaches the bytes:
+      # ubuntu-latest moving from 24.04 to 26.04 once changed the C startup objects
+      # in a release without any commit here. Two fresh containers per platform
+      # must produce the same digest. The image digest, at this tag, is also what
+      # an independent rebuild uses (the provenance attests the tag's commit), and
+      # the release notes name it. The image job copies these exact binaries.
+      - name: Reproducible release build (pinned build image, twice)
+        id: build
         run: |
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=--remap-path-prefix=$PWD=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/registry --remap-path-prefix=$RUNNER_TEMP/repro=/build/target" >> "$GITHUB_ENV"
-
-      - name: Reproducible release build
-        run: cargo build --release --locked --bin "$BIN"
-
-      - name: Verify reproducibility (double-build digest match)
-        run: |
-          d1=$(sha256sum "target/release/$BIN" | awk '{print $1}')
-          CARGO_TARGET_DIR="$RUNNER_TEMP/repro" cargo build --release --locked --bin "$BIN"
-          d2=$(sha256sum "$RUNNER_TEMP/repro/release/$BIN" | awk '{print $1}')
-          echo "digest #1: $d1"; echo "digest #2: $d2"
-          if [ "$d1" != "$d2" ]; then echo "::error::release binary is not reproducible"; exit 1; fi
-          rm -rf "$RUNNER_TEMP/repro"
+          set -euo pipefail
+          echo "BUILD_IMAGE=$(sed -n 's/^BUILD_IMAGE=//p' scripts/release-build.sh)" >> "$GITHUB_ENV"
+          scripts/release-build.sh "$RUNNER_TEMP/build-1"
+          scripts/release-build.sh "$RUNNER_TEMP/build-2"
+          for arch in amd64 arm64; do
+            d1=$(sha256sum "$RUNNER_TEMP/build-1/linux-$arch/$BIN" | cut -d' ' -f1)
+            d2=$(sha256sum "$RUNNER_TEMP/build-2/linux-$arch/$BIN" | cut -d' ' -f1)
+            echo "linux/$arch digest #1: $d1"; echo "linux/$arch digest #2: $d2"
+            [ "$d1" = "$d2" ] || { echo "::error::the linux/$arch release binary is not reproducible"; exit 1; }
+            echo "${arch}_sha256=$d1" >> "$GITHUB_OUTPUT"
+          done
+          mkdir -p target/release
+          cp "$RUNNER_TEMP/build-1/linux-amd64/$BIN" "target/release/$BIN"
 
       # Cargo.toml was checked in preflight; this checks the built bytes, which
       # are what a node runs and what --version-json reports.
       - name: Assert the binary embeds the tag's version
         run: |
           set -euo pipefail
-          [ "$(uname -sm)" = "Linux x86_64" ] || { echo "::error::built on $(uname -sm), but the asset is named $TARGET"; exit 1; }
-          embedded=$("target/release/$BIN" --version-json | jq -r '.version')
+          [ "$(uname -m)" = x86_64 ] || { echo "::error::built on $(uname -m), but the asset is named $TARGET"; exit 1; }
+          # Run in the image it was built in, against the glibc it was linked with.
+          embedded=$(docker run --rm -v "$PWD/target/release:/bin-dir:ro" "$BUILD_IMAGE" "/bin-dir/$BIN" --version-json | jq -r '.version')
           echo "$BIN --version-json: $embedded    tag: $TAG"
           [ "$embedded" = "$VERSION" ] || { echo "::error::the binary reports version '$embedded', not $VERSION"; exit 1; }
+
+      # The image job copies these into the image as they are; it compiles nothing.
+      - name: Hand both binaries to the image job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries
+          path: |
+            ${{ runner.temp }}/build-1/linux-amd64/${{ env.BIN }}
+            ${{ runner.temp }}/build-1/linux-arm64/${{ env.BIN }}
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Generate SBOM (CycloneDX 1.5, reproducible)
         run: |
@@ -251,7 +267,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          flags=(--draft --verify-tag --title "Gateway $TAG" --notes "Signed, provenanced, reproducible release. Verify with cosign / gh attestation verify.")
+          notes="Signed, provenanced, reproducible release. Verify with cosign / gh attestation verify. Built in \`${BUILD_IMAGE}\`; rebuild with \`scripts/release-build.sh\` at this tag. The image carries the same binaries."
+          flags=(--draft --verify-tag --title "Gateway $TAG" --notes "$notes")
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" "${flags[@]}" release-assets/*
 
@@ -276,7 +293,7 @@ jobs:
 
   image:
     needs: [preflight, release]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -291,8 +308,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The arm64 binary is cross-compiled from the amd64 runner inside the
-      # Dockerfile rather than emulated, so nothing is emulated to BUILD.
+      # deploy/Dockerfile compiles nothing: each platform's image copies the
+      # binary the release job built twice, and the amd64 one is the release
+      # asset. A binary that is not byte for byte what the release job built
+      # stops the job before anything is pushed.
+      - name: Download the release binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binaries
+          path: dist
+
+      - name: The binaries are the ones the release job built
+        env:
+          AMD64_SHA256: ${{ needs.release.outputs.amd64_sha256 }}
+          ARM64_SHA256: ${{ needs.release.outputs.arm64_sha256 }}
+        run: |
+          set -euo pipefail
+          for pair in "amd64 $AMD64_SHA256" "arm64 $ARM64_SHA256"; do
+            read -r arch want <<<"$pair"
+            [ -n "$want" ] || { echo "::error::the release job reported no linux/$arch digest"; exit 1; }
+            got=$(sha256sum "dist/linux-$arch/sessionlayer-gateway" | cut -d' ' -f1)
+            echo "linux/$arch: $got    release job: $want"
+            [ "$got" = "$want" ] || { echo "::error::dist/linux-$arch/sessionlayer-gateway is not the binary the release job built"; exit 1; }
+          done
+
+      # The arm64 binary was cross-compiled in the release job, and copying it in
+      # runs nothing, so no platform is emulated to BUILD.
       - name: Set up Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
 
@@ -352,9 +393,9 @@ jobs:
           push-to-registry: true
 
   verify:
-    needs: [preflight, image]
+    needs: [preflight, release, image]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -364,6 +405,8 @@ jobs:
       TAG: ${{ needs.preflight.outputs.tag }}
       VERSION: ${{ needs.preflight.outputs.version }}
       DIGEST: ${{ needs.image.outputs.digest }}
+      AMD64_SHA256: ${{ needs.release.outputs.amd64_sha256 }}
+      ARM64_SHA256: ${{ needs.release.outputs.arm64_sha256 }}
     steps:
       # Registering binfmt lets the arm64 child manifest be executed on this
       # amd64 runner. Without it the arm64 half of every published index would be
@@ -456,14 +499,26 @@ jobs:
           #    binary reports with --version-json. Addressed by the platform
           #    manifest's own digest, so nothing depends on which platform a
           #    multi-arch reference happens to resolve to locally. Running the arm64
-          #    child under QEMU is also the proof that its entrypoint works.
+          #    child under QEMU is also the proof that its entrypoint works. And the
+          #    binary is byte for byte the one the release job built twice in the
+          #    pinned build image: for amd64, the release asset itself.
           jq -r '.manifests[] | select(.platform.os == "linux" and .platform.architecture != "unknown") | "\(.platform.architecture) \(.digest)"' <<<"$INDEX" \
           | while read -r arch child; do
           	label=$(docker buildx imagetools inspect "${IMAGE}@${child}" --format '{{json .Image}}' | jq -r '.config.Labels["org.opencontainers.image.version"]')
           	embedded=$(docker run --rm --platform "linux/$arch" "${IMAGE}@${child}" --version-json | jq -r '.version')
           	[ "$label" = "$TAG" ] || { echo "::error::linux/$arch version label is '$label', not $TAG"; exit 1; }
           	[ "$embedded" = "$VERSION" ] || { echo "::error::linux/$arch binary reports version '$embedded', not $VERSION"; exit 1; }
-          	echo "linux/$arch: label $label, --version-json $embedded"
+          	case "$arch" in
+          		amd64) want="$AMD64_SHA256" ;;
+          		arm64) want="$ARM64_SHA256" ;;
+          		*) echo "::error::no release binary was built for linux/$arch"; exit 1 ;;
+          	esac
+          	cid=$(docker create --platform "linux/$arch" "${IMAGE}@${child}")
+          	got=$(docker cp "$cid:/usr/local/bin/sessionlayer-gateway" - | tar -xO | sha256sum | cut -d' ' -f1)
+          	docker rm "$cid" >/dev/null
+          	[ -n "$want" ] && [ "$got" = "$want" ] \
+          		|| { echo "::error::linux/$arch image binary is $got, not the release job's ${want:-<none>}"; exit 1; }
+          	echo "linux/$arch: label $label, --version-json $embedded, binary $got"
           done
 
           # 6. Exact version tags only (Q-14): no latest, 1 or 1.0, ever. The other
@@ -525,7 +580,7 @@ jobs:
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
       (needs.verify.result == 'success' || (github.event_name != 'push' && needs.verify.result == 'skipped'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -605,7 +660,7 @@ jobs:
   verify-chart:
     needs: [preflight, chart]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -687,7 +742,7 @@ jobs:
   publish:
     needs: [preflight, release, verify, verify-chart]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write

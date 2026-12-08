@@ -58,7 +58,8 @@ It needs about 4 GB of free memory and `kind`, `kubectl`, `helm`, `docker`,
 Build each image from the root of its own repo, then run the harness from this one:
 
 ```bash
-# in ControlPlane, Gateway, Agent and Dashboard respectively
+# in ControlPlane, Gateway, Agent and Dashboard respectively; in Gateway, first
+# build the binary the Dockerfile copies: scripts/release-build.sh dist amd64
 docker build -t localhost/sessionlayer/<controlplane|gateway|agent|dashboard>:kind -f deploy/Dockerfile .
 
 # in Gateway

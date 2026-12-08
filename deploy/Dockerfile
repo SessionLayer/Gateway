@@ -1,47 +1,24 @@
 # SessionLayer Gateway - hardened production image.
 #
-# Both base images are pinned to their multi-arch INDEX digest. A per-platform
+# Nothing is compiled here. scripts/release-build.sh builds the binaries inside
+# its digest-pinned build image, and this file copies them in as they are, so
+# the image runs exactly the bytes that were built and checked there: a
+# release's linux/amd64 image carries the release asset itself, and the release
+# workflow checks both platforms' binaries against the digests it built. Build
+# them first, from the repository root:
+#
+#   scripts/release-build.sh dist          # both platforms; `dist amd64` for one
+#   docker build -f deploy/Dockerfile -t sessionlayer/gateway:dev .
+#
+# The base image is pinned to its multi-arch INDEX digest. A per-platform
 # manifest digest would resolve on one architecture and fail the build on the
-# other; the human tag is kept alongside for legibility. Keep the rust tag equal
-# to rust-toolchain.toml's channel - when they diverge the build still succeeds,
-# because rustup honours the toml and fetches the pinned toolchain over the
-# network, so the drift is invisible while defeating the pinned builder.
+# other; the human tag is kept alongside for legibility.
 
-FROM --platform=$BUILDPLATFORM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS build
-
-# protoc: build.rs generates the CP<->GW gRPC stubs via tonic-prost-build.
-# The aarch64 cross toolchain is installed unconditionally so both target builds
-# share one layer; libc6-dev-arm64-cross supplies the target sysroot headers,
-# without which ring's C falls back to the host /usr/include and fails to compile.
-RUN apt-get update \
- && apt-get install --no-install-recommends -y \
-      protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
- && rm -rf /var/lib/apt/lists/*
-
-ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
-    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-
-WORKDIR /src
-COPY . .
-
-ARG TARGETARCH
-ENV CARGO_INCREMENTAL=0 \
-    RUSTFLAGS="-C strip=symbols"
-# The cache ids are per-architecture because buildx runs the two platform builds
-# concurrently and cargo takes a whole-directory lock.
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=gateway-registry-$TARGETARCH \
-    --mount=type=cache,target=/src/target,id=gateway-target-$TARGETARCH \
-    set -eu; \
-    case "$TARGETARCH" in \
-      amd64) triple=x86_64-unknown-linux-gnu ;; \
-      arm64) triple=aarch64-unknown-linux-gnu ;; \
-      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac; \
-    rustup target add "$triple"; \
-    cargo build --release --locked --target "$triple" --bin sessionlayer-gateway; \
-    install -D "target/$triple/release/sessionlayer-gateway" /out/sessionlayer-gateway; \
-    install -d -o 65532 -g 65532 /out/rootfs/var/lib/sessionlayer-gateway
+# An empty directory for the data volume, copied below with --chown so that only
+# the directory itself is owned by the runtime user, and /var and /var/lib stay
+# root's.
+FROM scratch AS data
+WORKDIR /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:adcd20c7b4c988b73cbfbddb26d2eee574571e6d7c9ffea29b3821e0690efb77
 
@@ -54,10 +31,12 @@ LABEL org.opencontainers.image.title="SessionLayer Gateway" \
       org.opencontainers.image.version="$VERSION" \
       org.opencontainers.image.revision="$REVISION"
 
-COPY --from=build /out/sessionlayer-gateway /usr/local/bin/sessionlayer-gateway
-# Carries the 65532 ownership, so an anonymous volume or a PVC without an fsGroup
-# still lands writable for the runtime user.
-COPY --from=build /out/rootfs/ /
+ARG TARGETARCH
+# --chmod because an artifact upload between workflow jobs drops the mode bits.
+COPY --chmod=0755 dist/linux-${TARGETARCH}/sessionlayer-gateway /usr/local/bin/sessionlayer-gateway
+# Owned by 65532, so an anonymous volume or a PVC without an fsGroup still lands
+# writable for the runtime user.
+COPY --from=data --chown=65532:65532 /data/ /var/lib/sessionlayer-gateway/
 
 VOLUME ["/var/lib/sessionlayer-gateway"]
 

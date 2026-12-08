@@ -15,3 +15,6 @@ SHA256SUMS
 # Python bytecode from the full-stack harness helpers
 __pycache__/
 *.pyc
+
+# Binaries from scripts/release-build.sh, which deploy/Dockerfile copies
+/dist/
