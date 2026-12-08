@@ -73,11 +73,12 @@ jobs:
           repository: ${{ matrix.repository }}
           ref: ${{ matrix.ref }}
 
-      # The ControlPlane image build runs mvnw, which makes one download attempt for
-      # the Maven distribution. Restore it from the cache, keyed on the wrapper
-      # properties, or fetch it here with retries, and seed the build with it through
-      # the maven-wrapper-dists build context of the CP's deploy/Dockerfile. A CP ref
-      # whose Dockerfile predates that context ignores it.
+      # The ControlPlane build runs mvnw, which makes one download attempt for the
+      # Maven distribution. Restore it from the cache, keyed on the wrapper
+      # properties, or fetch it here with retries, and seed the build with it: as
+      # MAVEN_WRAPPER_DISTS for a CP ref whose scripts/release-build.sh builds the
+      # jar, or through the maven-wrapper-dists build context of a CP
+      # deploy/Dockerfile that still runs Maven. A ref that has neither ignores it.
       - name: Cache the Maven distribution
         if: matrix.component == 'controlplane'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -106,8 +107,12 @@ jobs:
       # image build: it copies what the repository's scripts/release-build.sh
       # builds in its pinned build image, as the release image does. Every such
       # script takes the same arguments. A ref whose Dockerfile still builds its
-      # own artifact is built as it is.
+      # own artifact is built as it is. The Control Plane's build is seeded with
+      # the Maven distribution fetched above, so it does not depend on Maven
+      # Central serving it again (the other components' scripts ignore it).
       - name: Build what the ${{ matrix.component }} image copies
+        env:
+          MAVEN_WRAPPER_DISTS: ${{ steps.maven-wrapper.outputs.dists }}
         run: |
           if [ -x scripts/release-build.sh ] && grep -Eq '^(COPY|ADD) .*dist/' deploy/Dockerfile; then
             scripts/release-build.sh dist amd64
