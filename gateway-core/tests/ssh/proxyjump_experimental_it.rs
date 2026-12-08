@@ -72,8 +72,8 @@ async fn enabling_proxy_jump_logs_the_experimental_gaps_at_startup() {
     for gap in [
         "ssh -L is unavailable",
         "skip per-channel admission",
+        "only access is break-glass",
         "outside the connection caps",
-        "no test through a real Control Plane",
         "@cert-authority",
     ] {
         assert!(EXPERIMENTAL_WARNING.contains(gap), "missing gap: {gap}");
@@ -83,5 +83,11 @@ async fn enabling_proxy_jump_logs_the_experimental_gaps_at_startup() {
     assert!(
         !EXPERIMENTAL_WARNING.contains("any principal"),
         "the host-certificate gap is closed"
+    );
+    // Closed: the full-stack ProxyJump leg proves a deny rule and a lock refuse a hop
+    // through a real Control Plane.
+    assert!(
+        !EXPERIMENTAL_WARNING.contains("no test through a real Control Plane"),
+        "the hop-enforcement test gap is closed"
     );
 }

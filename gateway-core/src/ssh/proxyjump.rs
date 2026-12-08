@@ -25,8 +25,8 @@ use crate::telemetry::metrics::{self, UnreachableReason};
 pub const EXPERIMENTAL_WARNING: &str = "ssh.proxy_jump.enabled is EXPERIMENTAL and outside the 1.0 compatibility promise. While it is on: \
 (1) ssh -L is unavailable, because every direct-tcpip request is taken as a jump hop; \
 (2) jump hops skip per-channel admission; \
-(3) hops are outside the connection caps and each gets a fresh authentication-attempt budget; \
-(4) deny and lock enforcement on hops has no test through a real Control Plane. \
+(3) an identity whose only access is break-glass cannot use ProxyJump and connects without -J; \
+(4) hops are outside the connection caps and each gets a fresh authentication-attempt budget. \
 Clients must trust the host CA with an @cert-authority line in known_hosts.";
 
 const CERT_REFRESH_SKEW_SECS: u64 = 60;

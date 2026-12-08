@@ -3823,7 +3823,7 @@ print(sum(1 for e in items if (e.get("detail") or {}).get("principals") == os.en
 # other CA refuses it. The Gateway runs with ssh.proxy_jump.enabled only for this leg.
 assert_proxy_jump() {
   log "ProxyJump: ssh -J through the Gateway, the inner hop verified against the host CA alone"
-  local host_ca other_ca signed allowed denied lock_id deadline before after out rc marker="PROXYJUMP_OK_$$"
+  local host_ca other_ca signed allowed denied lock_id deny_id deadline before after out rc marker="PROXYJUMP_OK_$$"
   restart_gateway_with_proxy_jump true
   mint_admin_token
   host_ca="$(json_get "$(api_ok GET /v1/cas/host/public-key)" opensshPublicKey)"
@@ -3869,6 +3869,24 @@ print(json.dumps({"target": {"identities": [sys.argv[1]]}, "reason": "fullstack:
     sleep 1
   done
 
+  # A data-plane deny rule for the identity on the node is checked in the hop decision too:
+  # refused, with no certificate. The rule is then deleted.
+  signed="$(host_cert_signatures "$NODE_NAME")"; denied="$(hop_decisions denied)"
+  deny_id="$(json_get "$(api_ok POST /v1/rules "$(IDENTITY="$CLIENT_IDENTITY" LOGIN="$NODE_LOGIN" python3 -c '
+import json, os
+print(json.dumps({"name": "fullstack-proxyjump-deny",
+                  "identitySelector": {"identities": [os.environ["IDENTITY"]]},
+                  "nodeLabelSelector": {"env": {"op": "eq", "value": "fullstack"}},
+                  "principals": [os.environ["LOGIN"]],
+                  "effect": "deny"}))')")" id)"
+  [[ -n "$deny_id" ]] || die "POST /v1/rules returned no id for the deny rule"
+  rc=0; out="$(proxyjump_attempt 'echo PROXYJUMP_DENIED_SHOULD_NOT_RUN' "@cert-authority $NODE_NAME $host_ca")" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q PROXYJUMP_DENIED_SHOULD_NOT_RUN <<<"$out" \
+    || die "a deny rule did not stop a ProxyJump hop: $out"
+  [[ "$(hop_decisions denied)" -gt "$denied" && "$(host_cert_signatures "$NODE_NAME")" -eq "$signed" ]] \
+    || die "the denied identity's hop was not refused at the hop decision, or a certificate was still signed"
+  api_ok DELETE "/v1/rules/$deny_id" >/dev/null
+
   ssh-keygen -t ed25519 -N '' -f "$WORKDIR/other-ca" -q -C other-ca
   other_ca="$(cut -d' ' -f1,2 "$WORKDIR/other-ca.pub")"
   rc=0; out="$(proxyjump_attempt 'echo PROXYJUMP_OTHER_CA_SHOULD_NOT_RUN' "@cert-authority $NODE_NAME $other_ca")" || rc=$?
@@ -3878,7 +3896,7 @@ print(json.dumps({"target": {"identities": [sys.argv[1]]}, "reason": "fullstack:
     || die "the hop was refused, but not by the client's host-key check: $out"
 
   restart_gateway_with_proxy_jump false
-  ok "ProxyJump: ssh -J ran a session through the Gateway's inner hop after an allowed hop decision; its host certificate, signed by the host CA for $NODE_NAME, was verified with no TOFU; an unregistered name and a locked identity were refused at the hop decision with no certificate; a client trusting another CA refused the hop"
+  ok "ProxyJump: ssh -J ran a session through the Gateway's inner hop after an allowed hop decision; its host certificate, signed by the host CA for $NODE_NAME, was verified with no TOFU; an unregistered name, a locked identity and a deny rule were each refused at the hop decision with no certificate; a client trusting another CA refused the hop"
 }
 
 # ── With the real CP DOWN, a new session must fail CLOSED - never fail-open. LAST case
@@ -3920,7 +3938,7 @@ $(printf '\033[32m========================================================\033[0
                   with the key alone; after a revoke the key fell back to the device flow
   ProxyJump     : ssh -J ran through the Gateway's inner hop after an allowed hop decision,
                   its host certificate signed by the host CA and verified with no TOFU; an
-                  unregistered name and a locked identity got no certificate; another CA was refused
+                  unregistered name, a lock and a deny rule got no certificate; another CA was refused
   Recording     : exported over REST and opened with the offline customer private key
   IdP groups    : membership from the CP's own snapshot of an OIDC double's tokens: a
                   device-flow sign-in let alice in (${GROUPS_DEVICE_ALLOW_SECS}s after approval) and
