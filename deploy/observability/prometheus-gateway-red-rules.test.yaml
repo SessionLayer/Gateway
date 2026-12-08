@@ -1,0 +1,64 @@
+# promtool test rules deploy/observability/prometheus-gateway-red-rules.test.yaml
+#
+# The pushed gauge arrives once per OTLP push and the collector keeps exporting the
+# last value until the next one, so a scrape every 15s sees each value several times.
+rule_files:
+  - prometheus-gateway-red-rules.yaml
+
+# Rules evaluated every 15s, the common setting and the one under which a single
+# unhealthy push used to page.
+evaluation_interval: 15s
+
+tests:
+  # A reconnect blip: one push reports the feed down, the next reports it back. That
+  # is four unhealthy scrapes in a row, and it must never page.
+  - interval: 15s
+    input_series:
+      - series: 'sessionlayer_gateway_lock_feed_healthy{service_name="sessionlayer-gateway",instance="gw-1"}'
+        values: '1x40 0x3 1x80'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: GatewayLockFeedUnhealthy
+        exp_alerts: []
+      # Where min_over_time with `for: 5m` fired: the blip kept it true from 10m15s.
+      - eval_time: 15m15s
+        alertname: GatewayLockFeedUnhealthy
+        exp_alerts: []
+      - eval_time: 15m30s
+        alertname: GatewayLockFeedUnhealthy
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GatewayLockFeedUnhealthy
+        exp_alerts: []
+
+  # A feed that stays down from 2m15s: unhealthy for the whole 5m window from 7m15s,
+  # and firing a minute after that.
+  - interval: 15s
+    input_series:
+      - series: 'sessionlayer_gateway_lock_feed_healthy{service_name="sessionlayer-gateway",instance="gw-1"}'
+        values: '1x8 0x80'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: GatewayLockFeedUnhealthy
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: GatewayLockFeedUnhealthy
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service_name: sessionlayer-gateway
+              instance: gw-1
+            exp_annotations:
+              summary: "Gateway lock feed unhealthy - deny-list stream from the Control Plane is down"
+              description: "The pushed deny-list stream has been down for 5m on gw-1. The Gateway fails closed on what it cannot verify, so new registrations and agent dial-backs are being refused. Check the CP gRPC endpoint (:9443) and the LockFeed stream; persistent means the CP is down or the network is partitioned."
+              runbook_url: "https://github.com/SessionLayer/Documentation/blob/main/docs/operations/gateway-runbook.md#session-and-lock-feed-reasons"
+
+  # The feed comes back: the alert resolves once a healthy sample is in the window.
+  - interval: 15s
+    input_series:
+      - series: 'sessionlayer_gateway_lock_feed_healthy{service_name="sessionlayer-gateway",instance="gw-1"}'
+        values: '1x8 0x40 1x40'
+    alert_rule_test:
+      - eval_time: 13m
+        alertname: GatewayLockFeedUnhealthy
+        exp_alerts: []

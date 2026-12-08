@@ -619,11 +619,26 @@ jobs:
           helm package "$CHART" -d "$RUNNER_TEMP/packaged"
           ls -l "$RUNNER_TEMP/packaged"
 
+  # The alert rules' unit tests: a reconnect blip must not page, an outage must.
+  alert-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: promtool test rules
+        run: >-
+          docker run --rm --entrypoint promtool
+          -v "$PWD/deploy/observability:/obs:ro" -w /obs
+          prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+          test rules prometheus-gateway-red-rules.test.yaml
+
   # A failed nightly run on main opens one tracking issue labelled
   # nightly-failure, or comments on the one already open, so a red night is seen
   # the next morning. 1.0 needs seven green nights in a row before rc.1 (EC-7).
   nightly-failure:
-    needs: [gate, image, chart]
+    needs: [gate, image, chart, alert-rules]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
