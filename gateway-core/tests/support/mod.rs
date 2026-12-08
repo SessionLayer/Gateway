@@ -333,6 +333,11 @@ struct MockState {
     breakglass_sk_flags: Mutex<Vec<Option<u32>>>,
     negotiate_calls: std::sync::atomic::AtomicUsize,
     pins: Mutex<HashMap<String, ResolvedRecord>>,
+    /// Live pin tokens minted by OTP and device-flow resolutions: token -> (gateway, identity).
+    /// Single-use, consumed by the Authorize that carries one (FR-AUTH-10).
+    pin_tokens: Mutex<HashMap<String, (String, String)>>,
+    /// Auto pins refused, as (fingerprint, reason): the real CP's `pin.create` denied rows.
+    auto_pin_refusals: Mutex<Vec<(String, String)>>,
     otps: Mutex<HashMap<String, ResolvedRecord>>,
     device_flow_template: Mutex<Option<DeviceFlowTemplate>>,
     device_flow_targets: Mutex<Vec<(String, String)>>,
@@ -379,6 +384,8 @@ struct MockState {
 
     node_name_to_id: Mutex<HashMap<String, String>>,
     authorize_requests: Mutex<Vec<AuthorizeRequest>>,
+    /// The source_ip of every ResolveOtp, in order.
+    resolve_otp_sources: Mutex<Vec<String>>,
 
     /// Every credential scope this mock has handed out, keyed by identity. Ground
     /// truth for the Authorize-side assertion that the Gateway forwarded the scope of
@@ -409,6 +416,59 @@ struct LeaseRecord {
 }
 
 impl MockState {
+    /// A single-use pin token for a successful OTP or device-flow resolution, bound to the
+    /// calling Gateway and the resolved identity; none for a failed one.
+    fn mint_pin_token(&self, gateway_id: &str, identity: &ResolvedIdentity) -> String {
+        if !identity.resolved {
+            return String::new();
+        }
+        let token = random_token("pin");
+        self.pin_tokens.lock().unwrap().insert(
+            token.clone(),
+            (gateway_id.to_string(), identity.identity.clone()),
+        );
+        token
+    }
+
+    /// Consumes the request's pin token, whatever comes next; true only when it was live and
+    /// bound to this Gateway and identity, and the request named a fingerprint.
+    fn consume_pin_token(&self, gateway_id: &str, r: &AuthorizeRequest) -> bool {
+        if r.pin_token.is_empty() {
+            return false;
+        }
+        let bound = self.pin_tokens.lock().unwrap().remove(&r.pin_token);
+        bound.is_some_and(|(gid, identity)| gid == gateway_id && identity == r.identity)
+            && !r.pin_public_key_fingerprint.is_empty()
+    }
+
+    /// The auto pin the real CP creates on ALLOW: the request's identity and source, the
+    /// allowed login as principal. Nothing here comes from the pin fields but the key. Like
+    /// the real CP, it refuses a fingerprint registered as a break-glass credential, and the
+    /// decision stands.
+    fn auto_pin(&self, r: &AuthorizeRequest) {
+        let break_glass = self.break_glass_keys.lock().unwrap().keys().any(|blob| {
+            ssh_key::PublicKey::from_bytes(blob).is_ok_and(|k| {
+                k.fingerprint(ssh_key::HashAlg::Sha256).to_string() == r.pin_public_key_fingerprint
+            })
+        });
+        if break_glass {
+            self.auto_pin_refusals.lock().unwrap().push((
+                r.pin_public_key_fingerprint.clone(),
+                "fingerprint_is_breakglass_credential".to_string(),
+            ));
+            return;
+        }
+        self.pins.lock().unwrap().insert(
+            r.pin_public_key_fingerprint.clone(),
+            ResolvedRecord {
+                identity: r.identity.clone(),
+                principals: vec![r.requested_principal.clone()],
+                groups: Vec::new(),
+                source_ip: Some(r.source_ip.clone()),
+            },
+        );
+    }
+
     fn resolve_gateway_id(&self, presented_leaf: &[u8]) -> Result<String, Status> {
         *self.last_presented_leaf.lock().unwrap() = Some(presented_leaf.to_vec());
         let gws = self.gateways.lock().unwrap();
@@ -992,9 +1052,13 @@ impl OuterLegAuth for MockSvc {
         &self,
         request: Request<ResolveOtpRequest>,
     ) -> Result<Response<ResolveOtpResponse>, Status> {
-        require_gateway(&request, self)?;
+        let gid = require_gateway(&request, self)?;
         resolve_down(self)?;
         let r = request.into_inner();
+        self.resolve_otp_sources
+            .lock()
+            .unwrap()
+            .push(r.source_ip.clone());
         let identity = {
             let mut otps = self.otps.lock().unwrap();
             match otps.get(&r.otp) {
@@ -1005,9 +1069,10 @@ impl OuterLegAuth for MockSvc {
                 _ => not_resolved(),
             }
         };
+        let pin_token = self.mint_pin_token(&gid, &identity);
         Ok(Response::new(ResolveOtpResponse {
             identity: Some(identity),
-            pin_token: String::new(),
+            pin_token,
         }))
     }
 
@@ -1050,7 +1115,7 @@ impl OuterLegAuth for MockSvc {
         &self,
         request: Request<PollDeviceFlowRequest>,
     ) -> Result<Response<PollDeviceFlowResponse>, Status> {
-        require_gateway(&request, self)?;
+        let gid = require_gateway(&request, self)?;
         resolve_down(self)?;
         let r = request.into_inner();
         let mut flows = self.device_flows.lock().unwrap();
@@ -1087,10 +1152,16 @@ impl OuterLegAuth for MockSvc {
         } else {
             (DeviceFlowStatus::Pending, not_resolved())
         };
+        drop(flows);
+        let pin_token = if status == DeviceFlowStatus::Approved {
+            self.mint_pin_token(&gid, &identity)
+        } else {
+            String::new()
+        };
         Ok(Response::new(PollDeviceFlowResponse {
             status: status as i32,
             identity: Some(identity),
-            pin_token: String::new(),
+            pin_token,
         }))
     }
 
@@ -1403,6 +1474,8 @@ impl Authorization for MockSvc {
         }
         let mut r = request.into_inner();
         self.authorize_requests.lock().unwrap().push(r.clone());
+        // Consumed by any Authorize that carries it, as the real CP does: a replay finds nothing.
+        let pin_grant = self.consume_pin_token(&gid, &r);
         self.check_credential_scope_forwarded(&r)?;
         // Name resolution is server-side authoritative: resolve
         // node_name to the node's id/key and IGNORE the client-asserted node_id, so a
@@ -1434,6 +1507,9 @@ impl Authorization for MockSvc {
 
         let resp = self.allow_response(&gid, &r, AccessModel::Standing);
         self.create_lease(&r.session_id, &gid);
+        if pin_grant {
+            self.auto_pin(&r);
+        }
         Ok(Response::new(resp))
     }
 
@@ -1934,6 +2010,8 @@ impl MockCpBuilder {
             breakglass_sk_flags: Mutex::new(Vec::new()),
             negotiate_calls: std::sync::atomic::AtomicUsize::new(0),
             pins: Mutex::new(HashMap::new()),
+            pin_tokens: Mutex::new(HashMap::new()),
+            auto_pin_refusals: Mutex::new(Vec::new()),
             otps: Mutex::new(HashMap::new()),
             device_flow_template: Mutex::new(None),
             device_flow_targets: Mutex::new(Vec::new()),
@@ -1974,6 +2052,7 @@ impl MockCpBuilder {
             presence_staleness: self.presence_staleness,
             node_name_to_id: Mutex::new(HashMap::new()),
             authorize_requests: Mutex::new(Vec::new()),
+            resolve_otp_sources: Mutex::new(Vec::new()),
             resolved_scopes: Mutex::new(HashMap::new()),
             ignore_credential_scope: Mutex::new(false),
             leases: Mutex::new(HashMap::new()),
@@ -2226,6 +2305,31 @@ impl MockCp {
     /// then the only thing standing between that allow and the node.
     pub fn set_ignores_credential_scope(&self) {
         *self.state.ignore_credential_scope.lock().unwrap() = true;
+    }
+
+    /// Every Authorize the mock has received, in order.
+    pub fn authorize_requests(&self) -> Vec<AuthorizeRequest> {
+        self.state.authorize_requests.lock().unwrap().clone()
+    }
+
+    /// The source_ip of every ResolveOtp the mock has received, in order.
+    pub fn resolve_otp_sources(&self) -> Vec<String> {
+        self.state.resolve_otp_sources.lock().unwrap().clone()
+    }
+
+    /// The auto pins refused so far, as (fingerprint, reason).
+    pub fn auto_pin_refusals(&self) -> Vec<(String, String)> {
+        self.state.auto_pin_refusals.lock().unwrap().clone()
+    }
+
+    /// The identity a fingerprint is pinned to, if any.
+    pub fn pinned_identity(&self, fingerprint: &str) -> Option<String> {
+        self.state
+            .pins
+            .lock()
+            .unwrap()
+            .get(fingerprint)
+            .map(|p| p.identity.clone())
     }
 
     pub fn last_authorize_request(&self) -> Option<AuthorizeRequest> {

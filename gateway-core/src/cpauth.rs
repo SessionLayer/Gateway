@@ -20,8 +20,8 @@ use crate::pb::{
     PollDeviceFlowResponse, PresenceHeartbeatRequest, PresenceHeartbeatResponse,
     PresenceReleaseRequest, PresenceReleaseResponse, RequestUploadRequest, RequestUploadResponse,
     ResolveBreakglassCodeRequest, ResolveBreakglassKeyRequest, ResolveOtpRequest,
-    ResolvePinRequest, ResolveUserCertRequest, ResolvedIdentity, SessionEndReason,
-    SignGatewayHostCertificateRequest, SignGatewayHostCertificateResponse,
+    ResolveOtpResponse, ResolvePinRequest, ResolveUserCertRequest, ResolvedIdentity,
+    SessionEndReason, SignGatewayHostCertificateRequest, SignGatewayHostCertificateResponse,
 };
 
 /// Why a channel to the Control Plane could not be put to use.
@@ -268,20 +268,20 @@ impl CpAuthClient {
         Ok(resp.identity.unwrap_or_default())
     }
 
+    /// The resolved identity, and on success the single-use pin token that lets the
+    /// Authorize that follows pin the key the client proved it holds (FR-AUTH-10).
     pub async fn resolve_otp(
         &self,
         otp: &str,
         source_ip: &str,
-    ) -> Result<ResolvedIdentity, CpError> {
+    ) -> Result<ResolveOtpResponse, CpError> {
         let otp = otp.to_string();
         let source_ip = source_ip.to_string();
-        let resp = self
-            .call(move |ch| {
-                let req = ResolveOtpRequest { otp, source_ip };
-                async move { OuterLegAuthClient::new(ch).resolve_otp(req).await }
-            })
-            .await?;
-        Ok(resp.identity.unwrap_or_default())
+        self.call(move |ch| {
+            let req = ResolveOtpRequest { otp, source_ip };
+            async move { OuterLegAuthClient::new(ch).resolve_otp(req).await }
+        })
+        .await
     }
 
     pub async fn resolve_break_glass_key(

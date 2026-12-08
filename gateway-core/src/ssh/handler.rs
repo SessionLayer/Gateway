@@ -77,6 +77,48 @@ impl ConnState {
     }
 }
 
+/// Auto-pin after an OTP or device-flow login (FR-AUTH-10, `AuthorizeRequest` fields 11-12).
+///
+/// `proven_key_fingerprint` is set only in `auth_publickey`, which russh calls after it has
+/// verified the client's signature over the session identifier (RFC 4252 §7). A key that was
+/// only offered (`auth_publickey_offered`, the query without a signature) never reaches it, so
+/// a key the client did not prove it holds is never sent: a public key is public. The first
+/// proven key is kept, because that is the one a reconnecting client tries first.
+///
+/// `pin_token` comes only from a successful OTP or device-flow resolution, so a connection
+/// that authenticated any other way has none and never asks for a pin. Both are taken by the
+/// connection's first Authorize, so a re-authorization never sends them again.
+#[derive(Default)]
+struct PinRequest {
+    proven_key_fingerprint: Option<String>,
+    pin_token: Option<Zeroizing<String>>,
+}
+
+impl PinRequest {
+    fn note_proven_key(&mut self, fingerprint: &str) {
+        if self.proven_key_fingerprint.is_none() {
+            self.proven_key_fingerprint = Some(fingerprint.to_string());
+        }
+    }
+
+    fn set_token(&mut self, token: String) {
+        if !token.is_empty() {
+            self.pin_token = Some(Zeroizing::new(token));
+        }
+    }
+
+    /// The `(pin_public_key_fingerprint, pin_token)` pair for the next Authorize: both, or
+    /// neither. Taking it empties the request.
+    fn take(&mut self) -> Option<(String, String)> {
+        let fingerprint = self.proven_key_fingerprint.take();
+        let token = self.pin_token.take();
+        match (fingerprint, token) {
+            (Some(fingerprint), Some(token)) => Some((fingerprint, token.as_str().to_string())),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum AuthMethod {
     UserCert,
@@ -131,6 +173,8 @@ pub struct SshHandler {
     authenticated: Option<Authenticated>,
     break_glass: bool,
     breakglass_token: Option<String>,
+    /// What the connection's first Authorize asks to pin (FR-AUTH-10): see [`PinRequest`].
+    pin_request: std::sync::Mutex<PinRequest>,
     ki: KiState,
     authz: Option<Arc<Authorized>>,
     authz_denied: Option<SshOutcome>,
@@ -225,6 +269,7 @@ impl SshHandler {
             authenticated: None,
             break_glass: false,
             breakglass_token: None,
+            pin_request: std::sync::Mutex::new(PinRequest::default()),
             ki: KiState::Start,
             authz: None,
             authz_denied: None,
@@ -303,6 +348,21 @@ impl SshHandler {
         self.conn.cp_unavailable.store(true, Ordering::SeqCst);
         crate::telemetry::record_span_fail_closed(&self.session_span, "cp_unavailable");
         tracing::warn!(source_ip = %self.source_ip, outcome = "cp_unavailable", method, "CP unreachable during resolution; failing closed");
+    }
+
+    fn pin_request_mut(&mut self) -> &mut PinRequest {
+        self.pin_request
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes the pin request for an Authorize. `decide` borrows `self` immutably, hence the
+    /// lock; it is never contended.
+    fn take_pin_request(&self) -> Option<(String, String)> {
+        self.pin_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn set_authenticated(&mut self, id: ResolvedIdentity, method: AuthMethod) {
@@ -517,8 +577,12 @@ impl SshHandler {
                         return self.hard_reject();
                     }
                     match self.deps.cpauth.resolve_otp(otp, &self.source_ip()).await {
-                        Ok(id) if id.resolved => {
-                            self.set_authenticated(id, AuthMethod::Otp);
+                        Ok(resp) if resp.identity.as_ref().is_some_and(|id| id.resolved) => {
+                            self.pin_request_mut().set_token(resp.pin_token);
+                            self.set_authenticated(
+                                resp.identity.unwrap_or_default(),
+                                AuthMethod::Otp,
+                            );
                             return Auth::Accept;
                         }
                         Ok(_) => {
@@ -621,6 +685,7 @@ impl SshHandler {
                     DeviceFlowStatus::Approved => {
                         let id = resp.identity.unwrap_or_default();
                         if id.resolved {
+                            self.pin_request_mut().set_token(resp.pin_token);
                             self.set_authenticated(id, AuthMethod::DeviceFlow);
                             return Auth::Accept;
                         }
@@ -1179,7 +1244,17 @@ impl SshHandler {
             .resolve_node_id(&target)
             .unwrap_or_default();
 
+        let (pin_public_key_fingerprint, pin_token) = self.take_pin_request().unwrap_or_default();
+        if !pin_public_key_fingerprint.is_empty() {
+            tracing::info!(
+                session_id = %self.session_id,
+                fingerprint = %pin_public_key_fingerprint,
+                "asking the Control Plane to pin the key proven before this OTP or device-flow login"
+            );
+        }
         let req = AuthorizeRequest {
+            pin_public_key_fingerprint,
+            pin_token,
             identity: auth.identity.clone(),
             identity_groups: auth.groups.clone(),
             node_name: target.node.clone(),
@@ -1190,10 +1265,6 @@ impl SshHandler {
             session_id: self.session_id.clone(),
             client: Some(version::component_info()),
             breakglass_token: self.breakglass_token.clone().unwrap_or_default(),
-            // No key is offered for pinning: empty fields create no pin and never
-            // change the decision.
-            pin_public_key_fingerprint: String::new(),
-            pin_token: String::new(),
         };
 
         let resp = match self.deps.cpauth.authorize(req).await {
@@ -1583,15 +1654,23 @@ impl Handler for SshHandler {
         // whether it is provisioned for break-glass -- without tripping the alert path that
         // makes break-glass probing visible. The OTP path already keeps this uniform.
         let mut pin = None;
-        if break_glass_key && !break_glass_assertion_accepted(sk_assertion) {
-            tracing::warn!(
+        // Without user verification a security key never opens a break-glass session. The
+        // Control Plane is still told, with the flags, so that it audits and alerts on a
+        // registered key used without its PIN, and any token it returns is ignored. Most
+        // such keys are ordinary touch-only FIDO2 keys, not break-glass credentials, so the
+        // Gateway logs this at info, not as a refused break-glass attempt.
+        let break_glass_ineligible =
+            break_glass_key && !break_glass_assertion_accepted(sk_assertion);
+        // Decided from what this signature proved: see `auto_pin_candidate`.
+        let pin_candidate = auto_pin_candidate(public_key.algorithm(), sk_assertion);
+        if break_glass_ineligible {
+            tracing::info!(
                 source_ip = %self.source_ip,
                 session_id = %self.session_id,
                 algorithm = %public_key.algorithm().as_str(),
                 sk_flags = sk_assertion.map(|a| a.flags),
-                outcome = "policy_denied",
-                reason = "breakglass_user_verification_missing",
-                "break-glass security key signed without both user presence and user verification; not a break-glass login - trying the pin path"
+                reason = "sk_user_verification_absent",
+                "security key signed without user verification; not eligible for break-glass - trying the pin path"
             );
             let (bg, resolved_pin) = self
                 .resolve_break_glass_and_pin(public_key, &fingerprint, sk_assertion)
@@ -1625,14 +1704,23 @@ impl Handler for SshHandler {
             }
             Ok(_) => {
                 tracing::info!(source_ip = %self.source_ip, "offered key is not pinned; degrading");
+                if pin_candidate {
+                    self.pin_request_mut().note_proven_key(&fingerprint);
+                }
                 Ok(self.reject_and_degrade())
             }
             Err(e) if e.is_cp_down() => {
                 self.note_cp_down("publickey-pin");
+                if pin_candidate {
+                    self.pin_request_mut().note_proven_key(&fingerprint);
+                }
                 Ok(self.reject_and_degrade())
             }
             Err(e) => {
                 tracing::warn!(error = %e, source_ip = %self.source_ip, "pin resolution failed; degrading");
+                if pin_candidate {
+                    self.pin_request_mut().note_proven_key(&fingerprint);
+                }
                 Ok(self.reject_and_degrade())
             }
         }
@@ -2154,6 +2242,25 @@ fn security_key_presence_ok(alg: Algorithm, sk_assertion: Option<SkAssertion>) -
     !is_security_key_algorithm(&alg) || sk_assertion.is_some_and(|a| a.user_present())
 }
 
+/// Whether a key whose signature russh verified, and which resolved no pin, may be offered
+/// for auto-pin after an OTP or device-flow login on the same connection (FR-AUTH-10).
+///
+/// A plain key qualifies: its signature proves possession. A security key qualifies only if
+/// its signature asserted user presence (a touch, `security_key_presence_ok`); without that,
+/// the "proof" is a stolen authenticator answering on its own. The hook already refuses such
+/// a signature before this is asked; the check stays here so a pin never depends on that
+/// ordering.
+///
+/// User verification is not required: a touch-only key, the usual FIDO2 setup, qualifies
+/// like any other key the user proved they hold. Whether a key is a registered break-glass
+/// credential is not in its flags, and the Control Plane's break-glass answer never
+/// discloses it, so the Gateway cannot tell and does not try. The Control Plane refuses to
+/// pin any fingerprint registered as a break-glass credential: pinned, a key that needs
+/// user verification for break-glass would get in with a touch alone.
+fn auto_pin_candidate(algorithm: Algorithm, sk_assertion: Option<SkAssertion>) -> bool {
+    security_key_presence_ok(algorithm, sk_assertion)
+}
+
 /// FR-ACC-6 as decided by Q-8=a: a break-glass signature must assert both user
 /// presence and user verification. `None` (not a security-key signature over the
 /// key) never qualifies.
@@ -2517,6 +2624,44 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_request_needs_both_a_proven_key_and_a_token() {
+        let mut only_key = PinRequest::default();
+        only_key.note_proven_key("SHA256:aaa");
+        assert_eq!(
+            only_key.take(),
+            None,
+            "a proven key without an OTP or device-flow token asks for nothing"
+        );
+
+        let mut only_token = PinRequest::default();
+        only_token.set_token("pin-1".to_string());
+        assert_eq!(
+            only_token.take(),
+            None,
+            "a token without a proven key asks for nothing"
+        );
+
+        let mut empty_token = PinRequest::default();
+        empty_token.note_proven_key("SHA256:aaa");
+        empty_token.set_token(String::new());
+        assert_eq!(empty_token.take(), None, "an empty token is no token");
+    }
+
+    #[test]
+    fn a_pin_request_keeps_the_first_proven_key_and_is_taken_once() {
+        let mut req = PinRequest::default();
+        req.note_proven_key("SHA256:first");
+        req.note_proven_key("SHA256:second");
+        req.set_token("pin-1".to_string());
+        assert_eq!(
+            req.take(),
+            Some(("SHA256:first".to_string(), "pin-1".to_string())),
+            "the first key the client proved is the one it tries first on reconnect"
+        );
+        assert_eq!(req.take(), None, "a re-authorization never sends it again");
+    }
+
+    #[test]
     fn the_session_deadline_only_ever_moves_earlier() {
         assert_eq!(earliest_deadline(0, 0), 0, "no deadline yet");
         assert_eq!(earliest_deadline(0, 1_000), 1_000, "the first deadline");
@@ -2718,6 +2863,35 @@ mod tests {
         }
         // Plain keys carry no FIDO flags; the rule does not apply to them.
         assert!(security_key_presence_ok(Algorithm::Ed25519, None));
+    }
+
+    #[test]
+    fn only_keys_whose_signature_asserted_user_presence_are_auto_pin_candidates() {
+        let sk = |flags| Some(SkAssertion { flags, counter: 1 });
+        assert!(
+            auto_pin_candidate(Algorithm::Ed25519, None),
+            "a plain key's verified signature proves possession"
+        );
+        assert!(
+            auto_pin_candidate(Algorithm::SkEd25519, sk(0x01)),
+            "a touch-only security key, the usual FIDO2 setup"
+        );
+        assert!(
+            auto_pin_candidate(Algorithm::SkEcdsaSha2NistP256, sk(0x05)),
+            "a security key with a touch and a PIN"
+        );
+        assert!(
+            !auto_pin_candidate(Algorithm::SkEd25519, sk(0x04)),
+            "no touch: the authenticator answered on its own"
+        );
+        assert!(
+            !auto_pin_candidate(Algorithm::SkEcdsaSha2NistP256, sk(0x00)),
+            "no flags at all"
+        );
+        assert!(
+            !auto_pin_candidate(Algorithm::SkEd25519, None),
+            "a security key without an assertion"
+        );
     }
 
     #[test]
