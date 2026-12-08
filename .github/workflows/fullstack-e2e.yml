@@ -25,6 +25,7 @@ on:
       - "gateway-core/**"
       - "tests/fullstack/**"
       - "deploy/**"
+      - ".github/workflows/fullstack-e2e.yml"
   schedule:
     - cron: "0 6 * * *"
 
@@ -87,6 +88,31 @@ jobs:
         uses: taiki-e/install-action@a2a5f6e99e1a31540baa0468acfa302cff0f359f # v2
         with:
           tool: protoc
+
+      # mvnw makes one download attempt for the Maven distribution, so a single
+      # failed fetch from Maven Central failed this job. Restore the distribution
+      # from the cache, keyed on the CP's wrapper properties, and on a miss fetch it
+      # with retries before the build.
+      - name: Cache the Maven distribution
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/wrapper/dists
+          key: maven-wrapper-dists-${{ runner.os }}-${{ hashFiles('ControlPlane/.mvn/wrapper/maven-wrapper.properties') }}
+
+      - name: Fetch the Maven distribution
+        working-directory: ControlPlane
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if ./mvnw -B -ntp --version >/dev/null; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::the Maven distribution could not be fetched after 5 attempts"
+              exit 1
+            fi
+            echo "::warning::fetching the Maven distribution failed (attempt $attempt of 5); retrying"
+            sleep $((attempt * 15))
+          done
 
       - name: Build the real CP boot jar
         working-directory: ControlPlane
