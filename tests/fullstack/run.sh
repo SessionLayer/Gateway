@@ -3758,6 +3758,89 @@ restart_gateway() {
   ok "the Gateway restarted on its persisted identity and carried a session"
 }
 
+# Stops the Gateway with SIGTERM and waits for the process to exit.
+stop_gateway() {
+  local deadline
+  kill -TERM "$GW_PID" 2>/dev/null || true
+  deadline=$((SECONDS + 60))
+  while kill -0 "$GW_PID" 2>/dev/null; do
+    [[ $SECONDS -lt $deadline ]] || die "the Gateway did not exit within 60s of SIGTERM"
+    sleep 1
+  done
+}
+
+# Restarts the Gateway with ssh.proxy_jump.enabled set to $1 (true or false).
+restart_gateway_with_proxy_jump() {
+  stop_gateway
+  python3 - "$WORKDIR/gateway.json" "$1" <<'PY' || die "could not set ssh.proxy_jump.enabled in gateway.json"
+import json, sys
+path, enabled = sys.argv[1], sys.argv[2] == "true"
+with open(path) as f:
+    cfg = json.load(f)
+cfg["ssh"]["proxy_jump"] = {"enabled": enabled}
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+PY
+  restart_gateway
+}
+
+# `ssh -J` through the Gateway to $NODE_LOGIN@$NODE_NAME, running $1. The jump host (the
+# Gateway's own front door) is not what is under test, so its key is not checked. The inner
+# host is checked strictly against $2, the only known_hosts the client has for it.
+proxyjump_attempt() {
+  docker run --rm --network host -v "$WORKDIR/client_key:/mnt/client_key:ro" -e KNOWN_HOSTS="$2" \
+    --entrypoint sh "$CLIENT_IMAGE" -c "
+    cp /mnt/client_key /root/k && chmod 600 /root/k && printf '%s\n' \"\$KNOWN_HOSTS\" > /root/known_hosts && \
+    printf '%s\n' 'Host sl-gateway' '  HostName 127.0.0.1' '  Port $FS_GW_SSH_PORT' '  User jump' \
+      '  StrictHostKeyChecking no' '  UserKnownHostsFile /dev/null' \
+      'Host $NODE_NAME' '  ProxyJump sl-gateway' '  StrictHostKeyChecking yes' '  UserKnownHostsFile /root/known_hosts' \
+      'Host *' '  IdentityFile /root/k' '  IdentitiesOnly yes' '  PreferredAuthentications publickey' \
+      '  BatchMode yes' '  ConnectTimeout 25' > /root/ssh_config && \
+    timeout 60 ssh -F /root/ssh_config '$NODE_LOGIN@$NODE_NAME' '$1' < /dev/null" 2>&1
+}
+
+host_cert_signatures() {
+  api_ok GET "/v1/audit-events?action=gateway.host_cert.sign&outcome=success" | PRINCIPAL="$1" python3 -c '
+import json, os, sys
+items = json.load(sys.stdin).get("items") or []
+print(sum(1 for e in items if (e.get("detail") or {}).get("principals") == os.environ["PRINCIPAL"]))'
+}
+
+# ── FR-ADDR-1 ProxyJump (experimental, off by default): `ssh -J gw deploy@web-01`. The Gateway
+# terminates the inner hop itself and presents a host certificate that the Control Plane's
+# host CA signs for the node. A client that trusts only that CA (an @cert-authority line,
+# StrictHostKeyChecking yes) verifies the hop with no trust-on-first-use; one that trusts any
+# other CA refuses it. The Gateway runs with ssh.proxy_jump.enabled only for this leg.
+assert_proxy_jump() {
+  log "ProxyJump: ssh -J through the Gateway, the inner hop verified against the host CA alone"
+  local host_ca other_ca signed before after out rc marker="PROXYJUMP_OK_$$"
+  restart_gateway_with_proxy_jump true
+  mint_admin_token
+  host_ca="$(json_get "$(api_ok GET /v1/cas/host/public-key)" opensshPublicKey)"
+  [[ -n "$host_ca" ]] || die "the Control Plane exports no host CA public key"
+
+  signed="$(host_cert_signatures "$NODE_NAME")"
+  before="$(gateway_log_plain | grep -c 'ProxyJump: terminating inner hop' || true)"
+  out="$(proxyjump_attempt "echo $marker" "@cert-authority $NODE_NAME $host_ca")" \
+    || die "a ProxyJump session verified against the host CA failed:\n$out\n--- gateway.log ---\n$(tail -20 "$WORKDIR/gateway.log")"
+  grep -q "$marker" <<<"$out" || die "the ProxyJump session did not run its command: $out"
+  after="$(gateway_log_plain | grep -c 'ProxyJump: terminating inner hop' || true)"
+  [[ "$after" -gt "$before" ]] || die "the session ran, but gateway.log shows no ProxyJump inner hop: the jump was not terminated at the Gateway"
+  [[ "$(host_cert_signatures "$NODE_NAME")" -gt "$signed" ]] \
+    || die "the CP recorded no gateway.host_cert.sign for $NODE_NAME"
+
+  ssh-keygen -t ed25519 -N '' -f "$WORKDIR/other-ca" -q -C other-ca
+  other_ca="$(cut -d' ' -f1,2 "$WORKDIR/other-ca.pub")"
+  rc=0; out="$(proxyjump_attempt 'echo PROXYJUMP_OTHER_CA_SHOULD_NOT_RUN' "@cert-authority $NODE_NAME $other_ca")" || rc=$?
+  [[ $rc -ne 0 ]] && ! grep -q PROXYJUMP_OTHER_CA_SHOULD_NOT_RUN <<<"$out" \
+    || die "a client trusting a different CA accepted the ProxyJump hop: $out"
+  grep -qi 'host key verification failed' <<<"$out" \
+    || die "the hop was refused, but not by the client's host-key check: $out"
+
+  restart_gateway_with_proxy_jump false
+  ok "ProxyJump: ssh -J ran a session through the Gateway's inner hop, whose host certificate the CP's host CA signed for $NODE_NAME and the client verified with no TOFU; a client trusting another CA refused the hop"
+}
+
 # ── With the real CP DOWN, a new session must fail CLOSED - never fail-open. LAST case
 # (it kills the CP). The full-stack proves this in a way MockCp cannot: a real dead decision plane.
 assert_cp_down() {
@@ -3795,6 +3878,8 @@ $(printf '\033[32m========================================================\033[0
   FIDO2 pin     : a touch-only and a verify-required ecdsa-sk key, each proven before a
                   device-flow sign-in, were auto-pinned; the next connection authenticated
                   with the key alone; after a revoke the key fell back to the device flow
+  ProxyJump     : ssh -J ran through the Gateway's inner hop, its host certificate signed by
+                  the host CA and verified by the client with no TOFU; another CA was refused
   Recording     : exported over REST and opened with the offline customer private key
   IdP groups    : membership from the CP's own snapshot of an OIDC double's tokens: a
                   device-flow sign-in let alice in (${GROUPS_DEVICE_ALLOW_SECS}s after approval) and
@@ -4468,6 +4553,7 @@ main() {
   assert_vault_user_cert_login
   assert_auto_pin
   assert_sk_user_cert_login
+  assert_proxy_jump
 
   start_groups_leg
   assert_groups_device_flow_allow
