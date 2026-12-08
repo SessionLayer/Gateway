@@ -243,6 +243,17 @@ jobs:
           fi
           echo "no shell in the final layer"
 
+          # The data directory is the runtime user's, so an anonymous volume or a
+          # PVC without an fsGroup lands writable; its parents stay root's.
+          cid=$(docker create "$IMG")
+          owners=$(docker export "$cid" | tar --numeric-owner -tvf - \
+            | awk '$6 == "var/" || $6 == "var/lib/" || $6 == "var/lib/sessionlayer-gateway/" { print $1, $2, $6 }')
+          docker rm "$cid" >/dev/null
+          printf '%s\n' "$owners"
+          want=$(printf '%s\n' 'drwxr-xr-x 0/0 var/' 'drwxr-xr-x 0/0 var/lib/' 'drwxr-xr-x 65532/65532 var/lib/sessionlayer-gateway/')
+          [ "$owners" = "$want" ] \
+            || { echo "::error::expected only /var/lib/sessionlayer-gateway owned by 65532:65532, under root-owned /var and /var/lib"; exit 1; }
+
           labels=$(docker image inspect -f '{{json .Config.Labels}}' "$IMG")
           for key in title description source licenses version revision; do
             value=$(printf '%s' "$labels" | jq -r --arg k "org.opencontainers.image.$key" '.[$k] // ""')
