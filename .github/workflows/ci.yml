@@ -403,6 +403,15 @@ jobs:
             *) echo "::error::image.digest did not win over image.tag: $ref"; exit 1 ;;
           esac
 
+      # W-99: every container of every rendered workload runs as a numeric
+      # non-root UID with a read-only root filesystem, a RuntimeDefault seccomp
+      # profile and no capabilities, behind a NetworkPolicy. The self-test runs
+      # first: a checker that could no longer fail would pass any chart.
+      - name: Assert the rendered pod hardening
+        run: |
+          python3 .github/scripts/check-chart-hardening.py --self-test
+          python3 .github/scripts/check-chart-hardening.py "$RUNNER_TEMP"/*.rendered.yaml
+
       - name: Assert the chart refuses an install it must refuse
         run: |
           set -euo pipefail
