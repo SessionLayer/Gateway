@@ -1,7 +1,8 @@
 name: mirror-images
 
 # The image mirror (W-125): every image a SessionLayer repository pins by digest,
-# copied into ghcr.io/sessionlayer/mirror/ at the same digest, so an upstream
+# copied into the one repository ghcr.io/sessionlayer/mirror at the same digest
+# (one package for the owner to make public), so an upstream
 # deletion (as MinIO's was) or a Docker Hub rate limit cannot break CI. The list is
 # .github/mirror-images.txt. A pull request that changes it checks that every entry
 # is pinned and still resolves upstream; main copies whatever the mirror lacks.
@@ -73,10 +74,12 @@ jobs:
       - name: Copy what the mirror lacks
         run: .github/scripts/mirror-images.sh --copy
 
-      - name: List the mirror's packages
+      - name: List what the mirror holds
         run: |
           {
             echo "### ghcr.io/sessionlayer/mirror"
             echo
-            .github/scripts/mirror-images.sh --list | awk '{print $2}' | sed 's/@.*//' | sort -u | sed 's/^/- /'
+            echo "| upstream | mirror |"
+            echo "|---|---|"
+            .github/scripts/mirror-images.sh --list | awk '{print "| `" $1 "` | `" $2 "` |"}'
           } >> "$GITHUB_STEP_SUMMARY"

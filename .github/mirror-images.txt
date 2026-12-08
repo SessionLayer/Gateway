@@ -1,13 +1,17 @@
 # Every image a SessionLayer repository pins by digest (W-9), copied by
-# .github/workflows/mirror-images.yml into ghcr.io/sessionlayer/mirror/ at the same
+# .github/workflows/mirror-images.yml into ghcr.io/sessionlayer/mirror at the same
 # digest (W-125), so an upstream deletion or rate limit cannot break CI.
 #
-# One upstream reference per line, always with its digest. The tag is kept for the
-# reader; the digest is what is copied. The mirror path is the upstream path without
-# its registry host or Docker Hub's library/ prefix:
-#   docker.io/library/postgres:17-alpine@sha256:...  ->  ghcr.io/sessionlayer/mirror/postgres@sha256:...
-#   gcr.io/distroless/cc-debian12:nonroot@sha256:... ->  ghcr.io/sessionlayer/mirror/distroless/cc-debian12@sha256:...
-# Each copy is also tagged sha256-<hex>, so no pinned digest is ever left untagged.
+# One upstream reference per line, always with its digest. Every image goes into
+# the one repository ghcr.io/sessionlayer/mirror, so there is one package to make
+# public. A copy keeps its upstream digest, so a pin moves from
+#   docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066...
+# to
+#   ghcr.io/sessionlayer/mirror:postgres-17-alpine-f9cf3e1f0066@sha256:f9cf3e1f0066...
+# with the same digest. Each copy has two tags: the readable one (the image's
+# owner, none for Docker Hub's official images, its name and its upstream tag),
+# which the last listed digest of that image takes, and the readable one with the
+# digest's first twelve hex digits, which keeps every listed digest tagged.
 #
 # To move a pin: add the new digest here first, let the workflow copy it, then point
 # the repository at the mirror's copy. Remove an old line only when nothing pins it.

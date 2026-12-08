@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# The image mirror (W-125): copies every image in .github/mirror-images.txt into
-# ghcr.io/sessionlayer/mirror/ by digest, so the copy has the upstream digest.
+# The image mirror (W-125): copies every image in .github/mirror-images.txt into the
+# one repository ghcr.io/sessionlayer/mirror, by digest, so each copy keeps its
+# upstream digest.
 #
-#   mirror-images.sh --list      print "<upstream> <mirror>" per entry (no network)
+#   mirror-images.sh --list      print "<upstream> <mirror reference>" per entry
 #   mirror-images.sh --check     validate the list: every entry pinned and well
-#                                formed, no mirror path taken twice by one digest
+#                                formed, no readable tag claimed by two images
 #   mirror-images.sh --resolve   also confirm each upstream digest still resolves
-#   mirror-images.sh --copy      copy every entry the mirror lacks, then verify it
+#   mirror-images.sh --copy      copy every entry the mirror lacks, tag it, verify
 #
 # --resolve and --copy need crane on PATH; --copy also needs crane logged in to
 # ghcr.io with write access to the organization's packages.
@@ -14,19 +15,40 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 LIST=${MIRROR_LIST:-.github/mirror-images.txt}
-PREFIX=${MIRROR_PREFIX:-ghcr.io/sessionlayer/mirror}
+MIRROR=${MIRROR_REPOSITORY:-ghcr.io/sessionlayer/mirror}
 
 die() { echo "::error::$*" >&2; exit 1; }
 
 entries() { sed -e 's/#.*$//' -e 's/[[:space:]]*$//' -e '/^$/d' "$LIST"; }
 
-# docker.io/library/postgres:17-alpine@sha256:<hex> -> postgres
-mirror_path() {
-  local ref=${1%@*} first
-  ref=${ref%:*}
-  first=${ref%%/*}
-  case "$first" in *.*|*:*|localhost) ref=${ref#*/} ;; esac
-  echo "${ref#library/}"
+# The readable tag: the image's owner (none for Docker Hub's official images), its
+# name and its upstream tag.
+#   docker.io/library/postgres:17-alpine@sha256:<hex>  ->  postgres-17-alpine
+#   docker.io/kindest/node:v1.37.0@sha256:<hex>        ->  kindest-node-v1.37.0
+#   docker.io/nagyesta/lowkey-vault@sha256:<hex>       ->  nagyesta-lowkey-vault
+readable_tag() {
+  local ref=${1%@*} path owner name tag=
+  path=${ref#*/}
+  owner=${path%%/*}
+  name=${path##*/}
+  case "$name" in *:*) tag=${name#*:}; name=${name%%:*} ;; esac
+  case "$path" in library/*|"$name"|"$name:"*) owner= ;; esac
+  echo "${owner:+$owner-}${name}${tag:+-$tag}"
+}
+
+# The tag that holds one digest for good: the readable tag and the digest's first
+# twelve hex digits. Not sha256-<hex>: crane writes that form itself, as the OCI
+# referrers tag for an image's attestations, on registries without the referrers API.
+anchor_tag() {
+  local hex=${1#*@sha256:}
+  echo "$(readable_tag "$1")-${hex:0:12}"
+}
+
+# The upstream repository, without its tag or digest: what a readable tag stands for.
+upstream_repository() {
+  local ref=${1%@*} last
+  last=${ref##*/}
+  echo "${ref%/*}/${last%%:*}"
 }
 
 # Retries a command that talks to a registry: a single failed request must not
@@ -42,29 +64,36 @@ retry() {
 }
 
 check() {
-  local bad=0 line digest seen
-  seen=$(mktemp)
+  local bad=0 line claims tag
+  claims=$(mktemp)
   while IFS= read -r line; do
     if ! [[ "$line" =~ ^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]]; then
       echo "::error::$LIST: not a fully qualified reference pinned by digest: $line"
       bad=1
       continue
     fi
-    digest=${line#*@}
-    echo "$(mirror_path "$line")@$digest" >>"$seen"
+    tag=$(readable_tag "$line")
+    if ! [[ "$(anchor_tag "$line")" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+      echo "::error::$LIST: $line makes the invalid tag '$tag'"
+      bad=1
+    fi
+    echo "$tag $(upstream_repository "$line")" >>"$claims"
   done < <(entries)
-  [ -s "$seen" ] || { echo "::error::$LIST lists no image"; bad=1; }
-  if [ -n "$(sort "$seen" | uniq -d)" ]; then
-    echo "::error::$LIST lists the same mirror image twice: $(sort "$seen" | uniq -d | tr '\n' ' ')"
+  [ -s "$claims" ] || { echo "::error::$LIST lists no image"; bad=1; }
+  # Two digests of one image may share a readable tag (the later one keeps it; both
+  # keep their sha256-<hex> tag). Two different images may not.
+  tag=$(sort -u "$claims" | awk '{print $1}' | uniq -d | tr '\n' ' ')
+  if [ -n "$tag" ]; then
+    echo "::error::$LIST: different images would share the readable tag(s): $tag"
     bad=1
   fi
-  rm -f "$seen"
+  rm -f "$claims"
   return "$bad"
 }
 
 case "${1:-}" in
   --list)
-    entries | while IFS= read -r src; do echo "$src $PREFIX/$(mirror_path "$src")@${src#*@}"; done
+    entries | while IFS= read -r src; do echo "$src $MIRROR:$(anchor_tag "$src")@${src#*@}"; done
     ;;
   --check)
     check
@@ -82,20 +111,23 @@ case "${1:-}" in
     check
     entries | while IFS= read -r src; do
       digest=${src#*@}
-      dest="$PREFIX/$(mirror_path "$src")"
-      if [ "$(crane digest "$dest@$digest" 2>/dev/null || true)" = "$digest" ]; then
-        echo "present: $dest@$digest"
-        continue
+      anchor=$(anchor_tag "$src")
+      if [ "$(crane digest "$MIRROR@$digest" 2>/dev/null || true)" = "$digest" ]; then
+        echo "present: $MIRROR@$digest"
+      else
+        # crane copies the manifest as it is, so a multi-platform index keeps its
+        # digest and brings every platform's manifest and layers with it.
+        retry crane copy "$src" "$MIRROR:$anchor" || die "could not copy $src"
       fi
-      # Tagged, so no copy is ever an untagged manifest a cleanup could take.
-      retry crane copy "$src" "$dest:sha256-${digest#sha256:}" || die "could not copy $src"
-      got=$(retry crane digest "$dest@$digest") || die "$dest@$digest is missing after the copy"
-      [ "$got" = "$digest" ] || die "$dest@$digest resolves to $got"
-      echo "copied: $src -> $dest@$digest"
+      retry crane tag "$MIRROR@$digest" "$anchor" || die "could not tag $MIRROR:$anchor"
+      retry crane tag "$MIRROR@$digest" "$(readable_tag "$src")" || die "could not tag $src's copy"
+      got=$(retry crane digest "$MIRROR:$anchor") || die "$MIRROR:$anchor is missing after the copy"
+      [ "$got" = "$digest" ] || die "$MIRROR:$anchor resolves to $got, not $digest"
+      echo "mirrored: $src -> $MIRROR:$anchor@$digest"
     done
     ;;
   *)
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
