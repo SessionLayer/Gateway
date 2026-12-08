@@ -19,6 +19,7 @@ on:
   pull_request:
     paths:
       - "deploy/Dockerfile"
+      - "scripts/release-build.sh"
       - "deploy/helm/**"
       - "tests/kind/**"
       - "tests/fixtures/sshd/**"
@@ -100,6 +101,12 @@ jobs:
             sleep $((attempt * 15))
           done
           echo "dists=$HOME/.m2/wrapper/dists" >> "$GITHUB_OUTPUT"
+
+      # The Gateway's Dockerfile compiles nothing: it copies the binary the
+      # pinned release build makes, as the release image does.
+      - name: Build the Gateway binary in the pinned build image
+        if: matrix.component == 'gateway'
+        run: scripts/release-build.sh dist amd64
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
