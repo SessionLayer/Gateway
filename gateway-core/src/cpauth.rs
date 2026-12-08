@@ -512,15 +512,20 @@ impl CpAuthClient {
         result
     }
 
+    /// Signs the Gateway's ProxyJump host key against an allowed hop decision. The Control
+    /// Plane chooses the principals (the node's registered name); this sends none.
     pub async fn sign_gateway_host_certificate(
         &self,
         host_public_key: Vec<u8>,
-        host_principals: Vec<String>,
+        hop_decision_id: String,
+        node_id: String,
     ) -> Result<SignGatewayHostCertificateResponse, CpError> {
         self.call(move |ch| {
             let req = SignGatewayHostCertificateRequest {
                 host_public_key,
-                host_principals,
+                hop_decision_id,
+                node_id,
+                ..Default::default()
             };
             async move {
                 HostCertSigningClient::new(ch)

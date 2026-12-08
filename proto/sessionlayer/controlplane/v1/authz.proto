@@ -184,14 +184,100 @@ message AuthorizeRequest {
   // lifetime. On DENY no pin is created. A missing, invalid or mismatched token,
   // or a malformed fingerprint, creates no pin and never changes the decision.
   // Neither does a key that has an unrevoked admin pin for this identity (the
-  // admin pin is left as it is), a live pin for another identity, or a
-  // registration as a break-glass credential.
+  // admin pin is left as it is), a registration as a break-glass credential,
+  // or any pin for another identity, live, expired or revoked: a key that was
+  // ever another identity's is never auto-pinned to this one (an admin can
+  // still pin it). A client that signs with a key it does not own, through a
+  // forwarded agent for instance, cannot make it its own.
   // Pins are revoked like any other pin, by an admin individually or for a
   // whole identity, and a Lock denies a pinned key like any other credential.
   // A revoked pin is never reinstated: it stays revoked, as history, and a
   // later login with the same key creates a new pin with a new id.
   string pin_public_key_fingerprint = 11;
   string pin_token = 12;
+
+  // What this call decides. Unset, or AUTHORIZE_PURPOSE_SESSION, is an
+  // ordinary connect: a decision for one session, as described above.
+  // AUTHORIZE_PURPOSE_PROXY_JUMP_HOP asks for a ProxyJump hop decision instead;
+  // AuthorizePurpose says how that request and its answer differ.
+  AuthorizePurpose purpose = 13;
+}
+
+// What an Authorize call decides. The CP signs it into the decision context
+// (DecisionContext.purpose), so a Gateway can tell a hop decision from a
+// session decision on trusted data, and neither can stand in for the other.
+//
+// THE PROXYJUMP HOP. On the ProxyJump path the Gateway terminates the client's
+// inner SSH hop and presents a host certificate for the target node
+// (HostCertSigning). The client checks that certificate during the inner hop's
+// key exchange, before it sends the login it wants, so the Gateway needs the
+// certificate before it can ask for a session decision. It asks for a hop
+// decision first: may this identity reach this node at all? The CP signs a
+// host certificate only against an allowed hop decision. The inner hop's own
+// Authorize, with the real login, still decides the session.
+//
+// A hop request:
+//   - names the node by node_name, which is required; node_id is ignored;
+//   - carries identity, source_ip and credential_principals as a connect does;
+//   - leaves requested_principal, breakglass_token, pin_public_key_fingerprint
+//     and pin_token empty. A hop that sets any of them is denied, and nothing
+//     it carries is consumed;
+//   - needs no session_id, and the CP ignores one: no session exists. The CP
+//     allocates the hop decision's own id (DecisionContext.hop_decision_id).
+//
+// The CP allows the hop only when all of these hold:
+//   - node_name resolves to a registered node that is active, so not
+//     quarantined;
+//   - the calling Gateway is active and presents the certificate pinned for
+//     it, as for a connect;
+//   - the evaluation a connect gets, made for no particular login, allows: a
+//     standing grant or a usable JIT grant names at least one login for the
+//     identity on the node, no deny rule applies, and no Lock matches the
+//     identity, its groups, the node, its labels or any login the identity may
+//     use there;
+//   - when credential_principals is set, at least one of those logins is in
+//     it.
+//
+// A hop decision changes nothing but its own record: a short-lived,
+// single-use hop authorization bound to the calling Gateway, the node and an
+// expiry a few seconds out, which one SignGatewayHostCertificate call
+// consumes. It opens no session, writes no session row, takes no concurrency
+// lease, activates no JIT grant, consumes no break-glass or pin token, and
+// mints no session or recording token. The CP writes it to the decision log
+// as an `authz.decision` event whose detail carries `purpose: proxy_jump_hop`,
+// allowed or denied. Break-glass has no hop: a break-glass token belongs to
+// the session's own Authorize, so an identity whose only access is break-glass
+// connects without ProxyJump.
+//
+// The answer to an allowed hop carries decision = DECISION_ALLOW and a signed
+// context (context, signed_context, signature, signer_certificate,
+// signer_ca_chain), verified exactly as a session decision's is, and nothing
+// else: no session_token, recording_token or node_connection. Its context sets
+// only:
+//   - purpose = AUTHORIZE_PURPOSE_PROXY_JUMP_HOP and hop_decision_id;
+//   - node_id and node_name, the registered node. The Gateway sends node_id
+//     back in SignGatewayHostCertificateRequest, and node_name is the first
+//     principal of the certificate;
+//   - gateway_id, identity, source_address, policy_epoch and
+//     issued_at_epoch_seconds, as for a session;
+//   - grant_expiry_epoch_seconds, the end of the hop's signing window: after
+//     it the hop decision signs nothing.
+// Every session field is empty or zero: allowed_logins, capabilities,
+// principal, session_id, decision_ttl_seconds, identity_groups, node_labels,
+// access_model, idle_timeout_seconds and session_deadline_epoch_seconds. A
+// denied hop gets the same generic DECISION_DENY as any connect.
+//
+// A Gateway accepts a hop decision only with purpose PROXY_JUMP_HOP, and a
+// session decision only with purpose SESSION or UNSPECIFIED. UNSPECIFIED is
+// what a context from a Control Plane older than this field carries, and it
+// is always a session decision.
+enum AuthorizePurpose {
+  // Never set by a current Control Plane; read as AUTHORIZE_PURPOSE_SESSION.
+  AUTHORIZE_PURPOSE_UNSPECIFIED = 0;
+  // An ordinary connect: the decision for one session.
+  AUTHORIZE_PURPOSE_SESSION = 1;
+  // A ProxyJump hop decision, for one host certificate.
+  AUTHORIZE_PURPOSE_PROXY_JUMP_HOP = 2;
 }
 
 message AuthorizeResponse {
@@ -230,6 +316,7 @@ message AuthorizeResponse {
   // The signer's issuing CA chain (DER; issuing CA first). Present on ALLOW.
   repeated bytes signer_ca_chain = 6;
 
+  // Empty on DENY and on a ProxyJump hop decision.
   string session_token = 7;
 
   // How the Gateway reaches the fixed target node and how it verifies the node's
@@ -237,14 +324,15 @@ message AuthorizeResponse {
   // authenticated, confidential, integrity-protected mTLS channel from the
   // trusted CP, and forging it requires compromising the CP itself (which already
   // holds the decision-context signing key), so a separate signature would add no
-  // security. Present only on ALLOW.
+  // security. Present only on an ALLOW session decision, never on a ProxyJump
+  // hop decision.
   NodeConnection node_connection = 8;
 
   // A second single-use token (bearer, shown once), bound to the SAME
   // {gateway_id, session_id, node, principal, exp} as session_token, that
   // authorises exactly one Recording.BeginRecording call for this session. Empty
   // on DENY (fail closed - a denied session is never recorded because it never
-  // runs).
+  // runs) and on a ProxyJump hop decision, which is no session.
   string recording_token = 9;
 }
 
@@ -346,7 +434,9 @@ message HostVerification {
 // verifies it, caches it, and runs per-channel-open local checks against it:
 // capability match, grant_expiry vs clock, local lock-set. It is signed as
 // transmitted (AuthorizeResponse.signed_context): it has no map fields, and a
-// field added here is additive for a verifier that follows that rule.
+// field added here is additive for a verifier that follows that rule. A
+// ProxyJump hop decision is signed the same way, but it authorizes no session
+// and is never cached for channel checks (purpose, field 19).
 message DecisionContext {
   string node_id = 1;
   string node_name = 2;
@@ -428,6 +518,18 @@ message DecisionContext {
   // session: a later context can bring the end forward, never push it back.
   // SIGNED, like every field here, so a client can never supply or extend it.
   int64 session_deadline_epoch_seconds = 18;
+
+  // What this decision is for: AUTHORIZE_PURPOSE_SESSION on a session decision,
+  // AUTHORIZE_PURPOSE_PROXY_JUMP_HOP on a ProxyJump hop decision. A Gateway
+  // acts on a hop decision only when this is PROXY_JUMP_HOP, and on a session
+  // decision only when it is SESSION or UNSPECIFIED (a Control Plane older
+  // than this field), so neither kind can stand in for the other. See
+  // AuthorizePurpose for which fields a hop decision sets.
+  AuthorizePurpose purpose = 19;
+
+  // The id of a ProxyJump hop decision (UUID), allocated by the CP. Set only on
+  // a hop decision; SignGatewayHostCertificateRequest.hop_decision_id names it.
+  string hop_decision_id = 20;
 }
 
 message NotifySessionEndRequest {
