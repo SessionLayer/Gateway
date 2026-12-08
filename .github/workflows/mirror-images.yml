@@ -1,0 +1,82 @@
+name: mirror-images
+
+# The image mirror (W-125): every image a SessionLayer repository pins by digest,
+# copied into ghcr.io/sessionlayer/mirror/ at the same digest, so an upstream
+# deletion (as MinIO's was) or a Docker Hub rate limit cannot break CI. The list is
+# .github/mirror-images.txt. A pull request that changes it checks that every entry
+# is pinned and still resolves upstream; main copies whatever the mirror lacks.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/mirror-images.txt"
+      - ".github/scripts/mirror-images.sh"
+      - ".github/scripts/install-crane.sh"
+      - ".github/workflows/mirror-images.yml"
+  pull_request:
+    paths:
+      - ".github/mirror-images.txt"
+      - ".github/scripts/mirror-images.sh"
+      - ".github/scripts/install-crane.sh"
+      - ".github/workflows/mirror-images.yml"
+
+permissions:
+  contents: read
+
+# Copies are idempotent, but two at once would race on the same tags.
+concurrency:
+  group: mirror-images-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+env:
+  CRANE_VERSION: v0.22.1
+  CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+
+jobs:
+  # Every entry pinned and well formed, and every upstream digest still there.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install crane
+        run: .github/scripts/install-crane.sh
+
+      - name: Every entry is pinned and resolves upstream
+        run: .github/scripts/mirror-images.sh --resolve
+
+  # Only main copies, and only this job's token can write packages.
+  copy:
+    needs: check
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install crane
+        run: .github/scripts/install-crane.sh
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Copy what the mirror lacks
+        run: .github/scripts/mirror-images.sh --copy
+
+      - name: List the mirror's packages
+        run: |
+          {
+            echo "### ghcr.io/sessionlayer/mirror"
+            echo
+            .github/scripts/mirror-images.sh --list | awk '{print $2}' | sed 's/@.*//' | sort -u | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"

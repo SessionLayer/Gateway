@@ -1,0 +1,51 @@
+# Every image a SessionLayer repository pins by digest (W-9), copied by
+# .github/workflows/mirror-images.yml into ghcr.io/sessionlayer/mirror/ at the same
+# digest (W-125), so an upstream deletion or rate limit cannot break CI.
+#
+# One upstream reference per line, always with its digest. The tag is kept for the
+# reader; the digest is what is copied. The mirror path is the upstream path without
+# its registry host or Docker Hub's library/ prefix:
+#   docker.io/library/postgres:17-alpine@sha256:...  ->  ghcr.io/sessionlayer/mirror/postgres@sha256:...
+#   gcr.io/distroless/cc-debian12:nonroot@sha256:... ->  ghcr.io/sessionlayer/mirror/distroless/cc-debian12@sha256:...
+# Each copy is also tagged sha256-<hex>, so no pinned digest is ever left untagged.
+#
+# To move a pin: add the new digest here first, let the workflow copy it, then point
+# the repository at the mirror's copy. Remove an old line only when nothing pins it.
+
+# Databases, object stores and buses the tests run against.
+docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+docker.io/chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+docker.io/library/nats:2.10-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
+
+# Key services and their emulators (CA backends).
+docker.io/hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6
+docker.io/openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+docker.io/nsmithuk/local-kms:3@sha256:360d7377b6f3687c89a622236791e4fa3f7316366267b437829edbdfa8a5fc60
+docker.io/nagyesta/lowkey-vault:7.4.30@sha256:21a8e84303082a26054c4b82b0fb86621b5c77e8363709d5f3741c2176e1c9bf
+docker.io/nagyesta/assumed-identity:2.2.105@sha256:e30bc0c9edbf89dae7faf2be00d08c87990b86b728b809937137a720586e6cda
+ghcr.io/soluto/oidc-server-mock:0.8.6@sha256:57306baa91e81defee1974e3821516f40b5a6592cb9b072ab48018d3d73c9254
+
+# Observability.
+docker.io/prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+docker.io/otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.166.0@sha256:991d61b8cd49382d912cbd9c58ba9759c6df8e7991ff8b5859ee5cc3cec433dc
+
+# Cluster and tooling.
+docker.io/kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+docker.io/koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+
+# Base images: test fixtures, the quickstart and the image builds.
+docker.io/library/debian:13-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2
+docker.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+docker.io/library/debian:trixie-slim@sha256:020c0d20b9880058cbe785a9db107156c3c75c2ac944a6aa7ab59f2add76a7bd
+docker.io/library/ubuntu:rolling@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+docker.io/library/alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
+docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+docker.io/library/rust:1.97.1-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c
+docker.io/library/node:22.23.1-trixie-slim@sha256:e6d9a389d34ff9678438af985c9913fbd1eb6ed36e80fea56644f4b4f6dd70ba
+docker.io/library/amazoncorretto:25@sha256:10a3c794ac57ecfc386938283fba9da351c5f0bda3a155482a1193b9806f1854
+docker.io/library/amazoncorretto:25-headless@sha256:770e291fe5d1bc20254c49489a6762095fa93937c11fa5e7408c3a3e4e04931e
+docker.io/nginxinc/nginx-unprivileged:1.31-alpine@sha256:334d92979f15aaecd5dd50af5105e1230e2bb70765d45b1e2f964e7c5eda81c3
+gcr.io/distroless/cc-debian12:nonroot@sha256:adcd20c7b4c988b73cbfbddb26d2eee574571e6d7c9ffea29b3821e0690efb77
+gcr.io/distroless/java-base-debian12:nonroot@sha256:a9930cad62d02853d7f3dede7281c4b916cbf74493c2d8d38564121aad92bf6c
