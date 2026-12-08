@@ -22,6 +22,8 @@ NODE_SSHD_IMAGE="localhost/sessionlayer/node-sshd:kind"
 KIND_NODE_IMAGE="${KIND_NODE_IMAGE:-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5}"
 CLUSTER="${KIND_CLUSTER:-sl-kind}"
 KEEP_UP="${KEEP_UP:-}"
+IDP="${SL_KIND_IDP:-}"
+IDP_PORT="${SL_KIND_IDP_PORT:-18190}"
 WORKDIR="${SL_KIND_WORKDIR:-/tmp/sl-kind-$$}"
 EVIDENCE_DIR="${SL_KIND_EVIDENCE_DIR:-$WORKDIR/evidence}"
 
@@ -40,6 +42,7 @@ NODE_LOGIN=deploy
 CLIENT_IDENTITY=kind-user
 BOOTSTRAP_USER=kind-install-operator
 ADMIN_ID=kind-admin
+IDP_CLIENT_ID=sessionlayer-kind
 
 FS_CP_REST_PORT="${FS_CP_REST_PORT:-18180}"
 FS_S3_PORT="${FS_S3_PORT:-18443}"
@@ -82,6 +85,23 @@ collect_evidence() {
   log "evidence in $EVIDENCE_DIR"
 }
 
+# With KEEP_UP, what follow-on tooling (the release's red-team harness) needs to attach to
+# the cluster this run leaves up: names, addresses and the admin client credential. Mode
+# 0600, in the workdir the next run wipes. The port-forwards die with this run.
+write_state() {
+  local var
+  ( umask 077
+    {
+      for var in CTX NS CLUSTER NODE_NAME NODE_IP GW_NODE_PORT NODE_LOGIN CLIENT_IDENTITY \
+          CP_RELEASE GW_RELEASE AGENT_RELEASE DASHBOARD_RELEASE GW_NAME \
+          ADMIN_ID ADMIN_SECRET BOOTSTRAP_USER BOOTSTRAP_PASSWORD \
+        IDP_ISSUER IDP_PID IDP_CLIENT_ID IDP_CLIENT_SECRET; do
+        printf 'KIND_%s=%q\n' "$var" "${!var:-}"
+      done
+      printf 'KIND_CLIENT_KEY=%q\nKIND_PKI_DIR=%q\n' "$WORKDIR/client_key" "$WORKDIR/pki"
+    } > "$WORKDIR/kind-state.env" )
+}
+
 cleanup() {
   local rc=$?
   set +e
@@ -89,7 +109,8 @@ cleanup() {
   local pid
   for pid in "${PIDS[@]:-}"; do [[ -n "$pid" ]] && kill "$pid" 2>/dev/null; done
   if [[ -n "$KEEP_UP" ]]; then
-    log "KEEP_UP set: cluster '$CLUSTER' left running (kubectl --context $CTX -n $NS ...)"
+    write_state
+    log "KEEP_UP set: cluster '$CLUSTER' left running (kubectl --context $CTX -n $NS ...); state in $WORKDIR/kind-state.env"
   else
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
   fi
@@ -231,6 +252,7 @@ EOF
   WORM_ACCESS_KEY="sessionlayer-kind"
   WORM_SECRET_KEY="$(openssl rand -hex 20)"
   BOOTSTRAP_PASSWORD="$(openssl rand -hex 24)"
+  IDP_CLIENT_SECRET="$(openssl rand -hex 20)"
   bcrypt_bootstrap_password
   ok "per-run CA, store certificate and credentials generated"
 }
@@ -297,8 +319,34 @@ print(json.dumps({"identities": [{"name": "sessionlayer",
 }
 
 # ── the Control Plane chart ───────────────────────────────────────────────────
+# SL_KIND_IDP: an OpenID Provider double (tests/fullstack/idp/oidc_double.py) on the runner,
+# bound to the kind network's gateway address, so the Control Plane pod (through one
+# extraEgress rule) and the runner reach the same issuer. Off by default: the nightly
+# install runs without an IdP. With KEEP_UP it outlives this run (its pid is in the state
+# file); otherwise cleanup stops it.
+start_idp() {
+  IDP_HOST="$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' \
+    | tr ' ' '\n' | grep -v ':' | grep . | head -1)"
+  [[ -n "$IDP_HOST" ]] || die "could not read the kind network's gateway address for the IdP"
+  IDP_ISSUER="http://$IDP_HOST:$IDP_PORT"
+  setsid python3 "$GW_REPO/tests/fullstack/idp/oidc_double.py" "$IDP_PORT" "$IDP_CLIENT_ID" \
+    "$IDP_CLIENT_SECRET" "$CP_REST/v1/auth/callback" "$WORKDIR/idp" "$WORKDIR/idp-requests.log" \
+    "$IDP_ISSUER" "$IDP_HOST" > "$WORKDIR/idp.log" 2>&1 < /dev/null &
+  IDP_PID=$!
+  [[ -n "$KEEP_UP" ]] || PIDS+=("$IDP_PID")
+  local deadline=$((SECONDS + 30))
+  until curl -sf -o /dev/null "$IDP_ISSUER/.well-known/openid-configuration"; do
+    kill -0 "$IDP_PID" 2>/dev/null || die "the IdP double exited:\n$(cat "$WORKDIR/idp.log")"
+    [[ $SECONDS -lt $deadline ]] || die "the IdP double never answered at $IDP_ISSUER"
+    sleep 1
+  done
+  ok "IdP double serving $IDP_ISSUER"
+}
+
 install_controlplane() {
   log "installing the Control Plane chart"
+  local oidc_secret=()
+  [[ -n "$IDP" ]] && oidc_secret=(--from-literal=SESSIONLAYER_OIDC_CLIENT_SECRET="$IDP_CLIENT_SECRET")
   k create secret generic sl-controlplane-secrets \
     --from-literal=SPRING_FLYWAY_PASSWORD="$PG_OWNER_PASSWORD" \
     --from-literal=SPRING_FLYWAY_PLACEHOLDERS_CPRUNTIMEPASSWORD="$CP_RUNTIME_PASSWORD" \
@@ -310,7 +358,7 @@ install_controlplane() {
     --from-literal=SESSIONLAYER_RESTSECURITY_BASICAUTH_USERNAME="$BOOTSTRAP_USER" \
     --from-literal=SESSIONLAYER_RESTSECURITY_BASICAUTH_PASSWORDHASH="$BOOTSTRAP_PASSWORD_HASH" \
     --from-literal=SESSIONLAYER_RESTSECURITY_BASICAUTH_ALLOWEDCIDRS="127.0.0.1/32,::1/128" \
-    >/dev/null
+    "${oidc_secret[@]}" >/dev/null
   # The NetworkPolicy names the WORM store by address, and the Agent DaemonSet by the
   # node range, because a hostNetwork pod is invisible to a podSelector.
   cat > "$WORKDIR/controlplane-run.yaml" <<EOF
@@ -321,12 +369,29 @@ networkPolicy:
   wormCidrs: ["$WORM_POD_IP/32", "$WORM_SVC_IP/32"]
   extraGrpcIngressCidrs: ["$KIND_NET_CIDR"]
 EOF
+  if [[ -n "$IDP" ]]; then
+    cat >> "$WORKDIR/controlplane-run.yaml" <<EOF
+  extraEgress:
+    - to: [{ipBlock: {cidr: "$IDP_HOST/32"}}]
+      ports: [{protocol: TCP, port: $IDP_PORT}]
+oidc:
+  enabled: true
+  issuer: "$IDP_ISSUER"
+  clientId: "$IDP_CLIENT_ID"
+  redirectUri: "$CP_REST/v1/auth/callback"
+EOF
+  fi
   helm --kube-context "$CTX" install "$CP_RELEASE" "$CP_CHART" -n "$NS" \
     -f "$SCRIPT_DIR/values/controlplane.yaml" -f "$WORKDIR/controlplane-run.yaml" \
     --wait --timeout 10m > "$WORKDIR/helm-controlplane.log" 2>&1 \
     || die "helm install of the Control Plane failed:\n$(cat "$WORKDIR/helm-controlplane.log")"
   ok "Control Plane chart installed and ready ($(k get deploy "$CP_RELEASE" -o jsonpath='{.status.readyReplicas}') replicas)"
   port_forward "svc/controlplane" "$FS_CP_REST_PORT:8080" "$CP_REST/v1/healthz" "$WORKDIR/pf-controlplane.log"
+  if [[ -n "$IDP" ]]; then
+    [[ "$(curl -s -o /dev/null -w '%{http_code}' "$CP_REST/v1/auth/verify")" == 200 ]] \
+      || die "OIDC is on but the Control Plane does not serve the verification page"
+    ok "OIDC on: the Control Plane signs in through the IdP double at $IDP_ISSUER"
+  fi
 }
 
 printed_bootstrap_credential() {
@@ -805,6 +870,7 @@ main() {
   create_cluster
   load_images
   make_material
+  [[ -n "$IDP" ]] && start_idp
   install_postgres
   install_seaweedfs
   install_controlplane

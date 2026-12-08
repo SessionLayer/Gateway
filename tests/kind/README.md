@@ -78,4 +78,6 @@ DASHBOARD_CHART=../Dashboard/deploy/helm/sessionlayer-dashboard \
 | `KIND_CLUSTER` | `sl-kind` | |
 | `SL_KIND_WORKDIR` | `/tmp/sl-kind-<pid>` | scratch, wiped at start |
 | `SL_KIND_EVIDENCE_DIR` | `$SL_KIND_WORKDIR/evidence` | pod logs, events and descriptions, written on every exit |
-| `KEEP_UP` | unset | leave the cluster running |
+| `SL_KIND_IDP` | unset | sign in through an OpenID Provider double: `tests/fullstack/idp/oidc_double.py` runs on the runner, bound to the kind network's gateway address; the Control Plane gets `oidc.enabled` and one `extraEgress` rule to it, and the run checks the verification page is served. The release's red-team harness sets it; the nightly install does not |
+| `SL_KIND_IDP_PORT` | `18190` | the IdP double's port |
+| `KEEP_UP` | unset | leave the cluster running, and write `$SL_KIND_WORKDIR/kind-state.env` (mode 0600: names, the node address and SSH port, the admin client credential) for tooling that attaches to it, such as the release's red-team harness |
