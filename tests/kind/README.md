@@ -24,9 +24,11 @@ what an operator gets without any credential:
 1. `DOCKER_CONFIG` points at an empty directory and `HELM_REGISTRY_CONFIG` at an
    empty file, so no step can present a registry credential.
 2. Each of `ghcr.io/sessionlayer/{controlplane,gateway,agent,dashboard}:<release>` is
-   resolved to its digest once, with a token from ghcr.io's anonymous endpoint, then
-   pulled by that digest and tagged `<release>` locally. The digests and local image
-   IDs are logged, written to the run summary and to `release.txt` in the evidence.
+   resolved to its digest once, with a token from ghcr.io's anonymous endpoint. The
+   linux/amd64 manifest that index names is pulled by its digest and tagged
+   `<release>` locally (kind cannot load a multi-platform index of which only one
+   platform was pulled). The digests and local image IDs are logged, and written to
+   the run summary and to `release.txt` in the evidence.
 3. `helm pull --untar` fetches each `oci://ghcr.io/sessionlayer/charts/sessionlayer-<name>`
    at the release without its `v` (`1.0.0-rc.1`). Each chart's `version` must equal
    that, and its `appVersion` the image tag, so the chart's default image is the one

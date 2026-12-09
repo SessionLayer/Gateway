@@ -277,9 +277,11 @@ jobs:
       # A release run gets what an operator holding no credential gets:
       # DOCKER_CONFIG is an empty directory, HELM_REGISTRY_CONFIG an empty file,
       # and the registry token comes from ghcr.io's anonymous endpoint. Each
-      # image tag is resolved to a digest once, here; the image is pulled by
-      # that digest and tagged locally, so run.sh loads exactly those bytes into
-      # kind, as it loads a built image.
+      # image tag is resolved to a digest once, here. The image is pulled by
+      # the digest of the linux/amd64 manifest that this index names, and tagged
+      # locally, so run.sh loads exactly those bytes into kind, as it loads a
+      # built image. (kind cannot load a multi-platform index of which only one
+      # platform was pulled.)
       - name: Pull the release images anonymously, pinned by digest
         if: ${{ github.event.inputs.release }}
         env:
@@ -295,7 +297,7 @@ jobs:
           export DOCKER_CONFIG="$RUNNER_TEMP/anonymous/docker"
           mkdir -p "$DOCKER_CONFIG" "$EVIDENCE_DIR"
           accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
-          printf '### Release %s, pulled anonymously\n\n| image | digest | local image ID |\n|---|---|---|\n' \
+          printf '### Release %s, pulled anonymously\n\n| image | digest | linux/amd64 manifest | local image ID |\n|---|---|---|---|\n' \
             "$RELEASE" >> "$GITHUB_STEP_SUMMARY"
           for component in controlplane gateway agent dashboard; do
             name="sessionlayer/$component"
@@ -303,20 +305,28 @@ jobs:
             token=$(curl -fsS --retry 3 --retry-connrefused --max-time 30 \
               "https://ghcr.io/token?scope=repository:${name}:pull&service=ghcr.io" | jq -r '.token // empty')
             [ -n "$token" ] || { echo "::error::ghcr.io gave no anonymous pull token for $name"; exit 1; }
-            digest=$(curl -fsS --retry 3 --retry-connrefused --max-time 30 -I \
+            manifest="$RUNNER_TEMP/anonymous/$component.manifest.json"
+            headers=$(curl -fsS --retry 3 --retry-connrefused --max-time 30 -D - -o "$manifest" \
               -H "Authorization: Bearer $token" -H "Accept: $accept" \
-              "https://ghcr.io/v2/${name}/manifests/${RELEASE}" \
-              | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
-              || { echo "::error::could not resolve $image:$RELEASE to a digest"; exit 1; }
-            docker pull -q "$image@$digest"
-            repo_digests=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image@$digest")
-            grep -qxF "$image@$digest" <<<"$repo_digests" \
-              || { echo "::error::the pulled image does not carry $image@$digest"; exit 1; }
-            docker tag "$image@$digest" "$image:$RELEASE"
+              "https://ghcr.io/v2/${name}/manifests/${RELEASE}")
+            digest="sha256:$(sha256sum "$manifest" | cut -d' ' -f1)"
+            served=$(tr -d '\r' <<<"$headers" | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
+            [ "$served" = "$digest" ] \
+              || { echo "::error::$image:$RELEASE: the registry names digest '$served' for a manifest of $digest"; exit 1; }
+            if jq -e 'has("manifests")' "$manifest" >/dev/null; then
+              platform=$(jq -r '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")][0].digest // empty' "$manifest")
+              [ -n "$platform" ] || { echo "::error::$image@$digest has no linux/amd64 manifest"; exit 1; }
+            else
+              platform="$digest"
+            fi
+            docker pull -q "$image@$platform"
+            repo_digests=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image@$platform")
+            grep -qxF "$image@$platform" <<<"$repo_digests" \
+              || { echo "::error::the pulled image does not carry $image@$platform"; exit 1; }
+            docker tag "$image@$platform" "$image:$RELEASE"
             id=$(docker image inspect -f '{{.Id}}' "$image:$RELEASE")
-            echo "image $image:$RELEASE = $digest (local image ID $id)" | tee -a "$EVIDENCE_DIR/release.txt"
-            echo "| \`$image:$RELEASE\` | \`$digest\` | \`$id\` |" >> "$GITHUB_STEP_SUMMARY"
+            echo "image $image:$RELEASE = $digest (linux/amd64 $platform, local image ID $id)" | tee -a "$EVIDENCE_DIR/release.txt"
+            echo "| \`$image:$RELEASE\` | \`$digest\` | \`$platform\` | \`$id\` |" >> "$GITHUB_STEP_SUMMARY"
           done
 
       # A chart's version is the release without its v and its appVersion the
