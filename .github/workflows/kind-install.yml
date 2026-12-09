@@ -4,6 +4,10 @@ name: kind-install
 # SSH sessions through them and restarts the Gateway and the Agent. Nightly, on
 # dispatch, and on PRs that touch the charts, the images or this harness. The
 # harness is tests/kind/run.sh; see tests/kind/README.md.
+#
+# Dispatched with `release`, it builds nothing: it installs that published
+# release, the four charts pulled from oci://ghcr.io/sessionlayer/charts and
+# the four images from ghcr.io/sessionlayer, both without any credential.
 on:
   workflow_dispatch:
     inputs:
@@ -16,6 +20,12 @@ on:
       dashboard_ref:
         description: Dashboard ref to build and install
         default: main
+      release:
+        description: Published release to install instead of building, e.g. v1.0.0-rc.1 (the refs above are then unused)
+        default: ""
+      harness_ref:
+        description: Gateway ref whose tests/kind drives the install (empty for this run's own)
+        default: ""
   pull_request:
     paths:
       - "deploy/Dockerfile"
@@ -46,8 +56,10 @@ env:
 
 jobs:
   # Each image is built from its own repo's deploy/Dockerfile, in parallel, and
-  # handed to the install job as a tarball. Nothing is pushed anywhere.
+  # handed to the install job as a tarball. Nothing is pushed anywhere. A
+  # release run builds nothing.
   image:
+    if: ${{ !github.event.inputs.release }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -162,6 +174,9 @@ jobs:
 
   install:
     needs: image
+    # The image job is skipped on a release run; a failed or cancelled build
+    # still stops this job.
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -170,7 +185,33 @@ jobs:
         with:
           path: Gateway
 
+      # harness_ref swaps in another ref's tests/kind, for a published release
+      # whose charts predate this ref's harness values. Everything else (the
+      # fixtures, this workflow) stays this run's own.
+      - name: Checkout the harness at ${{ github.event.inputs.harness_ref }}
+        if: ${{ github.event.inputs.harness_ref }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.harness_ref }}
+          path: harness
+          sparse-checkout: tests/kind
+
+      - name: Use the harness at ${{ github.event.inputs.harness_ref }}
+        if: ${{ github.event.inputs.harness_ref }}
+        env:
+          HARNESS_REF: ${{ github.event.inputs.harness_ref }}
+        run: |
+          set -euo pipefail
+          if [ ! -f harness/tests/kind/run.sh ]; then
+            echo "::error::Gateway $HARNESS_REF has no tests/kind/run.sh"
+            exit 1
+          fi
+          rm -rf Gateway/tests/kind
+          cp -a harness/tests/kind Gateway/tests/kind
+          echo "tests/kind from Gateway $HARNESS_REF ($(git -C harness rev-parse HEAD))"
+
       - name: Checkout the ControlPlane chart
+        if: ${{ !github.event.inputs.release }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SessionLayer/ControlPlane
@@ -179,6 +220,7 @@ jobs:
           sparse-checkout: deploy/helm
 
       - name: Checkout the Agent chart
+        if: ${{ !github.event.inputs.release }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SessionLayer/Agent
@@ -187,6 +229,7 @@ jobs:
           sparse-checkout: deploy/helm
 
       - name: Checkout the Dashboard chart
+        if: ${{ !github.event.inputs.release }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SessionLayer/Dashboard
@@ -218,6 +261,7 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: Download the images
+        if: ${{ !github.event.inputs.release }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: image-*
@@ -225,16 +269,122 @@ jobs:
           merge-multiple: true
 
       - name: Load the images
+        if: ${{ !github.event.inputs.release }}
         run: |
           set -euo pipefail
           for tar in "$RUNNER_TEMP"/images/*.tar; do docker load -i "$tar"; done
 
+      # A release run gets what an operator holding no credential gets:
+      # DOCKER_CONFIG is an empty directory, HELM_REGISTRY_CONFIG an empty file,
+      # and the registry token comes from ghcr.io's anonymous endpoint. Each
+      # image tag is resolved to a digest once, here. The image is pulled by
+      # the digest of the linux/amd64 manifest that this index names, and tagged
+      # locally, so run.sh loads exactly those bytes into kind, as it loads a
+      # built image. (kind cannot load a multi-platform index of which only one
+      # platform was pulled.)
+      - name: Pull the release images anonymously, pinned by digest
+        if: ${{ github.event.inputs.release }}
+        env:
+          RELEASE: ${{ github.event.inputs.release }}
+          EVIDENCE_DIR: ${{ runner.temp }}/sl-kind-evidence
+        run: |
+          set -euo pipefail
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$RELEASE" =~ $re ]]; then
+            echo "::error::release must be a release tag such as v1.0.0-rc.1, not '$RELEASE'"
+            exit 1
+          fi
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous/docker"
+          mkdir -p "$DOCKER_CONFIG" "$EVIDENCE_DIR"
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+          printf '### Release %s, pulled anonymously\n\n| image | digest | linux/amd64 manifest | local image ID |\n|---|---|---|---|\n' \
+            "$RELEASE" >> "$GITHUB_STEP_SUMMARY"
+          for component in controlplane gateway agent dashboard; do
+            name="sessionlayer/$component"
+            image="ghcr.io/$name"
+            token=$(curl -fsS --retry 3 --retry-connrefused --max-time 30 \
+              "https://ghcr.io/token?scope=repository:${name}:pull&service=ghcr.io" | jq -r '.token // empty')
+            [ -n "$token" ] || { echo "::error::ghcr.io gave no anonymous pull token for $name"; exit 1; }
+            manifest="$RUNNER_TEMP/anonymous/$component.manifest.json"
+            headers=$(curl -fsS --retry 3 --retry-connrefused --max-time 30 -D - -o "$manifest" \
+              -H "Authorization: Bearer $token" -H "Accept: $accept" \
+              "https://ghcr.io/v2/${name}/manifests/${RELEASE}")
+            digest="sha256:$(sha256sum "$manifest" | cut -d' ' -f1)"
+            served=$(tr -d '\r' <<<"$headers" | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
+            [ "$served" = "$digest" ] \
+              || { echo "::error::$image:$RELEASE: the registry names digest '$served' for a manifest of $digest"; exit 1; }
+            if jq -e 'has("manifests")' "$manifest" >/dev/null; then
+              platform=$(jq -r '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")][0].digest // empty' "$manifest")
+              [ -n "$platform" ] || { echo "::error::$image@$digest has no linux/amd64 manifest"; exit 1; }
+            else
+              platform="$digest"
+            fi
+            docker pull -q "$image@$platform"
+            repo_digests=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image@$platform")
+            grep -qxF "$image@$platform" <<<"$repo_digests" \
+              || { echo "::error::the pulled image does not carry $image@$platform"; exit 1; }
+            docker tag "$image@$platform" "$image:$RELEASE"
+            id=$(docker image inspect -f '{{.Id}}' "$image:$RELEASE")
+            echo "image $image:$RELEASE = $digest (linux/amd64 $platform, local image ID $id)" | tee -a "$EVIDENCE_DIR/release.txt"
+            echo "| \`$image:$RELEASE\` | \`$digest\` | \`$platform\` | \`$id\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      # A chart's version is the release without its v and its appVersion the
+      # image tag, so the chart's default image is the one pulled above.
+      - name: Pull the release charts anonymously and check their versions
+        if: ${{ github.event.inputs.release }}
+        env:
+          RELEASE: ${{ github.event.inputs.release }}
+          EVIDENCE_DIR: ${{ runner.temp }}/sl-kind-evidence
+        run: |
+          set -euo pipefail
+          version="${RELEASE#v}"
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous/docker"
+          export HELM_REGISTRY_CONFIG="$RUNNER_TEMP/anonymous/registry.json"
+          mkdir -p "$DOCKER_CONFIG" "$EVIDENCE_DIR"
+          : > "$HELM_REGISTRY_CONFIG"
+          printf '\n| chart | version | appVersion | digest |\n|---|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+          for component in controlplane gateway agent dashboard; do
+            chart="sessionlayer-$component"
+            ref="oci://ghcr.io/sessionlayer/charts/$chart"
+            out=$(helm pull "$ref" --version "$version" --untar --untardir "$RUNNER_TEMP/charts" 2>&1) \
+              || { echo "$out"; echo "::error::helm pull $ref --version $version failed without credentials"; exit 1; }
+            echo "$out"
+            digest=$(sed -n 's/^Digest: //p' <<<"$out")
+            meta=$(helm show chart "$RUNNER_TEMP/charts/$chart")
+            got_version=$(sed -n 's/^version:[[:space:]]*//p' <<<"$meta" | tr -d "\"'")
+            got_app=$(sed -n 's/^appVersion:[[:space:]]*//p' <<<"$meta" | tr -d "\"'")
+            [ "$got_version" = "$version" ] \
+              || { echo "::error::$chart's version is '$got_version', not $version"; exit 1; }
+            [ "$got_app" = "$RELEASE" ] \
+              || { echo "::error::$chart's appVersion is '$got_app', not the image tag $RELEASE"; exit 1; }
+            echo "chart $ref:$version = $digest (version $got_version, appVersion $got_app)" | tee -a "$EVIDENCE_DIR/release.txt"
+            echo "| \`$ref\` | \`$got_version\` | \`$got_app\` | \`$digest\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
       - name: Install the charts on kind and run the sessions
+        if: ${{ !github.event.inputs.release }}
         working-directory: Gateway
         env:
           CP_CHART: ${{ github.workspace }}/ControlPlane/deploy/helm/sessionlayer-controlplane
           AGENT_CHART: ${{ github.workspace }}/Agent/deploy/helm/sessionlayer-agent
           DASHBOARD_CHART: ${{ github.workspace }}/Dashboard/deploy/helm/sessionlayer-dashboard
+          SL_KIND_WORKDIR: ${{ runner.temp }}/sl-kind
+          SL_KIND_EVIDENCE_DIR: ${{ runner.temp }}/sl-kind-evidence
+        run: bash tests/kind/run.sh
+
+      - name: Install the published charts on kind and run the sessions
+        if: ${{ github.event.inputs.release }}
+        working-directory: Gateway
+        env:
+          CP_CHART: ${{ runner.temp }}/charts/sessionlayer-controlplane
+          GATEWAY_CHART: ${{ runner.temp }}/charts/sessionlayer-gateway
+          AGENT_CHART: ${{ runner.temp }}/charts/sessionlayer-agent
+          DASHBOARD_CHART: ${{ runner.temp }}/charts/sessionlayer-dashboard
+          CP_IMAGE: ghcr.io/sessionlayer/controlplane:${{ github.event.inputs.release }}
+          GATEWAY_IMAGE: ghcr.io/sessionlayer/gateway:${{ github.event.inputs.release }}
+          AGENT_IMAGE: ghcr.io/sessionlayer/agent:${{ github.event.inputs.release }}
+          DASHBOARD_IMAGE: ghcr.io/sessionlayer/dashboard:${{ github.event.inputs.release }}
           SL_KIND_WORKDIR: ${{ runner.temp }}/sl-kind
           SL_KIND_EVIDENCE_DIR: ${{ runner.temp }}/sl-kind-evidence
         run: bash tests/kind/run.sh
