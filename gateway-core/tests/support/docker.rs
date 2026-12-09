@@ -8,13 +8,14 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 use super::sigv4::{self, S3Target};
 
-/// The WORM object store the recorder uploads to: SeaweedFS (weed 4.56), pinned by
-/// digest. Its S3 gateway provides what the upload path depends on - buckets created
-/// with object lock (and therefore versioning), presigned PUTs whose signed
+/// The WORM object store the recorder uploads to: SeaweedFS (weed 4.56,
+/// `chrislusf/seaweedfs:4.56`), pinned by digest and pulled from the project's mirror.
+/// Its S3 gateway provides what the upload path depends on - buckets created with
+/// object lock (and therefore versioning), presigned PUTs whose signed
 /// `x-amz-object-lock-*` headers are enforced, and per-object retention.
-pub const SEAWEEDFS_IMAGE: &str = "chrislusf/seaweedfs";
+pub const SEAWEEDFS_IMAGE: &str = "ghcr.io/sessionlayer/mirror";
 pub const SEAWEEDFS_TAG: &str =
-    "4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d";
+    "chrislusf-seaweedfs-4.56-01e431db4f26@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d";
 pub const S3_ACCESS_KEY: &str = "sessionlayer-test";
 pub const S3_SECRET_KEY: &str = "sessionlayer-test-secret";
 pub const BUCKET: &str = "recordings";

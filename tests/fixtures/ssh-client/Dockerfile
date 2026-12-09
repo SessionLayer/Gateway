@@ -8,7 +8,7 @@
 # to link it - the full openssh build is not.
 ARG OPENSSH_VERSION=10.0p1
 ARG OPENSSH_SHA256=021a2e709a0edf4250b1256bd5a9e500411a90dddabea830ed59cef90eb9d85c
-ARG DEBIAN_BASE=debian:13-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2
+ARG DEBIAN_BASE=ghcr.io/sessionlayer/mirror:debian-13-slim-28de0877c218@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2
 # Expected OpenSSH major line of the packaged client, asserted so a future Debian
 # bump past 10.x (which could shift the sk-api ABI vs. the built sk-dummy.so) fails
 # the build loudly instead of silently mismatching.

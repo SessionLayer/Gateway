@@ -11,11 +11,13 @@
 # key line>" (or bind-mount /etc/ssh/trusted_user_ca.pub). The presented user
 # certificate must carry a principal matching the login user (deploy|dba).
 #
-# The base is debian:13-slim pinned by the digest of its multi-platform index, so
-# a moved or deleted tag cannot change or break what the tests run; Dependabot
-# moves the tag and digest together. Testcontainers cannot parse a reference with
-# both when it pre-pulls a base image: it logs a warning and the build pulls it.
-FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# The base is debian:13-slim pinned by the digest of its multi-platform index and
+# pulled from the project's mirror, ghcr.io/sessionlayer/mirror, so a moved or
+# deleted tag upstream cannot change or break what the tests run. To move it, add
+# the new digest to Gateway's .github/mirror-images.txt first. Testcontainers
+# cannot parse a reference with both a tag and a digest when it pre-pulls a base
+# image: it logs a warning and the build pulls it.
+FROM ghcr.io/sessionlayer/mirror:debian-13-slim-8aa5a7bf5a19@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \

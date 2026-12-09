@@ -87,7 +87,7 @@ KEYVAULT_HOSTNAME="${KEYVAULT_HOSTNAME:-sl.vault.azure.net}"
 KEYVAULT_HOSTS_LOCK="/tmp/sl-fullstack-keyvault-hosts.lock"
 KEYVAULT_HOSTS_REFS_DIR="/tmp/sl-fullstack-keyvault-hosts.refs"
 KEYVAULT_FAULT_MODE_ARMED=""
-KMS_IMAGE="${KMS_IMAGE:-nsmithuk/local-kms:3@sha256:360d7377b6f3687c89a622236791e4fa3f7316366267b437829edbdfa8a5fc60}"
+KMS_IMAGE="${KMS_IMAGE:-ghcr.io/sessionlayer/mirror:nsmithuk-local-kms-3-360d7377b6f3@sha256:360d7377b6f3687c89a622236791e4fa3f7316366267b437829edbdfa8a5fc60}"
 KMS_CONTAINER="sl-fs-kms"
 # FIXED ports, unlike the Key Vault double's OS-assigned one. The Control Plane's
 # endpoint-override is bound at CP boot, and assert_kms_fail_closed stops and restarts
@@ -102,7 +102,7 @@ KMS_ACCOUNT_ID="${KMS_ACCOUNT_ID:-000000000000}"
 # Control Plane's own Vault ITs pin (Vault 2.2.2). FIXED port, like KMS: the Control Plane's
 # sessionlayer.ca.vault.address is bound at boot. Dev mode serves plain HTTP on loopback,
 # which the Control Plane accepts only with allow-insecure-endpoint=true (dev/test only).
-VAULT_IMAGE="${VAULT_IMAGE:-hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6}"
+VAULT_IMAGE="${VAULT_IMAGE:-ghcr.io/sessionlayer/mirror:hashicorp-vault-2.2.2-dfa48c2fa2b0@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6}"
 VAULT_CONTAINER="sl-fs-vault"
 FS_VAULT_PORT="${FS_VAULT_PORT:-18200}"
 VAULT_ADDR="http://127.0.0.1:$FS_VAULT_PORT"

@@ -1,8 +1,9 @@
 # Self-contained infra for the full-stack cross-repo E2E. The parent SessionLayer/
 # compose is NOT in any git repo, so CI (which checks out this repo alone, plus CP +
 # Agent) cannot rely on it; this file bundles the only infra the single-instance
-# topologies need. Every image is pinned by digest, so a tag that is moved or deleted
-# upstream cannot change or break what CI runs.
+# topologies need. Every image is pinned by digest and pulled from the project's mirror
+# (ghcr.io/sessionlayer/mirror, see .github/mirror-images.txt), so a tag that is moved
+# or deleted upstream cannot change or break what CI runs.
 #
 # Ports are ENV-overridable and default HIGH so a run can coexist with a developer's
 # already-running parent dev stack on the standard 5432/9000.
@@ -10,7 +11,7 @@ name: sl-fullstack
 
 services:
   postgres:
-    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    image: ghcr.io/sessionlayer/mirror:postgres-17-alpine-f9cf3e1f0066@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     environment:
       POSTGRES_USER: sessionlayer
       POSTGRES_PASSWORD: sessionlayer
@@ -32,7 +33,7 @@ services:
   # default WORM credentials (sessionlayer / sessionlayer-dev-secret) are the one
   # identity in seaweedfs/s3.json.
   seaweedfs:
-    image: chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+    image: ghcr.io/sessionlayer/mirror:chrislusf-seaweedfs-4.56-01e431db4f26@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
     command:
       - server
       - -s3

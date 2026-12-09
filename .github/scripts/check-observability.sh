@@ -12,9 +12,9 @@ set -euo pipefail
 
 OBS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../deploy/observability" && pwd)"
 DASHBOARD="${1:-}"
-COLLECTOR_IMAGE="otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f"
-TELEMETRYGEN_IMAGE="ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.166.0@sha256:991d61b8cd49382d912cbd9c58ba9759c6df8e7991ff8b5859ee5cc3cec433dc"
-PROMETHEUS_IMAGE="prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
+COLLECTOR_IMAGE="ghcr.io/sessionlayer/mirror:otel-opentelemetry-collector-contrib-0.166.0-3e18fe04181d@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f"
+TELEMETRYGEN_IMAGE="ghcr.io/sessionlayer/mirror:open-telemetry-telemetrygen-v0.166.0-991d61b8cd49@sha256:991d61b8cd49382d912cbd9c58ba9759c6df8e7991ff8b5859ee5cc3cec433dc"
+PROMETHEUS_IMAGE="ghcr.io/sessionlayer/mirror:prom-prometheus-v3.16.0-e04987641b57@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
 NET="sl-obs-check-$$"
 COLLECTOR="sl-obs-collector-$$"
 WORK="$(mktemp -d)"

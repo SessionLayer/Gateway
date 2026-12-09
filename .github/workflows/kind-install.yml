@@ -41,8 +41,8 @@ env:
   KUBECTL_SHA256: 6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f
   HELM_VERSION: 3.19.0
   HELM_SHA256: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
-  # The default node image of kind v0.33.0.
-  KIND_NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+  # The default node image of kind v0.33.0 (kindest/node:v1.37.0), from the mirror.
+  KIND_NODE_IMAGE: ghcr.io/sessionlayer/mirror:kindest-node-v1.37.0-a1ed56cfb0e7@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 
 jobs:
   # Each image is built from its own repo's deploy/Dockerfile, in parallel, and

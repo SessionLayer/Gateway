@@ -13,7 +13,9 @@
 #   - images built in this checkout: `sessionlayer-*`, `sessionlayer/*` and
 #     `localhost/*` names, and a Dockerfile's own build stages;
 #   - SessionLayer's released images (`ghcr.io/sessionlayer/*`), which deploy
-#     manifests name by release tag;
+#     manifests name by release tag. The mirror of third-party images,
+#     `ghcr.io/sessionlayer/mirror`, is not one of them: its references carry the
+#     upstream digest like any other;
 #   - references that are templated (`{{ }}`) or come from a variable (`$`).
 # The same script is used in every SessionLayer repository; keep the copies identical.
 set -euo pipefail
@@ -28,6 +30,7 @@ function is_ok(ref) {
   gsub(/"/, "", ref); gsub(q, "", ref); sub(/[,;)]+$/, "", ref)
   if (ref == "" || ref ~ /[{$]/) return 1
   if (match(ref, /@sha256:[0-9a-f]+$/) && RLENGTH == 72) return 1
+  if (ref == "ghcr.io/sessionlayer/mirror" || ref ~ /^ghcr\.io\/sessionlayer\/mirror[:@]/) return 0
   if (ref ~ /^(sessionlayer[-\/]|localhost\/|ghcr\.io\/sessionlayer\/)/) return 1
   return 0
 }

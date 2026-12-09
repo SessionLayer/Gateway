@@ -726,7 +726,7 @@ jobs:
         run: >-
           docker run --rm --entrypoint promtool
           -v "$PWD/deploy/observability:/obs:ro" -w /obs
-          prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+          ghcr.io/sessionlayer/mirror:prom-prometheus-v3.16.0-e04987641b57@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
           test rules prometheus-gateway-red-rules.test.yaml
 
   # A failed nightly run on main opens one tracking issue labelled
