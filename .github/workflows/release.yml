@@ -128,7 +128,7 @@ jobs:
       # Only for the SBOM below: cargo-cyclonedx reads the lockfile and the
       # package metadata. The release binaries are not built with this toolchain.
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.97.1"
 
