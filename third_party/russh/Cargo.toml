@@ -130,6 +130,9 @@ name = "ciphers"
 path = "benches/ciphers.rs"
 harness = false
 
+# [SessionLayer] curve25519-dalek, digest, ed25519-dalek, p256, p384, p521 and
+# signature require final releases where upstream 0.62.2 names release candidates;
+# ssh-key stays =0.7.0-rc.11. See SESSIONLAYER-PATCHES.md, "Manifest".
 [dependencies.aes]
 version = "0.9"
 
@@ -172,7 +175,7 @@ features = ["alloc"]
 version = "0.10"
 
 [dependencies.curve25519-dalek]
-version = "=5.0.0-rc.1"
+version = "5.1"
 
 [dependencies.data-encoding]
 version = "2.3"
@@ -188,13 +191,13 @@ version = "0.9"
 optional = true
 
 [dependencies.digest]
-version = "0.11.0-rc.5"
+version = "0.11"
 
 [dependencies.ecdsa]
 version = "0.17"
 
 [dependencies.ed25519-dalek]
-version = "=3.0.0-rc.1"
+version = "3"
 features = [
     "alloc",
     "rand_core",
@@ -260,15 +263,15 @@ version = "0.4.6"
 package = "num-bigint"
 
 [dependencies.p256]
-version = "=0.14.0-rc.15"
+version = "0.14"
 features = ["ecdh"]
 
 [dependencies.p384]
-version = "=0.14.0-rc.15"
+version = "0.14"
 features = ["ecdh"]
 
 [dependencies.p521]
-version = "=0.14.0-rc.15"
+version = "0.14"
 features = ["ecdh"]
 
 [dependencies.pbkdf2]
@@ -335,7 +338,7 @@ features = ["oid"]
 version = "0.11.0"
 
 [dependencies.signature]
-version = "3.0.0-rc.10"
+version = "3"
 
 [dependencies.spki]
 version = "0.8"

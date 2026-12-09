@@ -40,11 +40,13 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 
 russh = { version = "0.62", default-features = false, features = ["ring"] }
 
-# ssh-key, p256 and the rest of the RustCrypto elliptic-curve stack are pinned to
-# the exact releases the vendored russh 0.62.2 pins (third_party/russh/Cargo.toml),
-# so the graph carries one elliptic-curve 0.14 / crypto-bigint 0.7 line and nothing
-# from the 0.13 line. Cargo cannot hold 0.14.0-rc.15 and 0.14.0 side by side, so
-# these move together with russh.
+# ssh-key and p256 follow the requirements of the vendored russh 0.62.2
+# (third_party/russh/Cargo.toml), so the graph carries one elliptic-curve 0.14 /
+# crypto-bigint 0.7 line and nothing from the 0.13 line. Cargo cannot hold a
+# release candidate and the final of the same version side by side, so these move
+# together with russh. ssh-key stays on its last release candidate: 0.7.0 moved to
+# ssh-encoding 0.4, whose decoding API russh 0.62 and russh-cryptovec 0.62 do not
+# speak, and no russh release uses the 0.7.0 final yet.
 ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["ecdsa", "ed25519", "p256", "std", "rand_core"] }
 # The OS CSPRNG. `getrandom::fill`/`u32` for nonces and jitter; `SysRng` (wrapped in
 # `rand_core::UnwrapErr`) where a key generator wants a `CryptoRng`. rand_core 0.10
@@ -68,7 +70,7 @@ pem = "3"
 #   * aes-gcm: the AES-256-GCM frame and key-wrap cipher (zeroizing key schedule).
 # The `ecdsa` feature (already-present transitive crates) also VERIFIES the CP's
 # ECDSA-P256/SHA-256 decision-context signature (decisionctx.rs).
-p256 = { version = "=0.14.0-rc.15", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
 hkdf = "0.13"
 # `zeroize`: SHA-256 states, and with them the HMAC inside every HKDF (the HPKE and
 # hedge PRKs; an HMAC is two SHA-256 cores and a block buffer), are erased when
