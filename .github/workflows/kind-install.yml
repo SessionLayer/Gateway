@@ -103,6 +103,19 @@ jobs:
           done
           echo "dists=$HOME/.m2/wrapper/dists" >> "$GITHUB_OUTPUT"
 
+      # The Control Plane's release build resolves its plugins and dependencies
+      # into this cached repository (MAVEN_REPOSITORY) instead of an empty one, so
+      # a run fetches from Maven Central only what changed since the last one.
+      # Central answers bursts with 429. A CP ref whose release-build.sh predates
+      # MAVEN_REPOSITORY ignores it.
+      - name: Cache the Control Plane's Maven repository
+        if: matrix.component == 'controlplane'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: release-build-m2-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+          restore-keys: release-build-m2-${{ runner.os }}-
+
       # A component whose Dockerfile copies from dist/ compiles nothing in the
       # image build: it copies what the repository's scripts/release-build.sh
       # builds in its pinned build image, as the release image does. Every such
@@ -113,7 +126,11 @@ jobs:
       - name: Build what the ${{ matrix.component }} image copies
         env:
           MAVEN_WRAPPER_DISTS: ${{ steps.maven-wrapper.outputs.dists }}
+          COMPONENT: ${{ matrix.component }}
         run: |
+          if [ "$COMPONENT" = controlplane ]; then
+            export MAVEN_REPOSITORY="$HOME/.m2/repository"
+          fi
           if [ -x scripts/release-build.sh ] && grep -Eq '^(COPY|ADD) .*dist/' deploy/Dockerfile; then
             scripts/release-build.sh dist amd64
           else
