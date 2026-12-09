@@ -73,8 +73,9 @@ The AWS KMS leg (row 14) needs no host tooling beyond `docker`, `curl`, `openssl
 `python3`: it runs `nsmithuk/local-kms` and drives it with plain JSON calls, so neither an
 AWS CLI nor an AWS account is involved. Set `KMS_IMAGE` to use a different image.
 
-Every image the harness pulls - Postgres, SeaweedFS, local-kms, and the Debian base of the
-node and client fixtures - is pinned by digest.
+Every image the harness pulls - Postgres, SeaweedFS, local-kms, Vault, and the Debian base
+of the node and client fixtures - is pinned by digest and pulled from the project's mirror,
+`ghcr.io/sessionlayer/mirror` (`.github/mirror-images.txt` lists what it holds).
 
 ## The first install, and what the no-database guard actually proves
 

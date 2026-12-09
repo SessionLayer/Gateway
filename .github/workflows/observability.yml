@@ -3,7 +3,7 @@ name: observability
 # The shipped collector config and the alert rules, checked together: the pinned
 # collector has to start with the config, and every series the Gateway RED rules and
 # the Control Plane's SLO dashboard select has to be one it produces. Nightly too,
-# so a pinned image that disappears upstream fails here first.
+# so a pinned image that can no longer be pulled fails here first.
 on:
   pull_request:
     paths:

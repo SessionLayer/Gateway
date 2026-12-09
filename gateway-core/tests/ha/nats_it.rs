@@ -10,11 +10,12 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 
-/// The coordination bus the HA tests run against: NATS 2.10, pinned by the digest of
-/// the multi-platform index so every run pulls the same image.
-const NATS_IMAGE: &str = "nats";
+/// The coordination bus the HA tests run against: NATS 2.10 (`nats:2.10-alpine`),
+/// pinned by the digest of the multi-platform index so every run pulls the same image,
+/// and pulled from the project's mirror.
+const NATS_IMAGE: &str = "ghcr.io/sessionlayer/mirror";
 const NATS_TAG: &str =
-    "2.10-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927";
+    "nats-2.10-alpine-b83efabe3e7d@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927";
 const NATS_PORT: u16 = 4222;
 
 async fn start_nats() -> anyhow::Result<(ContainerAsync<GenericImage>, String)> {

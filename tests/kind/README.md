@@ -11,13 +11,15 @@ real install breaks here.
 Dashboard images from their own `deploy/Dockerfile` in parallel jobs, then runs
 `run.sh`. It runs nightly, on dispatch (with a ref per repo), and on PRs that touch
 the charts, the Dockerfile or this harness. kind, kubectl and helm are pinned by
-version and SHA-256 in the workflow, and the kind node image by digest.
+version and SHA-256 in the workflow, and the kind node image by digest, pulled from the
+project's mirror, `ghcr.io/sessionlayer/mirror`.
 
 ## What a run does
 
 1. A one-node kind cluster; the four images plus the node sshd fixture are loaded.
 2. Postgres (`manifests/postgres.yaml`) and SeaweedFS serving S3 over **HTTPS on
-   443** from a per-run private CA (`manifests/seaweedfs.yaml`), both pinned by digest.
+   443** from a per-run private CA (`manifests/seaweedfs.yaml`), both pinned by digest
+   and pulled from the mirror.
 3. The Control Plane chart, with OIDC off and the Basic escape hatch armed through
    its Secret. The first admin is claimed from the credential the pod log prints,
    as the chart's NOTES say; everything after that runs on a client-credentials
