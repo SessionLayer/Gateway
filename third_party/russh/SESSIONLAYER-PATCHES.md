@@ -76,3 +76,17 @@ or drops it with the reason recorded here.
   The Gateway's policy: `gateway-core/src/ssh/handler.rs` (unit tests) and
   `gateway-core/tests/lifecycle/breakglass_it.rs` (handler-level, and end to end
   with OpenSSH's `sk-dummy`).
+
+## Manifest
+
+`Cargo.toml` differs from upstream in two places, each marked `[SessionLayer]`
+(`Cargo.toml.orig` is upstream's original and is left as published):
+
+- An empty `[workspace]` table, so this crate is not part of the Gateway workspace.
+- Dependency requirements: upstream pins release candidates of curve25519-dalek,
+  ed25519-dalek and p256/p384/p521, and names release-candidate floors for digest
+  and signature. They now require the final releases, with curve25519-dalek at 5.1
+  or later for the RUSTSEC-2026-0620 fix. ssh-key stays `=0.7.0-rc.11`: the 0.7.0
+  final moved to ssh-encoding 0.4, which this russh and russh-cryptovec 0.62 do not
+  use. The optional rsa and pkcs1 pins stay as upstream has them; the Gateway never
+  enables the `rsa` feature. No source file changed for this.

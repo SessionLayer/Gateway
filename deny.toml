@@ -9,12 +9,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # update, and what has to change before it can be removed. .cargo/audit.toml carries
 # the same list for cargo-audit; keep the two in step.
 ignore = [
-    # curve25519-dalek AVX-512 backend miscomputation. Only reachable on a nightly
-    # compiler: 5.0.0-rc.1 selects that backend only with
-    # --cfg curve25519_dalek_backend="unstable_avx512" on nightly. Every build here uses
-    # stable 1.97.1 with no backend cfg. 5.1.0 is out of reach: russh 0.62.2 pins
-    # =5.0.0-rc.1, and ed25519-dalek =3.0.0-rc.1 (russh, ssh-key 0.7) depends on it.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 5.0.0-rc.1; all builds use stable rustc" },
     # chrono is unmaintained (informational, no known vulnerability). Pulled by
     # russh-util 0.52 (russh 0.62) and by serde_with (testcontainers, dev only); no
     # semver-compatible release of either drops it.

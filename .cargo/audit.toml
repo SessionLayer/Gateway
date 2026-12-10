@@ -2,15 +2,12 @@
 #
 # These are the same entries deny.toml ignores, with the full justification there;
 # keep the two lists in step.
-#   * RUSTSEC-2026-0620 - curve25519-dalek AVX-512 backend; nightly-only in the
-#     locked 5.0.0-rc.1, and every build uses stable rustc.
 #   * RUSTSEC-2026-0543 - chrono unmaintained (informational); via russh-util and
 #     serde_with, no semver-compatible alternative.
 #   * RUSTSEC-2026-0440 - astral-tokio-tar unmaintained (informational); test-only,
 #     via testcontainers.
 [advisories]
 ignore = [
-    "RUSTSEC-2026-0620",
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0440",
 ]
