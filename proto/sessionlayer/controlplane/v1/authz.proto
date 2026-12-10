@@ -437,6 +437,11 @@ message HostVerification {
 // field added here is additive for a verifier that follows that rule. A
 // ProxyJump hop decision is signed the same way, but it authorizes no session
 // and is never cached for channel checks (purpose, field 19).
+//
+// The Gateway is the only verifier today. The Agent verifies no decision
+// context; if it ever does, it MUST also refuse a context whose purpose is
+// AUTHORIZE_PURPOSE_PROXY_JUMP_HOP, as the Gateway refuses one as a session
+// decision: a hop decision authorizes no session.
 message DecisionContext {
   string node_id = 1;
   string node_name = 2;
