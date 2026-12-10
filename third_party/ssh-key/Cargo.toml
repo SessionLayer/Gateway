@@ -163,6 +163,11 @@ path = "tests/known_hosts.rs"
 name = "public_key"
 path = "tests/public_key.rs"
 
+# [SessionLayer] The tests of the patches in SESSIONLAYER-PATCHES.md.
+[[test]]
+name = "sessionlayer_patches"
+path = "tests/sessionlayer_patches.rs"
+
 [dependencies.argon2]
 version = "0.6.0-rc.8"
 features = ["alloc"]

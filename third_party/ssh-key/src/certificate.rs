@@ -29,6 +29,12 @@ use {
     std::{fs, path::Path, time::SystemTime},
 };
 
+/// Maximum number of certificate principals. Matches OpenSSH's `SSHKEY_CERT_MAX_PRINCIPALS`.
+/// <https://github.com/openssh/openssh-portable/blob/65666f4/sshkey.h#L96>
+///
+/// [SessionLayer patch] Backported from ssh-key 0.7.0 (RustCrypto/SSH#633).
+const MAX_PRINCIPALS: usize = 256;
+
 /// OpenSSH certificate as specified in [PROTOCOL.certkeys].
 ///
 /// OpenSSH supports X.509-like certificate authorities, but using a custom
@@ -510,17 +516,64 @@ impl Certificate {
             serial: u64::decode(reader)?,
             cert_type: CertType::decode(reader)?,
             key_id: String::decode(reader)?,
-            valid_principals: Vec::decode(reader)?,
+            // [SessionLayer patch] At most `MAX_PRINCIPALS`, as in ssh-key 0.7.0.
+            valid_principals: decode_principals(reader)?,
             valid_after: u64::decode(reader)?,
             valid_before: u64::decode(reader)?,
             critical_options: OptionsMap::decode(reader)?,
             extensions: OptionsMap::decode(reader)?,
             reserved: Vec::decode(reader)?,
-            signature_key: reader.read_prefixed(KeyData::decode)?,
+            // [SessionLayer patch] Never a certificate, as in ssh-key 0.7.0.
+            signature_key: decode_signature_key(reader)?,
             signature: reader.read_prefixed(Signature::decode)?,
             comment: Comment::default(),
         })
     }
+}
+
+/// Enforces `MAX_PRINCIPALS`.
+///
+/// [SessionLayer patch] Backported from ssh-key 0.7.0 (RustCrypto/SSH#633), on
+/// ssh-encoding 0.3's `Reader`. 0.7.0-rc.11 decoded the list with `Vec::decode`, with
+/// no limit.
+fn decode_principals(reader: &mut impl Reader) -> Result<Vec<String>> {
+    reader.read_prefixed(|reader| {
+        let mut principals = Vec::new();
+
+        while !reader.is_finished() {
+            if principals.len() >= MAX_PRINCIPALS {
+                return Err(Field::ValidPrincipals.invalid_error());
+            }
+
+            principals.push(String::decode(reader)?);
+        }
+
+        Ok(principals)
+    })
+}
+
+/// From draft-ietf-sshm-cert-01 §2.1.1:
+/// > Implementations MUST NOT accept certificate keys as CA keys
+///
+/// See: <https://www.ietf.org/archive/id/draft-ietf-sshm-cert-01.html#section-2.1.1>
+///
+/// [SessionLayer patch] Backported from ssh-key 0.7.0 (RustCrypto/SSH#604), on
+/// ssh-encoding 0.3's `Reader`. 0.7.0-rc.11 decoded the signature key with
+/// `KeyData::decode`, which decodes a certificate-typed key as a certificate whose
+/// own signature key it decodes the same way: certificates nested in each other's CA
+/// key field recursed once per level, as deep as the input went, and could exhaust
+/// the stack. `KeyData::decode_as` never decodes a certificate, so a signature key
+/// is one level deep.
+fn decode_signature_key(reader: &mut impl Reader) -> Result<KeyData> {
+    reader.read_prefixed(|reader| {
+        let algorithm = Algorithm::decode(reader)?;
+
+        if Algorithm::new_certificate(algorithm.as_str()).is_ok() {
+            return Err(Field::SignatureKey.invalid_error());
+        }
+
+        KeyData::decode_as(reader, algorithm)
+    })
 }
 
 impl Decode for Certificate {
