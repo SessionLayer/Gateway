@@ -46,8 +46,9 @@ russh = { version = "0.62", default-features = false, features = ["ring"] }
 # release candidate and the final of the same version side by side, so these move
 # together with russh. ssh-key stays on its last release candidate: 0.7.0 moved to
 # ssh-encoding 0.4, whose decoding API russh 0.62 and russh-cryptovec 0.62 do not
-# speak, and no russh release uses the 0.7.0 final yet.
-ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["ecdsa", "ed25519", "p256", "std", "rand_core"] }
+# speak, and no russh release uses the 0.7.0 final yet. It is vendored with
+# certificate-decoding fixes from 0.7.0; see [patch.crates-io] below.
+ssh-key ={ version = "=0.7.0-rc.11", default-features = false, features = ["ecdsa", "ed25519", "p256", "std", "rand_core"] }
 # The OS CSPRNG. `getrandom::fill`/`u32` for nonces and jitter; `SysRng` (wrapped in
 # `rand_core::UnwrapErr`) where a key generator wants a `CryptoRng`. rand_core 0.10
 # is the version ssh-key 0.7 and p256 0.14 speak.
@@ -131,8 +132,15 @@ overflow-checks = true
 # `@cert-authority` line verifies the Gateway with no TOFU. Hence the vendored
 # russh 0.62.2 + minimal gated patch; the plain-key path is byte-identical when
 # `host_certificates` is empty. The vendored copy also carries the RFC 4254 §4
-# global-request reply fix and hands the handler a security-key signature's
-# user-presence/verification flags (break-glass). Every patch is listed in
+# global-request reply fix, hands the handler a security-key signature's
+# user-presence/verification flags (break-glass), and refuses a `publickey` request
+# whose key blob exceeds 16 KiB before decoding it. Every patch is listed in
 # `third_party/russh/SESSIONLAYER-PATCHES.md` and marked `[SessionLayer patch]`.
 [patch.crates-io]
 russh = { path = "third_party/russh" }
+# ssh-key 0.7.0-rc.11 with two decoding fixes backported from 0.7.0: a
+# certificate's CA key may not itself be a certificate, and a certificate names at
+# most 256 principals. Both russh and gateway-core resolve to this copy. Every
+# patch is listed in `third_party/ssh-key/SESSIONLAYER-PATCHES.md` and marked
+# `[SessionLayer patch]`.
+ssh-key = { path = "third_party/ssh-key" }

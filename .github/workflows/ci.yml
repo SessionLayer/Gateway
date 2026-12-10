@@ -85,6 +85,17 @@ jobs:
           cargo test --manifest-path third_party/russh/Cargo.toml
           --no-default-features --features ring --lib -- server::encrypted::tests
 
+      # The vendored ssh-key is its own workspace too. Run its patch tests
+      # (third_party/ssh-key/SESSIONLAYER-PATCHES.md) and upstream's certificate and
+      # public-key tests, with the features the Gateway builds it with (`cargo tree
+      # -e features -i ssh-key`).
+      - name: vendored ssh-key patch tests
+        run: >-
+          cargo test --manifest-path third_party/ssh-key/Cargo.toml
+          --features ed25519,encryption,p256,p384,p521,ppk,sha1
+          --test sessionlayer_patches --test certificate --test certificate_builder
+          --test public_key
+
       - name: cargo audit
         run: cargo audit -D warnings
 
