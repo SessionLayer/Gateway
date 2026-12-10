@@ -119,7 +119,9 @@ jobs:
       # into this cached repository (MAVEN_REPOSITORY) instead of an empty one, so
       # a run fetches from Maven Central only what changed since the last one.
       # Central answers bursts with 429. A CP ref whose release-build.sh predates
-      # MAVEN_REPOSITORY ignores it.
+      # MAVEN_REPOSITORY ignores it. A CP ref that has
+      # .github/ci-maven-settings.xml also resolves through Google's mirror of
+      # Maven Central (MAVEN_SETTINGS, in the build step below).
       - name: Cache the Control Plane's Maven repository
         if: matrix.component == 'controlplane'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -142,6 +144,9 @@ jobs:
         run: |
           if [ "$COMPONENT" = controlplane ]; then
             export MAVEN_REPOSITORY="$HOME/.m2/repository"
+            if [ -f .github/ci-maven-settings.xml ]; then
+              export MAVEN_SETTINGS="$GITHUB_WORKSPACE/.github/ci-maven-settings.xml"
+            fi
           fi
           if [ -x scripts/release-build.sh ] && grep -Eq '^(COPY|ADD) .*dist/' deploy/Dockerfile; then
             scripts/release-build.sh dist amd64
