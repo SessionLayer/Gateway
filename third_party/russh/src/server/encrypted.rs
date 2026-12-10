@@ -796,6 +796,110 @@ mod tests {
         assert!(authenticated(&session));
     }
 
+    // [SessionLayer patch] The public-key blob bound (SESSIONLAYER-PATCHES.md §4).
+
+    /// Accepts every key or certificate offered, and records that it was asked.
+    struct OfferProbe {
+        offered: bool,
+    }
+
+    impl Handler for OfferProbe {
+        type Error = Error;
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            _public_key: &PublicKey,
+        ) -> Result<Auth, Self::Error> {
+            self.offered = true;
+            Ok(Auth::Accept)
+        }
+    }
+
+    /// A valid, CA-signed Ed25519 user certificate that encodes to exactly `len`
+    /// bytes; its key ID takes up the difference.
+    fn certificate_of_len(len: usize) -> Vec<u8> {
+        let ca = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let user = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let sign = |key_id: &str| {
+            let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
+                &mut rand::rng(),
+                user.public_key(),
+                now - 60,
+                now + 600,
+            )
+            .unwrap();
+            builder
+                .cert_type(ssh_key::certificate::CertType::User)
+                .unwrap();
+            builder.key_id(key_id).unwrap();
+            builder.valid_principal("alice").unwrap();
+            builder.sign(&ca).unwrap().to_bytes().unwrap()
+        };
+        let unpadded = sign("").len();
+        let cert = sign(&"k".repeat(len - unpadded));
+        assert_eq!(cert.len(), len);
+        cert
+    }
+
+    /// Offers the certificate blob in a `publickey` request without a signature, so a
+    /// decoded, valid certificate goes to `auth_publickey_offered`. Returns whether
+    /// the handler was asked, the message number the server answered with, and the
+    /// number of rejections.
+    async fn offer(blob: &[u8]) -> (bool, u8, usize) {
+        let mut packet = Vec::new();
+        packet.push(msg::USERAUTH_REQUEST);
+        "alice".encode(&mut packet).unwrap();
+        "ssh-connection".encode(&mut packet).unwrap();
+        "publickey".encode(&mut packet).unwrap();
+        0u8.encode(&mut packet).unwrap();
+        "ssh-ed25519-cert-v01@openssh.com"
+            .encode(&mut packet)
+            .unwrap();
+        blob.encode(&mut packet).unwrap();
+
+        let mut session = test_auth_session();
+        let mut handler = OfferProbe { offered: false };
+        let mut packet = BytesMut::from(packet.as_slice());
+        session
+            .process_packet(&mut handler, &mut packet)
+            .await
+            .expect("answered, not disconnected");
+        let enc = session.common.encrypted.as_ref().unwrap();
+        let EncryptedState::WaitingAuthRequest(auth_request) = &enc.state else {
+            panic!("still authenticating");
+        };
+        // The first packet written: a four-byte length, then the message number.
+        (handler.offered, enc.write[4], auth_request.rejection_count)
+    }
+
+    #[tokio::test]
+    async fn an_oversized_publickey_blob_is_refused_before_it_is_decoded() {
+        // Valid and CA-signed, so once decoded the handler would be asked and accept
+        // it: the refusal can only be the size bound's.
+        let cert = certificate_of_len(MAX_PUBLICKEY_BLOB_LEN + 1);
+        let (offered, answer, rejections) = offer(&cert).await;
+        assert!(!offered, "the handler never sees an oversized blob");
+        assert_eq!(answer, msg::USERAUTH_FAILURE, "an ordinary auth failure");
+        assert_eq!(rejections, 1);
+    }
+
+    #[tokio::test]
+    async fn a_publickey_blob_at_the_limit_is_still_decoded() {
+        let cert = certificate_of_len(MAX_PUBLICKEY_BLOB_LEN);
+        let (offered, answer, rejections) = offer(&cert).await;
+        assert!(
+            offered,
+            "a certificate of exactly the limit reaches the handler"
+        );
+        assert_eq!(answer, msg::USERAUTH_PK_OK);
+        assert_eq!(rejections, 0);
+    }
+
     fn publickey_probe_packet(user: &str, public_key: &PublicKey) -> Vec<u8> {
         let mut packet = Vec::new();
         packet.push(msg::USERAUTH_REQUEST);
@@ -1078,6 +1182,17 @@ thread_local! {
     static SIGNATURE_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// [SessionLayer patch] The largest public-key blob a `publickey` request may carry
+/// (SESSIONLAYER-PATCHES.md §4). A larger one is refused before it is decoded, so a
+/// client that has not authenticated cannot make the key decoder work through up to
+/// a whole packet's worth of nested structure.
+///
+/// Real keys and certificates are far smaller. An Ed25519 key blob is 51 bytes and an
+/// RSA-16384 one, OpenSSH's largest RSA key, 2,071. A certificate with an RSA-16384
+/// key, an RSA-16384 CA, OpenSSH's maximum of 256 principals of 32 bytes each, a
+/// 32-byte key ID and ssh-keygen's default extensions encodes to 15,701 bytes.
+const MAX_PUBLICKEY_BLOB_LEN: usize = 16 * 1024;
+
 /// [SessionLayer patch] The FIDO security-key algorithms (OpenSSH PROTOCOL.u2f).
 fn is_security_key(algorithm: &ssh_key::Algorithm) -> bool {
     matches!(
@@ -1132,6 +1247,19 @@ impl Encrypted {
 
         let pubkey_algo = map_err!(String::decode(r))?;
         let pubkey_key = map_err!(Bytes::decode(r))?;
+
+        // [SessionLayer patch] Refuse an oversized key blob as an ordinary
+        // authentication failure, before any of it is decoded.
+        if pubkey_key.len() > MAX_PUBLICKEY_BLOB_LEN {
+            warn!(
+                "publickey request with a {}-byte key blob refused undecoded (limit {} bytes)",
+                pubkey_key.len(),
+                MAX_PUBLICKEY_BLOB_LEN
+            );
+            reject_auth_request(until, &mut self.write, auth_request).await?;
+            return Ok(());
+        }
+
         let key_or_cert = PublicKeyOrCertificate::decode(&pubkey_algo, &pubkey_key);
 
         // Parse the public key or certificate

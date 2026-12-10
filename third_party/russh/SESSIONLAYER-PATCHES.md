@@ -77,6 +77,33 @@ or drops it with the reason recorded here.
   `gateway-core/tests/lifecycle/breakglass_it.rs` (handler-level, and end to end
   with OpenSSH's `sk-dummy`).
 
+## 4. A bound on the public-key blob of a `publickey` request
+
+- **Files:** `src/server/encrypted.rs` (`MAX_PUBLICKEY_BLOB_LEN`,
+  `server_read_auth_request_pk`).
+- **What:** a `publickey` userauth request whose public-key blob is larger than
+  16 KiB is answered with `SSH_MSG_USERAUTH_FAILURE`, as any refused key is, and
+  logged at `warn`. The blob is never decoded and the handler never sees it. The
+  connection stays open, within the usual attempt limits.
+- **Why:** before authentication, a client can hand the key decoder up to a whole
+  packet (256 KiB) of input. ssh-key 0.7.0-rc.11 decoded a certificate nested in its
+  own CA key field recursively, so one request could overflow the stack and abort the
+  Gateway. The vendored ssh-key now refuses such a certificate
+  (`third_party/ssh-key/SESSIONLAYER-PATCHES.md` §1); this bound is a second,
+  independent limit on what reaches the decoder.
+- **The limit:** real keys and certificates are far smaller. An Ed25519 key blob is
+  51 bytes; an RSA-16384 key, OpenSSH's largest RSA size, 2,071 bytes. A certificate
+  with an RSA-16384 key and an RSA-16384 CA, OpenSSH's maximum of 256 principals of
+  32 bytes each, a 32-byte key ID and ssh-keygen's default extensions encodes to
+  15,701 bytes.
+- **Tests:** `src/server/encrypted.rs` (`mod tests`):
+  - a valid CA-signed certificate of 16 KiB + 1 byte is refused with
+    `SSH_MSG_USERAUTH_FAILURE` and never reaches the handler;
+  - a valid certificate of exactly 16 KiB is decoded and offered to the handler.
+
+  These run against the published ssh-key rc.11 in this crate's own `Cargo.lock`;
+  the bound does not depend on the ssh-key patches.
+
 ## Manifest
 
 `Cargo.toml` differs from upstream in two places, each marked `[SessionLayer]`
