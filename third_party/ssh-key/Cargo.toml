@@ -9,6 +9,10 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
+# [SessionLayer] Own workspace so this vendored and patched ssh-key (used via the
+# Gateway's [patch.crates-io]) is not pulled into the Gateway cargo workspace.
+[workspace]
+
 [package]
 edition = "2024"
 rust-version = "1.85"
