@@ -119,9 +119,17 @@ jobs:
             sleep $((attempt * 15))
           done
 
+      # A CP ref that has .github/ci-maven-settings.xml resolves through Google's
+      # mirror of Maven Central, which serves the same files: Central answers
+      # runner IPs with 429 for minutes at a time, and a pom.xml change misses
+      # the cache above. An older cp_ref has no such file and resolves from
+      # Central.
       - name: Build the real CP boot jar
         working-directory: ControlPlane
-        run: ./mvnw -B -ntp -DskipTests package
+        run: |
+          s=()
+          if [ -f .github/ci-maven-settings.xml ]; then s=(-s .github/ci-maven-settings.xml); fi
+          ./mvnw -B -ntp "${s[@]}" -DskipTests package
 
       - name: Build the real Agent binary
         working-directory: Agent
