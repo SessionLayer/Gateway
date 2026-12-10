@@ -182,4 +182,75 @@ mod tests {
         };
         assert!(!trust.is_empty());
     }
+
+    /// `depth` certificates, each one the CA key of the next, around a plain Ed25519
+    /// key. Signatures are zeros: decoding never checks them.
+    fn nested_certificate(depth: usize) -> Vec<u8> {
+        use russh::keys::ssh_encoding::Encode;
+
+        let mut blob = Vec::new();
+        "ssh-ed25519".encode(&mut blob).unwrap();
+        [2u8; 32].as_slice().encode(&mut blob).unwrap();
+        for _ in 0..depth {
+            let mut cert = Vec::new();
+            "ssh-ed25519-cert-v01@openssh.com"
+                .encode(&mut cert)
+                .unwrap();
+            [0u8; 32].as_slice().encode(&mut cert).unwrap(); // nonce
+            [1u8; 32].as_slice().encode(&mut cert).unwrap(); // certified key
+            0u64.encode(&mut cert).unwrap(); // serial
+            2u32.encode(&mut cert).unwrap(); // host certificate
+            "node".encode(&mut cert).unwrap(); // key id
+            [0u8; 0].as_slice().encode(&mut cert).unwrap(); // valid principals
+            0u64.encode(&mut cert).unwrap(); // valid after
+            u64::MAX.encode(&mut cert).unwrap(); // valid before
+            for _ in 0..3 {
+                // critical options, extensions, reserved
+                [0u8; 0].as_slice().encode(&mut cert).unwrap();
+            }
+            blob.encode(&mut cert).unwrap(); // CA key: the previous level
+            let mut signature = Vec::new();
+            "ssh-ed25519".encode(&mut signature).unwrap();
+            [0u8; 64].as_slice().encode(&mut signature).unwrap();
+            signature.encode(&mut cert).unwrap();
+            blob = cert;
+        }
+        blob
+    }
+
+    /// A node's host key reaches russh's `parse_public_key` at key exchange, before
+    /// `verify` sees it, and client public keys reach the same ssh-key decoder before
+    /// authentication. The Gateway builds ssh-key from `third_party/ssh-key`, which
+    /// refuses a certificate whose CA key is a certificate; the release candidate on
+    /// crates.io decoded such a chain one stack frame per level, so a peer could
+    /// overflow a worker's stack and abort the process. Decoding on a 256 KiB stack
+    /// aborts this test, rather than failing it, if the Gateway ever links an ssh-key
+    /// without the check, for instance if its `[patch.crates-io]` entry is dropped.
+    #[test]
+    fn a_host_key_nesting_certificates_is_refused_not_recursed_into() {
+        use russh::keys::ssh_key::certificate::Field;
+
+        let well_formed = nested_certificate(1);
+        assert!(russh::keys::key::parse_public_key(&well_formed).is_ok());
+        assert!(Certificate::from_bytes(&well_formed).is_ok());
+
+        let nested = nested_certificate(1000);
+        let (parsed, decoded) = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                (
+                    russh::keys::key::parse_public_key(&nested).map(drop),
+                    Certificate::from_bytes(&nested).map(drop),
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let refused = russh::keys::ssh_key::Error::CertificateFieldInvalid(Field::SignatureKey);
+        assert!(
+            matches!(&parsed, Err(russh::keys::Error::SshKey(e)) if *e == refused),
+            "{parsed:?}"
+        );
+        assert_eq!(decoded, Err(refused));
+    }
 }
