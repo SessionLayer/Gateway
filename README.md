@@ -58,10 +58,10 @@ The binary is `sessionlayer-gateway`. With no subcommand it runs the daemon.
 $ sessionlayer-gateway --version-json
 {
   "component": "SessionLayer Gateway",
-  "version": "0.0.2",
+  "version": "1.0.0-rc.1",
   "protocols": {
     "controlPlaneGatewayGrpc": {
-      "min": "1.0",
+      "min": "1.1",
       "max": "1.1"
     },
     "agentGatewayWire": {
