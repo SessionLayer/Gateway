@@ -47,6 +47,7 @@ IDP_CLIENT_ID=sessionlayer-kind
 FS_CP_REST_PORT="${FS_CP_REST_PORT:-18180}"
 FS_S3_PORT="${FS_S3_PORT:-18443}"
 FS_DASHBOARD_PORT="${FS_DASHBOARD_PORT:-18181}"
+FS_CP_WEB_PORT="${FS_CP_WEB_PORT:-18182}"
 CP_REST="http://127.0.0.1:$FS_CP_REST_PORT"
 
 PIDS=()
@@ -95,7 +96,7 @@ write_state() {
       for var in CTX NS CLUSTER NODE_NAME NODE_IP GW_NODE_PORT NODE_LOGIN CLIENT_IDENTITY \
           CP_RELEASE GW_RELEASE AGENT_RELEASE DASHBOARD_RELEASE GW_NAME \
           ADMIN_ID ADMIN_SECRET BOOTSTRAP_USER BOOTSTRAP_PASSWORD \
-        IDP_ISSUER IDP_PID IDP_CLIENT_ID IDP_CLIENT_SECRET; do
+        IDP_ISSUER IDP_PID IDP_FRONT_PID IDP_CA_FILE IDP_CLIENT_ID IDP_CLIENT_SECRET CP_WEB; do
         printf 'KIND_%s=%q\n' "$var" "${!var:-}"
       done
       printf 'KIND_CLIENT_KEY=%q\nKIND_PKI_DIR=%q\n' "$WORKDIR/client_key" "$WORKDIR/pki"
@@ -187,7 +188,7 @@ pod_of() { k get pods -l "app.kubernetes.io/name=$1" -o jsonpath='{.items[0].met
 # ── preflight and cluster ─────────────────────────────────────────────────────
 preflight() {
   local tool
-  for tool in kind kubectl helm docker openssl ssh ssh-keygen curl python3 java; do
+  for tool in kind kubectl helm docker openssl ssh ssh-keygen curl python3 java ${IDP:+keytool}; do
     command -v "$tool" >/dev/null || die "missing required tool: $tool"
   done
   [[ -d "$CP_CHART" ]] || die "CP_CHART must point at the Control Plane chart (got '$CP_CHART')"
@@ -229,23 +230,16 @@ image_repo() { printf %s "${1%:*}"; }
 image_tag()  { printf %s "${1##*:}"; }
 
 # ── per-run secrets and PKI ───────────────────────────────────────────────────
+# One private CA per run (worm-ca.pem): it issues the WORM store's certificate and, with
+# SL_KIND_IDP, the TLS front's.
 make_material() {
   local D="$WORKDIR/pki"
   mkdir -p "$D"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
-    -subj "/CN=sessionlayer kind WORM CA" \
+    -subj "/CN=sessionlayer kind CA" \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -keyout "$D/worm-ca.key" -out "$D/worm-ca.pem" 2>/dev/null
-  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=seaweedfs" \
-    -keyout "$D/seaweedfs.key" -out "$D/seaweedfs.csr" 2>/dev/null
-  cat > "$D/seaweedfs.ext" <<EOF
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature
-extendedKeyUsage=serverAuth
-subjectAltName=DNS:seaweedfs.$NS.svc,DNS:seaweedfs.$NS.svc.cluster.local,DNS:seaweedfs
-EOF
-  openssl x509 -req -in "$D/seaweedfs.csr" -CA "$D/worm-ca.pem" -CAkey "$D/worm-ca.key" \
-    -CAcreateserial -days 2 -extfile "$D/seaweedfs.ext" -out "$D/seaweedfs.crt" 2>/dev/null
+  issue_cert seaweedfs "DNS:seaweedfs.$NS.svc,DNS:seaweedfs.$NS.svc.cluster.local,DNS:seaweedfs"
 
   PG_OWNER_PASSWORD="$(openssl rand -hex 16)"
   CP_RUNTIME_PASSWORD="$(openssl rand -hex 16)"
@@ -255,6 +249,23 @@ EOF
   IDP_CLIENT_SECRET="$(openssl rand -hex 20)"
   bcrypt_bootstrap_password
   ok "per-run CA, store certificate and credentials generated"
+}
+
+# issue_cert NAME SUBJECT_ALT_NAMES: a server certificate from the run's CA, as
+# $WORKDIR/pki/NAME.crt and NAME.key.
+issue_cert() {
+  local D="$WORKDIR/pki" name="$1"
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$name" \
+    -keyout "$D/$name.key" -out "$D/$name.csr" 2>/dev/null
+  cat > "$D/$name.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=$2
+EOF
+  openssl x509 -req -in "$D/$name.csr" -CA "$D/worm-ca.pem" -CAkey "$D/worm-ca.key" \
+    -CAcreateserial -days 2 -extfile "$D/$name.ext" -out "$D/$name.crt" 2>/dev/null \
+    || die "could not issue the $name certificate"
 }
 
 # The escape hatch takes a bcrypt hash. It is computed with the Control Plane's own
@@ -319,28 +330,68 @@ print(json.dumps({"identities": [{"name": "sessionlayer",
 }
 
 # ── the Control Plane chart ───────────────────────────────────────────────────
-# SL_KIND_IDP: an OpenID Provider double (tests/fullstack/idp/oidc_double.py) on the runner,
-# bound to the kind network's gateway address, so the Control Plane pod (through one
-# extraEgress rule) and the runner reach the same issuer. Off by default: the nightly
-# install runs without an IdP. With KEEP_UP it outlives this run (its pid is in the state
-# file); otherwise cleanup stops it.
+# SL_KIND_IDP: an OpenID Provider double (tests/fullstack/idp/oidc_double.py) on the
+# runner's loopback. The chart takes only https:// for the issuer and the redirect URI, so
+# tls_front.py serves both with a certificate from the run's CA:
+#   - the issuer on the kind network's gateway address, which the Control Plane pod
+#     (through one extraEgress rule) and the runner both reach, in front of the double;
+#   - the redirect URI's origin, CP_WEB, on loopback, in front of the REST port-forward.
+#     The Control Plane derives the sign-in pages' origin from the redirect URI, so a
+#     browser signs in there.
+# The Control Plane trusts the run's CA through its JVM trust store (install_controlplane).
+# Off by default: the nightly install runs without an IdP. With KEEP_UP the double and the
+# front outlive this run (their pids are in the state file); otherwise cleanup stops them.
 start_idp() {
+  local D="$WORKDIR/pki" inner=$((IDP_PORT + 1)) deadline
   IDP_HOST="$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' \
     | tr ' ' '\n' | grep -v ':' | grep . | head -1)"
   [[ -n "$IDP_HOST" ]] || die "could not read the kind network's gateway address for the IdP"
-  IDP_ISSUER="http://$IDP_HOST:$IDP_PORT"
-  setsid python3 "$GW_REPO/tests/fullstack/idp/oidc_double.py" "$IDP_PORT" "$IDP_CLIENT_ID" \
-    "$IDP_CLIENT_SECRET" "$CP_REST/v1/auth/callback" "$WORKDIR/idp" "$WORKDIR/idp-requests.log" \
-    "$IDP_ISSUER" "$IDP_HOST" > "$WORKDIR/idp.log" 2>&1 < /dev/null &
+  IDP_ISSUER="https://$IDP_HOST:$IDP_PORT"
+  IDP_CA_FILE="$D/worm-ca.pem"
+  CP_WEB="https://127.0.0.1:$FS_CP_WEB_PORT"
+  issue_cert tls-front "IP:$IDP_HOST,IP:127.0.0.1"
+  setsid python3 "$GW_REPO/tests/fullstack/idp/oidc_double.py" "$inner" "$IDP_CLIENT_ID" \
+    "$IDP_CLIENT_SECRET" "$CP_WEB/v1/auth/callback" "$WORKDIR/idp" "$WORKDIR/idp-requests.log" \
+    "$IDP_ISSUER" 127.0.0.1 > "$WORKDIR/idp.log" 2>&1 < /dev/null &
   IDP_PID=$!
-  [[ -n "$KEEP_UP" ]] || PIDS+=("$IDP_PID")
-  local deadline=$((SECONDS + 30))
-  until curl -sf -o /dev/null "$IDP_ISSUER/.well-known/openid-configuration"; do
+  setsid python3 "$SCRIPT_DIR/tls_front.py" "$D/tls-front.crt" "$D/tls-front.key" \
+    "$IDP_HOST:$IDP_PORT=127.0.0.1:$inner" "127.0.0.1:$FS_CP_WEB_PORT=127.0.0.1:$FS_CP_REST_PORT" \
+    > "$WORKDIR/tls-front.log" 2>&1 < /dev/null &
+  IDP_FRONT_PID=$!
+  [[ -n "$KEEP_UP" ]] || PIDS+=("$IDP_PID" "$IDP_FRONT_PID")
+  deadline=$((SECONDS + 30))
+  until curl -sf --cacert "$IDP_CA_FILE" -o /dev/null "$IDP_ISSUER/.well-known/openid-configuration"; do
     kill -0 "$IDP_PID" 2>/dev/null || die "the IdP double exited:\n$(cat "$WORKDIR/idp.log")"
+    kill -0 "$IDP_FRONT_PID" 2>/dev/null || die "the TLS front exited:\n$(cat "$WORKDIR/tls-front.log")"
     [[ $SECONDS -lt $deadline ]] || die "the IdP double never answered at $IDP_ISSUER"
     sleep 1
   done
-  ok "IdP double serving $IDP_ISSUER"
+  ok "IdP double serving $IDP_ISSUER over TLS, certificate from the run's CA"
+}
+
+# The chart has no CA setting for the IdP: the Control Plane reads it with the JVM's
+# default trust. So a PKCS12 trust store holding the run's CA becomes that default, through
+# java.toolOptions, mounted from a ConfigMap through extraVolumes. Nothing else in this
+# install uses the default trust; the WORM store's client trusts recording.worm.tls.caBundle
+# alone. The store's password guards nothing secret, only a public certificate.
+idp_trust_values() {
+  local D="$WORKDIR/pki" password tool_options
+  password="$(openssl rand -hex 16)"
+  keytool -importcert -noprompt -alias sessionlayer-kind-ca -file "$IDP_CA_FILE" \
+    -keystore "$D/idp-truststore.p12" -storetype PKCS12 -storepass "$password" > "$WORKDIR/keytool.log" 2>&1 \
+    || die "keytool could not build the trust store:\n$(cat "$WORKDIR/keytool.log")"
+  k create configmap sl-idp-trust --from-file=truststore.p12="$D/idp-truststore.p12" >/dev/null
+  # The chart's own JVM options stay; the trust store is added to them.
+  tool_options="$(helm show values "$CP_CHART" | sed -n 's/^  toolOptions: *//p' | tr -d '"' | head -1)"
+  cat <<EOF
+java:
+  toolOptions: "$tool_options -Djavax.net.ssl.trustStore=/etc/sessionlayer/idp-trust/truststore.p12 -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=$password"
+extraVolumes:
+  - name: idp-trust
+    configMap: {name: sl-idp-trust}
+extraVolumeMounts:
+  - {name: idp-trust, mountPath: /etc/sessionlayer/idp-trust, readOnly: true}
+EOF
 }
 
 install_controlplane() {
@@ -378,8 +429,9 @@ oidc:
   enabled: true
   issuer: "$IDP_ISSUER"
   clientId: "$IDP_CLIENT_ID"
-  redirectUri: "$CP_REST/v1/auth/callback"
+  redirectUri: "$CP_WEB/v1/auth/callback"
 EOF
+    idp_trust_values >> "$WORKDIR/controlplane-run.yaml"
   fi
   helm --kube-context "$CTX" install "$CP_RELEASE" "$CP_CHART" -n "$NS" \
     -f "$SCRIPT_DIR/values/controlplane.yaml" -f "$WORKDIR/controlplane-run.yaml" \
@@ -388,9 +440,17 @@ EOF
   ok "Control Plane chart installed and ready ($(k get deploy "$CP_RELEASE" -o jsonpath='{.status.readyReplicas}') replicas)"
   port_forward "svc/controlplane" "$FS_CP_REST_PORT:8080" "$CP_REST/v1/healthz" "$WORKDIR/pf-controlplane.log"
   if [[ -n "$IDP" ]]; then
-    [[ "$(curl -s -o /dev/null -w '%{http_code}' "$CP_REST/v1/auth/verify")" == 200 ]] \
-      || die "OIDC is on but the Control Plane does not serve the verification page"
-    ok "OIDC on: the Control Plane signs in through the IdP double at $IDP_ISSUER"
+    # Through the TLS front, as a browser reaches it. The page's CSP names the IdP's origin
+    # only once the Control Plane has read the IdP's discovery document, over TLS, trusting
+    # the run's CA.
+    local deadline=$((SECONDS + 60)) headers=""
+    until headers="$(curl -s --cacert "$IDP_CA_FILE" -D - -o /dev/null "$CP_WEB/v1/auth/verify")"
+        grep -qE '^HTTP/[0-9.]+ 200' <<<"$headers" && grep -qiF "form-action 'self' $IDP_ISSUER;" <<<"$headers"; do
+      [[ $SECONDS -lt $deadline ]] \
+        || die "OIDC is on, but $CP_WEB/v1/auth/verify does not name the IdP $IDP_ISSUER in its CSP, so the Control Plane has not read its discovery document:\n$headers\n$(k logs "deploy/$CP_RELEASE" 2>&1 | grep -iE 'oidc|ssl|tls|pkix|certificate' | tail -10)"
+      sleep 2
+    done
+    ok "OIDC on: the sign-in pages are served at $CP_WEB, and the Control Plane reads the IdP double at $IDP_ISSUER over TLS"
   fi
 }
 

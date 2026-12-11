@@ -83,10 +83,36 @@ gh workflow run kind-install.yml -R SessionLayer/Gateway -f release=v1.0.0-rc.1
 10. The Gateway Deployment is rolled. The identity store's exclusive lock means only
    `strategy: Recreate` can finish that rollout. Session 3 and its recording.
 
+## Signing in through an IdP (`SL_KIND_IDP`)
+
+The Control Plane chart accepts only `https://` for `oidc.issuer` and `oidc.redirectUri`.
+With `SL_KIND_IDP` set, the run serves both over TLS, with certificates from the per-run
+CA that also issues the WORM store's:
+
+- `tests/fullstack/idp/oidc_double.py` runs on the runner's loopback. `tls_front.py`
+  serves it as the issuer, `https://<kind network gateway>:18190`, an address both the
+  Control Plane pod (through one `extraEgress` rule) and the runner reach.
+- `tls_front.py` also serves `https://127.0.0.1:18182` in front of the Control Plane's REST
+  port-forward on `127.0.0.1:18180`. That is the redirect URI's origin, and the Control
+  Plane serves its sign-in pages for it, so a browser signs in there.
+- The chart has no CA setting for the IdP, because the Control Plane reads the IdP with
+  the JVM's default trust. The run builds a PKCS12 trust store holding the run's CA with
+  `keytool`, mounts it from a ConfigMap through `extraVolumes`, and makes it the default
+  with `-Djavax.net.ssl.trustStore` in `java.toolOptions`. Nothing else in the install
+  uses the default trust: the WORM store's client trusts `recording.worm.tls.caBundle`
+  alone.
+
+The run then requires the verification page, fetched through the front, to name the
+issuer in its CSP `form-action`. The page names it only after the Control Plane has read
+the issuer's discovery document over TLS. With `KEEP_UP`, the double and the front keep
+running after the run. The front still forwards to `127.0.0.1:18180`, so tooling that
+forwards the Control Plane there again, such as the red-team harness, gets the sign-in
+pages back.
+
 ## Running it locally
 
 It needs about 4 GB of free memory and `kind`, `kubectl`, `helm`, `docker`,
-`openssl`, `ssh`, `curl`, `python3` and `java`.
+`openssl`, `ssh`, `curl`, `python3` and `java` (and `keytool` with `SL_KIND_IDP`).
 
 Build each image from the root of its own repo, then run the harness from this one:
 
@@ -111,6 +137,7 @@ DASHBOARD_CHART=../Dashboard/deploy/helm/sessionlayer-dashboard \
 | `KIND_CLUSTER` | `sl-kind` | |
 | `SL_KIND_WORKDIR` | `/tmp/sl-kind-<pid>` | scratch, wiped at start |
 | `SL_KIND_EVIDENCE_DIR` | `$SL_KIND_WORKDIR/evidence` | pod logs, events and descriptions, written on every exit |
-| `SL_KIND_IDP` | unset | sign in through an OpenID Provider double: `tests/fullstack/idp/oidc_double.py` runs on the runner, bound to the kind network's gateway address; the Control Plane gets `oidc.enabled` and one `extraEgress` rule to it, and the run checks the verification page is served. The release's red-team harness sets it; the nightly install does not |
-| `SL_KIND_IDP_PORT` | `18190` | the IdP double's port |
-| `KEEP_UP` | unset | leave the cluster running, and write `$SL_KIND_WORKDIR/kind-state.env` (mode 0600: names, the node address and SSH port, the admin client credential) for tooling that attaches to it, such as the release's red-team harness |
+| `SL_KIND_IDP` | unset | sign in through an OpenID Provider double over HTTPS; see below. The release's red-team harness sets it; the nightly install does not |
+| `SL_KIND_IDP_PORT` | `18190` | the issuer's port; the double itself listens on the next port, on loopback |
+| `FS_CP_WEB_PORT` | `18182` | with `SL_KIND_IDP`, the HTTPS port of the sign-in pages on the runner's loopback |
+| `KEEP_UP` | unset | leave the cluster running, and write `$SL_KIND_WORKDIR/kind-state.env` (mode 0600: names, the node address and SSH port, the admin client credential) for tooling that attaches to it, such as the release's red-team harness. With `SL_KIND_IDP` it also names the issuer, the sign-in origin (`KIND_CP_WEB`) and the CA file that issued both (`KIND_IDP_CA_FILE`) |
