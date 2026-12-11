@@ -3,6 +3,121 @@
 Notable changes to the SessionLayer Gateway, by release. Versions follow
 [Semantic Versioning](https://semver.org/); release tags are `vX.Y.Z`.
 
+## 1.0.0 (unreleased)
+
+1.0.0 is the first stable release of the Gateway. It speaks gRPC protocol
+`1.1` to the Control Plane and wire protocol `1.0` to Agents, and seals
+recordings in SLREC2, all from Contracts `v2.0.0`.
+
+It is a fresh install. There is no upgrade from 0.0.x: a 0.0.x Gateway cannot
+talk to a 1.0 Control Plane, and a 1.0 Gateway enrolls anew
+([No upgrade from 0.0.x](https://github.com/SessionLayer/Documentation/blob/main/docs/known-limitations.md#no-upgrade-from-00x)).
+What 1.0 does not do is listed in
+[Known limitations](https://github.com/SessionLayer/Documentation/blob/main/docs/known-limitations.md),
+and which versions belong together in
+[Compatibility and support](https://github.com/SessionLayer/Documentation/blob/main/docs/operations/compatibility.md).
+
+### Summary
+
+- **The binary is `sessionlayer-gateway`**, with `--version-json` in the shape
+  of the Control Plane's `GET /v1/version` (#32).
+- **Protocols.** Every Control Plane channel negotiates its version, and a wire
+  protocol error is answered with `ERROR` (#41). The device-flow start carries
+  the SSH target (#48). Contracts are vendored at the 2.0.0 line (#45, #66,
+  #91, #114).
+- **Pre-authentication** is bounded in time, per source and in total, the way
+  OpenSSH's `MaxStartups` and `PerSourceMaxStartups` are (#39). The SSH key
+  decoders refuse a certificate whose CA key is itself a certificate, and a
+  public-key blob over 16 KiB, before the client has authenticated (#128).
+- **Recording.** Recordings are sealed in SLREC2, and the Gateway reads them
+  back (#51). The recording store's CA is required at startup (#31). The
+  finalize audit lists are bounded and report what they leave out (#42). The
+  spool refuses an unsafe spool directory and a sidecar that is not a regular
+  file, and its quarantine is bounded by the spool capacity (#70). The reader
+  releases the verified prefix of an INCOMPLETE recording with `--forensic`
+  (#96).
+- **Sessions.** A session ends at its signed deadline in every expiry mode
+  (#43); JIT sessions end with their approved window by default (#37). The
+  per-connection channel cap counts open channels (#34), and the outer
+  transport's idle timer sits past the idle bound (#50).
+- **Keys.** The key a user proved in an OTP or device-flow login is sent for
+  pinning (#60). Break-glass requires user presence and verification, accepts
+  `sk-ssh-ed25519` keys (#62), and reports a refused signature's flags to the
+  Control Plane, which audits and alerts on it (#91).
+- **Readiness and drain.** The Gateway reports unready while it has no live
+  lock feed (#55), and a draining one inside its pre-drain grace (#101). The
+  `SIGTERM` drain is proven on the real process (#46), and the chart's
+  termination grace fits the worst-case drain (#44). A replacement pod waits
+  for the draining pod's data-dir lock instead of exiting (#71). Liveness and
+  startup probe the readiness port, not SSH (#73).
+- **ProxyJump** is EXPERIMENTAL: it logs a warning at startup, and its gaps are
+  documented (#38). A hop is authorized before the Gateway asks for its host
+  certificate (#114), and a deny rule refusing a hop is tested through a real
+  Control Plane (#118).
+- **Control Plane channel.** `bootstrap.server_name` is honoured on the runtime
+  channel (#28), and the channel is rebuilt when the credential renews (#30).
+  The chart keeps the Gateway identity across restarts (#29).
+- **Hardening and observability.** A regular file in the Landlock lists gets
+  only the rights a file can hold, so the default ruleset is fully enforced
+  (#72). The shipped collector configuration produces the span metrics the RED
+  alerts select (#95), and the lock-feed alert pages on an outage, not on one
+  unhealthy push (#102). Logs carry no ANSI escapes unless stdout is a terminal
+  (#64).
+- **Releases.** Release assets follow one naming scheme, releases go through a
+  verified draft, and the chart is published to OCI (#40). The amd64 and arm64
+  binaries are built twice in a pinned build image and must match, and the
+  image carries them as built (#105).
+- **Dependencies.** `p256` 0.14 and `ssh-key` 0.7 replace the versions an
+  advisory flagged (#47); rustls is at 0.23.48 (#66); the OpenTelemetry crates
+  are at 0.33 (#113); the RustCrypto release candidates moved to their final
+  releases (#126).
+- **Tests.** Full-stack legs run against real Control Plane replicas: locks and
+  quarantine (#52), a replica kill (#54), OTP login (#56), Agent join and clone
+  lock (#57), a Vault-issued user certificate (#63), group-snapshot
+  authorization (#65), break-glass with the IdP down (#81) and with a
+  touch-only key (#99), FIDO2 user certificates and auto-pin (#106), and
+  ProxyJump (#114). The four charts install on kind nightly (#61), from the
+  published release (#125), with the IdP served over HTTPS (#129).
+
+### Fixed in the release candidates
+
+- **A pre-authentication crash** (1.0.0-rc.1, #128). The `ssh-key` release
+  candidate the Gateway builds on decoded a certificate whose CA key is itself a
+  certificate by recursing into it, once per nesting level. A chain that fits
+  in one SSH packet overflowed a worker thread's stack and aborted the Gateway,
+  and russh's publickey authentication reached that decoder before the client
+  had authenticated. The Gateway now builds `ssh-key` from a vendored copy
+  (`third_party/ssh-key`) with the 0.7.0 fixes backported: a certificate as a
+  CA key is refused, and so are more than 256 principals. As a second,
+  independent limit, a publickey request whose key blob exceeds 16 KiB is
+  refused without being decoded. Real keys and certificates are far smaller.
+- **Dependencies moved for advisories and yanked releases.** `p521` 0.14.1 for
+  RUSTSEC-2026-0662 (1.0.0-rc.2, #130): the Gateway signs P-521 only through
+  SSH's SHA-512 path, so nothing it signed was affected and no key needs
+  rotating. `ecdsa` 0.17.1 (#123) and `serde` 1.0.230 (#119), after 0.17.0 and
+  1.0.229 were yanked, and `serde_json` 1.0.157 for RUSTSEC-2026-0659 (#104),
+  in 1.0.0-rc.1. `curve25519-dalek` 5.1.0 for RUSTSEC-2026-0620 (1.0.0-rc.1,
+  #126).
+- **The deploy documentation and example manifest** name the release they ship
+  with, not `v0.0.2` (1.0.0-rc.2, #131).
+
+### What to configure
+
+- `ssh.recorder.spool_quarantine_bytes` bounds the spool files a crash leaves
+  in `<spool_dir>/quarantine/`. Unset, it is `spool_capacity_bytes`, and it may
+  not be set lower. Nothing clears the quarantine on its own: recover the files
+  with the offline decrypt tool's `--forensic` mode, then delete them.
+- A configured spool directory that is missing, not a directory, or writable by
+  its group or others stops the Gateway at startup. The chart and the example
+  manifest set `fsGroupChangePolicy: OnRootMismatch`, because the kubelet's
+  default re-applies group write to the data volume at every mount.
+- `identity.data_dir_lock_wait_secs` (default 90) is how long a starting
+  Gateway waits for another process's data-dir lock. The chart renders it from
+  `terminationGracePeriodSeconds`.
+- Break-glass keys must be generated with `ssh-keygen -O verify-required` and
+  without `-O no-touch-required`: a signature that does not assert both user
+  presence and user verification is refused.
+
 ## 0.0.2 (superseded)
 
 The `v0.0.2` tag was moved after its first release run, so two different
