@@ -40,7 +40,7 @@ build both platforms:
 $ scripts/release-build.sh dist amd64
 $ docker build -f deploy/Dockerfile -t sessionlayer/gateway:dev .
 $ docker run --rm sessionlayer/gateway:dev --version
-sessionlayer-gateway 1.0.0-rc.1
+sessionlayer-gateway 1.0.0-rc.2
 component:      SessionLayer Gateway
 grpc-protocol:  1.1 - 1.1  (sessionlayer.controlplane.v1)
 wire-protocol:  1.0 - 1.0  (contracts/wire/agent-gateway-v1.md)
@@ -52,7 +52,7 @@ names grep as written:
 
 ```console
 $ docker logs sessionlayer-gateway 2>&1 | grep 'semver='
-2026-08-04T11:44:42.380809Z  INFO SessionLayer Gateway starting component=SessionLayer Gateway semver=1.0.0-rc.1 protocol_range=1.1-1.1 io_backend=Epoll cp_mtls_endpoint=https://127.0.0.1:9443
+2026-08-04T11:44:42.380809Z  INFO SessionLayer Gateway starting component=SessionLayer Gateway semver=1.0.0-rc.2 protocol_range=1.1-1.1 io_backend=Epoll cp_mtls_endpoint=https://127.0.0.1:9443
 ```
 
 `CLICOLOR_FORCE=1` forces colour without a terminal, for a pager or viewer that
@@ -66,7 +66,7 @@ every platform manifest with keyless cosign, and attaches an SPDX SBOM and SLSA
 provenance. Set `TAG` to the release you deploy, then verify before you pull:
 
 ```bash
-TAG=v1.0.0-rc.1
+TAG=v1.0.0-rc.2
 
 cosign verify \
   --certificate-identity-regexp '^https://github\.com/SessionLayer/Gateway/\.github/workflows/release\.yml@refs/tags/' \
