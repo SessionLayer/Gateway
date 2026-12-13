@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -151,11 +152,18 @@ impl InnerClient {
         cfg: &InnerLegConfig,
         reverse_tx: Option<mpsc::Sender<ReverseOpen>>,
     ) -> Result<Self, InnerLegError> {
+        // A node with several host keys presents the one whose algorithm comes first
+        // here, so the anchored key types lead the list (`host_key_algorithms`).
+        let preferred = russh::Preferred {
+            key: Cow::Owned(verifier.host_key_algorithms()),
+            ..Default::default()
+        };
         let config = Arc::new(client::Config {
             window_size: cfg.window_size,
             maximum_packet_size: cfg.max_packet_size,
             inactivity_timeout: cfg.idle_timeout,
             keepalive_interval: None,
+            preferred,
             ..Default::default()
         });
 

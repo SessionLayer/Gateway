@@ -326,6 +326,117 @@ async fn untrusted_host_key_aborts_no_tofu() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A node with an Ed25519 and an ECDSA host key, each in its own `HostKey` file.
+async fn start_two_key_node(
+    cp: &MockCp,
+    ed25519: &KeyMat,
+    ecdsa: &KeyMat,
+) -> anyhow::Result<(ContainerAsync<GenericImage>, u16)> {
+    let mut node = GenericImage::new(NODE_IMAGE, NODE_TAG)
+        .with_wait_for(WaitFor::message_on_stderr("Server listening on"))
+        .with_startup_timeout(Duration::from_secs(120))
+        .with_env_var("TRUSTED_USER_CA", cp.session_ca_public_line());
+    for (key, file) in [
+        (ed25519, "ssh_host_ed25519_key"),
+        (ecdsa, "ssh_host_ecdsa_key"),
+    ] {
+        node = node
+            .with_copy_to(
+                CopyTargetOptions::new(format!("/etc/ssh/{file}")).with_mode(0o600),
+                key.private_openssh.clone().into_bytes(),
+            )
+            .with_copy_to(
+                CopyTargetOptions::new(format!("/etc/ssh/{file}.pub")).with_mode(0o644),
+                key.public_line.clone().into_bytes(),
+            );
+    }
+    let node = node.start().await?;
+    let port = node.get_host_port_ipv4(22).await?;
+    Ok((node, port))
+}
+
+/// release#241: a node registered by its ECDSA host key that also holds an Ed25519
+/// key. russh's default list offers Ed25519 first, so the node presented its Ed25519
+/// key and every session aborted with `host_verification_failed`. The inner leg now
+/// offers the anchored key type first. An anchor the node does not hold is still
+/// refused, and a host-CA anchor brings its certified key type forward the same way.
+#[tokio::test]
+async fn a_node_anchored_by_its_ecdsa_key_carries_a_session_beside_an_ed25519_key(
+) -> anyhow::Result<()> {
+    build_images().await?;
+    let cp = MockCp::start().await;
+    let pin = gen_key(Algorithm::Ed25519);
+    let ed25519 = gen_key(Algorithm::Ed25519);
+    let ecdsa = gen_key(Algorithm::Ecdsa {
+        curve: ssh_key::EcdsaCurve::NistP256,
+    });
+    let impostor = gen_key(Algorithm::Ecdsa {
+        curve: ssh_key::EcdsaCurve::NistP256,
+    });
+    grant(&cp, &pin);
+
+    let (node, node_port) = start_two_key_node(&cp, &ed25519, &ecdsa).await?;
+    let dial = format!("127.0.0.1:{node_port}");
+    let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config())).await;
+    let client = client_container(&pin).await;
+    let session = |command: &str| ssh_cmd(gw_port, &[], "deploy%node-e2e", command);
+
+    cp.set_node_connection(
+        NODE_ID,
+        &dial,
+        cp.pinned_verification(ecdsa.public_wire.clone()),
+    );
+    let (code, stdout, stderr) = ssh_exec(&client, session("echo ECDSA_PINNED_OK")).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "a node pinned by its ECDSA key must verify though it also holds an Ed25519 key; stderr={stderr}"
+    );
+    assert!(stdout.contains("ECDSA_PINNED_OK"), "stdout={stdout:?}");
+
+    // The same node, anchored by an ECDSA key it does not hold: still refused.
+    cp.set_node_connection(
+        NODE_ID,
+        &dial,
+        cp.pinned_verification(impostor.public_wire.clone()),
+    );
+    let (code, stdout, stderr) = ssh_exec(&client, session("echo SHOULD_NOT_RUN")).await;
+    assert_ne!(code, Some(0), "a wrong host key must abort (no TOFU)");
+    assert!(
+        stderr.contains("offline or unavailable"),
+        "generic user error; stderr={stderr:?}"
+    );
+    assert!(!stdout.contains("SHOULD_NOT_RUN"));
+
+    // A host certificate for the ECDSA key, verified against the host CA.
+    let (_line, cert_wire) = cp.sign_host_cert(&ecdsa.public_wire, &[NODE_ID], 3600);
+    cp.set_node_connection(
+        NODE_ID,
+        &dial,
+        cp.host_ca_verification(cert_wire, &[NODE_ID]),
+    );
+    let (code, stdout, stderr) = ssh_exec(&client, session("echo ECDSA_HOST_CA_OK")).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "a host certificate for the node's ECDSA key must verify; stderr={stderr}"
+    );
+    assert!(stdout.contains("ECDSA_HOST_CA_OK"), "stdout={stdout:?}");
+
+    // And anchored by its Ed25519 key, the node still verifies.
+    cp.set_node_connection(
+        NODE_ID,
+        &dial,
+        cp.pinned_verification(ed25519.public_wire.clone()),
+    );
+    let (code, stdout, stderr) = ssh_exec(&client, session("echo ED25519_PINNED_OK")).await;
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(stdout.contains("ED25519_PINNED_OK"), "stdout={stdout:?}");
+
+    drop(node);
+    Ok(())
+}
+
 #[tokio::test]
 async fn mismatched_host_cert_principal_aborts() -> anyhow::Result<()> {
     build_images().await?;

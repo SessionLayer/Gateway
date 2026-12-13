@@ -3,6 +3,20 @@
 Notable changes to the SessionLayer Gateway, by release. Versions follow
 [Semantic Versioning](https://semver.org/); release tags are `vX.Y.Z`.
 
+## 1.0.1 (unreleased)
+
+### Fixed
+
+- **A node anchored by its ECDSA host key aborted every session when it also
+  had an Ed25519 key** (#138). The inner leg offered russh's default host-key
+  algorithms, Ed25519 first, so such a node presented its Ed25519 key, and the
+  Gateway refused it as unverified (`host_verification_failed`). The inner leg
+  now offers the node's anchored key types first: those of its pinned keys,
+  and with a host-CA anchor, the type of the key its host certificate
+  certifies. The other algorithms follow, so a node that holds none of the
+  anchored types is still refused as unverified. Which keys verify is
+  unchanged.
+
 ## 1.0.0 (2026-12-13)
 
 1.0.0 is the first stable release of the Gateway. It speaks gRPC protocol
