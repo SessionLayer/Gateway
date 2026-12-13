@@ -13,11 +13,19 @@
 //! nothing. A directory changes owner only after everything in it, so a start that
 //! stops half way leaves a directory that is still root's, and the next start
 //! finishes the walk.
+//!
+//! Root follows the configured path only along a route nobody else controls
+//! ([`trusted_route`]): every directory on the way is root's and writable by nobody
+//! else (or sticky), and every symbolic link on the way is root's. Otherwise someone
+//! who could write a directory on that route could point it, or swap it during the
+//! walk, at a root-owned tree of their choosing, and root would hand that tree over.
 
 use anyhow::{bail, Context};
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use super::privdrop::Target;
 
@@ -25,9 +33,13 @@ use super::privdrop::Target;
 /// deep (`recording-spool/quarantine/<file>`).
 const MAX_DEPTH: usize = 16;
 
+/// How many symbolic links the route may follow, as the kernel's `ELOOP` bound.
+const MAX_LINKS: usize = 40;
+
 /// Makes `dir`, and everything root left in it, owned by `target`'s user and group.
 /// Returns how many paths changed owner: 0 when the directory is already the
-/// user's. A missing `dir` is created first, with mode 0700.
+/// user's. A missing `dir` is created first, with mode 0700, in a parent that has to
+/// exist.
 pub fn hand_over(dir: &Path, target: Target) -> anyhow::Result<usize> {
     let (uid, gid) = (target.uid.as_raw(), target.gid.as_raw());
     hand_over_with(dir, 0, uid, &mut |path: &Path| {
@@ -43,22 +55,26 @@ fn hand_over_with(
     to_uid: u32,
     chown: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> anyhow::Result<usize> {
-    if let Err(e) = std::fs::symlink_metadata(dir) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(e).with_context(|| format!("reading {}", dir.display()));
+    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    let dir = match std::fs::symlink_metadata(&dir) {
+        Ok(_) => trusted_route(&dir, from_uid)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+                bail!("{} names no directory to create", dir.display());
+            };
+            let parent = trusted_route(parent, from_uid)?;
+            check_passage(&parent, from_uid)?;
+            let created = parent.join(name);
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&created)
+                .with_context(|| format!("creating {}", created.display()))?;
+            created
         }
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        DirBuilder::new()
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
-    }
-    // The configured path may be a symbolic link to the directory. Resolve it once,
-    // so every change below names the directory itself and follows no link.
-    let dir = std::fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    // `dir` now names the directory itself, reached by no link, so every change
+    // below names it directly.
     let meta =
         std::fs::symlink_metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
     if !meta.is_dir() {
@@ -90,6 +106,108 @@ fn hand_over_with(
     walk(&dir, 1, from_uid, to_uid, chown, &mut changed)?;
     chown(&dir).with_context(|| format!("handing {} to run_as_user", dir.display()))?;
     Ok(changed + 1)
+}
+
+/// Resolves `path` as the kernel would, one component at a time, and refuses a
+/// route that someone other than root could change. Every directory the route
+/// passes through has to pass [`check_passage`], and every symbolic link it follows
+/// has to be root's: a link anyone else owns, at any component, the last one
+/// included, is refused before it is followed. Returns the resolved path, which
+/// contains no link; the last component itself is left to the caller.
+///
+/// `from_uid` stands in for root, so tests can run as their own user.
+fn trusted_route(path: &Path, from_uid: u32) -> anyhow::Result<PathBuf> {
+    enum Step {
+        Root,
+        Up,
+        Name(OsString),
+    }
+    fn steps(path: &Path) -> Vec<Step> {
+        path.components()
+            .filter_map(|c| match c {
+                Component::RootDir => Some(Step::Root),
+                Component::ParentDir => Some(Step::Up),
+                Component::Normal(name) => Some(Step::Name(name.to_owned())),
+                Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect()
+    }
+
+    let absolute =
+        std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+    let mut todo: VecDeque<Step> = steps(&absolute).into();
+    let mut at = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(step) = todo.pop_front() {
+        match step {
+            Step::Root => at = PathBuf::from("/"),
+            // `at` holds no link, so its parent is the lexical one.
+            Step::Up => {
+                at.pop();
+            }
+            Step::Name(name) => {
+                check_passage(&at, from_uid)?;
+                let next = at.join(&name);
+                let meta = std::fs::symlink_metadata(&next)
+                    .with_context(|| format!("reading {}", next.display()))?;
+                if !meta.file_type().is_symlink() {
+                    at = next;
+                    continue;
+                }
+                if meta.uid() != 0 && meta.uid() != from_uid {
+                    bail!(
+                        "{} is a symbolic link owned by uid {}, not root; refusing to follow \
+                         it to hand its target to run_as_user (a link someone else planted \
+                         could point the change of owner anywhere)",
+                        next.display(),
+                        meta.uid()
+                    );
+                }
+                links += 1;
+                if links > MAX_LINKS {
+                    bail!(
+                        "{} follows more than {MAX_LINKS} symbolic links",
+                        path.display()
+                    );
+                }
+                let target = std::fs::read_link(&next)
+                    .with_context(|| format!("reading the link {}", next.display()))?;
+                // A relative target continues from the link's own directory, `at`.
+                for step in steps(&target).into_iter().rev() {
+                    todo.push_front(step);
+                }
+            }
+        }
+    }
+    Ok(at)
+}
+
+/// A directory the route passes through: root's, and writable by nobody else unless
+/// it is sticky. In a sticky directory only an entry's owner can rename or remove it,
+/// and the route checks the owner of every entry it takes from there.
+fn check_passage(dir: &Path, from_uid: u32) -> anyhow::Result<()> {
+    let meta =
+        std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    if !meta.is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+    if meta.uid() != 0 && meta.uid() != from_uid {
+        bail!(
+            "{} belongs to uid {}, not root; refusing to hand over a directory reached \
+             through it",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        bail!(
+            "{} has mode {mode:o}: others can write it, so they could swap what root is about \
+             to hand over; refusing to hand over a directory reached through it",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn walk(
@@ -285,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_missing_directory_is_created_private_then_handed_over() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = private_dir();
         let dir = parent.path().join("data");
         let seen = record(&dir).unwrap();
         assert_eq!(seen, [PathBuf::new()]);
@@ -303,6 +421,118 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         let err = record(dir.path()).unwrap_err().to_string();
         assert!(err.contains("levels deep"), "{err}");
+    }
+
+    /// A link root itself made at the configured path (data_dir moved to another
+    /// volume, say) is followed, and its target is handed over.
+    #[test]
+    fn a_link_root_owns_at_the_configured_path_is_followed() {
+        let target = private_dir();
+        std::fs::write(target.path().join("identity.json"), b"{}").unwrap();
+        let staging = private_dir();
+        let link = staging.path().join("data");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+
+        let seen = record(&link).unwrap();
+        assert_eq!(seen, [PathBuf::from("identity.json"), PathBuf::new()]);
+    }
+
+    /// A symbolic link the test plants straight in /tmp, which is root's and sticky,
+    /// so a route to it passes every directory check and reaches the link itself.
+    /// The link is removed when the guard drops.
+    struct PlantedLink(PathBuf);
+
+    impl PlantedLink {
+        fn to(target: &Path, name: &str) -> Self {
+            let path = PathBuf::from(format!("/tmp/sl-handover-{}-{name}", std::process::id()));
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for PlantedLink {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Security review of #139: the configured path was canonicalised, so a link at
+    /// it was followed whoever owned it, and a link planted under a parent someone
+    /// else can write pointed root's change of owner at a tree of their choosing.
+    /// Here the link belongs to the test's own uid, which `from_uid` does not match.
+    #[test]
+    fn regression_a_non_root_top_level_symlink_is_refused_before_it_is_followed() {
+        let victim = private_dir();
+        let planted = PlantedLink::to(victim.path(), "spool");
+
+        let err = hand_over_with(&planted.0, me() + 1, me() + 7, &mut |_: &Path| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("symbolic link owned by uid"),
+            "the symlink guard must fire first: {err}"
+        );
+    }
+
+    /// The same, one component up: a link someone else owns anywhere on the route
+    /// is refused, not only at its last component.
+    #[test]
+    fn a_link_someone_else_owns_earlier_on_the_route_is_refused() {
+        let victim = private_dir();
+        std::fs::create_dir(victim.path().join("data")).unwrap();
+        let planted = PlantedLink::to(victim.path(), "lib");
+
+        let err = hand_over_with(
+            &planted.0.join("data"),
+            me() + 1,
+            me() + 7,
+            &mut |_: &Path| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("symbolic link owned by uid"), "{err}");
+    }
+
+    /// A directory on the route that others can write would let them swap the data
+    /// directory between the checks and the walk. Sticky ones, like /tmp, are fine:
+    /// every test here runs under /tmp.
+    #[test]
+    fn a_route_through_a_directory_others_can_write_is_refused() {
+        let shared = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let data = shared.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = record(&data).unwrap_err().to_string();
+        assert!(err.contains("others can write it"), "{err}");
+
+        // The same directory made sticky: only an entry's owner can move it.
+        std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(record(&data).unwrap(), [PathBuf::new()]);
+    }
+
+    #[test]
+    fn a_route_through_a_directory_of_another_user_is_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let data = parent.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        // The parent belongs to the test's uid, which is neither "root" (0) nor `from_uid`.
+        let err = hand_over_with(&data, me() + 1, me() + 7, &mut |_: &Path| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not root; refusing to hand over a directory reached"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_directory_needs_its_parent() {
+        let parent = private_dir();
+        let err = record(&parent.path().join("missing/data"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing"), "{err}");
     }
 
     #[test]

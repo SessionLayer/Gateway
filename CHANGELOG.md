@@ -36,8 +36,15 @@ Notable changes to the SessionLayer Gateway, by release. Versions follow
 - With `run_as_user` set, `data_dir` has to be either root's and private
   (`0700`, as `install -d -m 0700` creates it) or already `run_as_user`'s. A
   root-owned `data_dir` that others can read or enter, or one that belongs to a
-  third user, stops the start. A configured `ssh.recorder.spool_dir` outside
-  `data_dir` is handed over the same way.
+  third user, stops the start. Root follows the path only through directories
+  that are root's and that nobody else can write (or that are sticky), and
+  only through symbolic links that are root's; any other route stops the start.
+  A configured `ssh.recorder.spool_dir` outside `data_dir` is handed over the
+  same way. Under the systemd unit it must also be added to `ReadWritePaths`
+  (and to Landlock's `read_write_paths`), or `ProtectSystem=strict` keeps it
+  read-only and the Gateway stops at startup.
+- `ha.drain.readyz_addr` is bound after the drop, so with `run_as_user` set it
+  has to be an unprivileged port.
 - The Gateway still reads its config file as root. The other files the config
   names (`bootstrap.ca_cert_path`, `ssh.recorder.upload_ca_pem_path`, and
   `ssh.host_key_path` when it is outside `data_dir`) are read after the drop,

@@ -6,7 +6,7 @@ use gateway_core::{
     config::{CoordinationConfig, GatewayConfig, HaConfig},
     cpauth, ha, handshake, health, identity, listen, mtls, ssh, tls, version,
 };
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -112,7 +112,7 @@ fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
             // A spool directory of its own outside the data directory is written
             // after the drop too. One inside it is handed over with it.
             if let Some(spool) = cfg.ssh.recorder.spool_dir.as_deref() {
-                if !spool.starts_with(&cfg.data_dir) {
+                if !lexically_within(spool, &cfg.data_dir) {
                     handed_over += privilege_drop.hand_over(spool)?;
                 }
             }
@@ -396,6 +396,31 @@ impl PreboundSockets {
             ssh: bind(&cfg.ssh.listen_addr, "ssh.listen_addr")?,
             agent: bind(&cfg.ssh.agent.listen_addr, "ssh.agent.listen_addr")?,
         })
+    }
+}
+
+/// Whether `path` names `dir` or something under it. Both are made absolute and
+/// their `.` and `..` resolved lexically, without reading the filesystem: root cannot
+/// look inside a data directory that is already run_as_user's. So `<data_dir>/../x`
+/// is outside. A path that reaches into `dir` only through a symbolic link counts as
+/// outside too; its own hand-over then refuses the route through the user's directory.
+fn lexically_within(path: &Path, dir: &Path) -> bool {
+    fn normal(p: &Path) -> Option<PathBuf> {
+        let mut out = PathBuf::new();
+        for c in std::path::absolute(p).ok()?.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        Some(out)
+    }
+    match (normal(path), normal(dir)) {
+        (Some(path), Some(dir)) => path.starts_with(dir),
+        _ => false,
     }
 }
 
@@ -760,6 +785,19 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spool_dir_is_inside_the_data_dir_only_after_dot_dot_is_resolved() {
+        let data = Path::new("/var/lib/sessionlayer-gateway");
+        let within = |p: &str| lexically_within(Path::new(p), data);
+        assert!(within("/var/lib/sessionlayer-gateway"));
+        assert!(within("/var/lib/sessionlayer-gateway/recording-spool"));
+        assert!(within("/var/lib/sessionlayer-gateway/./a/../spool"));
+        assert!(!within("/var/lib/sessionlayer-gateway/../spool"));
+        assert!(!within("/var/lib/sessionlayer-gateway/a/../../spool"));
+        assert!(!within("/var/lib/sessionlayer-gateway-spool"));
+        assert!(!within("/var/spool/sessionlayer"));
+    }
 
     #[test]
     fn default_config_bootstraps_no_identity() {
