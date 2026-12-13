@@ -68,6 +68,9 @@ base64 = { workspace = true }
 clap = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
+# Listening sockets taken before the privilege drop (src/listen.rs). Already in the
+# graph under tokio.
+socket2 = "0.6"
 
 # statvfs, so the recording spool's caps fit the volume it is on.
 [target.'cfg(unix)'.dependencies]

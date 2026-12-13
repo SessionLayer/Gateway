@@ -10,9 +10,11 @@ Restart=on-failure
 RestartSec=2s
 
 # Start as root to bind :22; keep only the capabilities needed to bind the
-# privileged port and to perform the in-process drop (setgroups/setgid/setuid).
-# The daemon then drops to hardening.run_as_user and these ambient caps are
-# cleared by the setuid - the steady state holds no capabilities.
+# privileged port, to hand data_dir to hardening.run_as_user while it is still
+# root's (CAP_CHOWN), and to perform the in-process drop (setgroups/setgid/
+# setuid). There is no CAP_DAC_OVERRIDE, so root cannot open data_dir once it is
+# the user's: the daemon drops before it opens data_dir, and these ambient caps
+# are cleared by the setuid - the steady state holds no capabilities.
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN
 

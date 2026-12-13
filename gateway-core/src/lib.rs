@@ -7,6 +7,7 @@ pub mod ha;
 pub mod handshake;
 pub mod health;
 pub mod identity;
+pub mod listen;
 pub mod mtls;
 pub mod netmatch;
 mod secret;

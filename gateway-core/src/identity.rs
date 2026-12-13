@@ -177,12 +177,15 @@ impl IdentityStore {
         std::fs::create_dir_all(&data_dir)?;
 
         let lock_path = data_dir.join(LOCK_NAME);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        // Owner-only, like everything else the Gateway creates in its data directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
 
         let already_locked = || IdentityError::AlreadyLocked {
             path: data_dir.clone(),
@@ -868,6 +871,28 @@ mod tests {
             matches!(second, Err(IdentityError::AlreadyLocked { .. })),
             "a second process must be refused the data-dir lock"
         );
+    }
+
+    /// Everything the store creates is its owner's alone: the lock file, the
+    /// identity, and the identity a renewal writes in its place.
+    #[cfg(unix)]
+    #[test]
+    fn the_store_creates_owner_only_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let store = IdentityStore::open(dir.path()).unwrap();
+        assert_eq!(mode(&dir.path().join(LOCK_NAME)), 0o600);
+        store
+            .persist_issued(sample_issued("gw-modes", 0, SystemTime::now()))
+            .unwrap();
+        assert_eq!(mode(&dir.path().join(MANIFEST_NAME)), 0o600);
+        store
+            .persist_issued(sample_issued("gw-modes", 1, SystemTime::now()))
+            .unwrap();
+        assert_eq!(mode(&dir.path().join(MANIFEST_NAME)), 0o600);
+        assert_eq!(store.load().unwrap().unwrap().generation, 1);
+        assert!(!dir.path().join(MANIFEST_TMP).exists());
     }
 
     #[test]

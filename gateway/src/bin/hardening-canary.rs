@@ -35,7 +35,7 @@ fn main() {
                 disable_coredumps: false,
                 ..Default::default()
             };
-            hardening::apply(&cfg, false).unwrap_or_else(|e| fail(&format!("APPLY_FAIL: {e}")));
+            hardening::confine(&cfg, false).unwrap_or_else(|e| fail(&format!("APPLY_FAIL: {e}")));
             let inside = std::path::Path::new(&arg).join("probe");
             std::fs::write(&inside, b"ok")
                 .unwrap_or_else(|e| fail(&format!("ALLOWED_DENIED: {e}")));
@@ -60,7 +60,7 @@ fn main() {
                 disable_coredumps: false,
                 ..Default::default()
             };
-            hardening::apply(&cfg, false).unwrap_or_else(|e| fail(&format!("APPLY_FAIL: {e}")));
+            hardening::confine(&cfg, false).unwrap_or_else(|e| fail(&format!("APPLY_FAIL: {e}")));
             match std::fs::read(&file) {
                 Ok(_) => println!("FILE_READABLE"),
                 Err(e) => fail(&format!("FILE_DENIED: {e}")),
@@ -114,7 +114,7 @@ fn apply_seccomp() {
         disable_coredumps: false,
         ..Default::default()
     };
-    gateway::hardening::apply(&cfg, false).unwrap_or_else(|e| fail(&format!("APPLY_FAIL: {e}")));
+    gateway::hardening::confine(&cfg, false).unwrap_or_else(|e| fail(&format!("APPLY_FAIL: {e}")));
 }
 
 #[cfg(target_os = "linux")]

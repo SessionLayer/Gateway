@@ -4,9 +4,15 @@
 use anyhow::{bail, Context};
 use nix::unistd::{setgid, setgroups, setuid, Gid, Group, Uid, User};
 
-pub struct DropReport {
-    pub uid: u32,
-    pub gid: u32,
+use super::DropReport;
+
+/// The user and group `run_as_user` / `run_as_group` name. Resolved before anything
+/// privileged runs, so a misnamed user stops the start before a socket is bound or
+/// a file changes owner.
+#[derive(Debug, Clone, Copy)]
+pub struct Target {
+    pub uid: Uid,
+    pub gid: Gid,
 }
 
 struct ResolvedUser {
@@ -14,7 +20,9 @@ struct ResolvedUser {
     primary_gid: Gid,
 }
 
-pub fn drop_to(user: &str, group: &str) -> anyhow::Result<DropReport> {
+/// Resolves the drop's target and checks that the drop can happen: the process is
+/// root and the target is not.
+pub fn resolve(user: &str, group: &str) -> anyhow::Result<Target> {
     let target = resolve_user(user).with_context(|| format!("resolving run_as_user {user:?}"))?;
     let uid = target.uid;
     let gid = match group.trim() {
@@ -33,6 +41,11 @@ pub fn drop_to(user: &str, group: &str) -> anyhow::Result<DropReport> {
     if uid.is_root() {
         bail!("run_as_user {user:?} resolves to uid 0 (root); refusing a no-op privilege drop");
     }
+    Ok(Target { uid, gid })
+}
+
+pub fn drop_to(target: Target) -> anyhow::Result<DropReport> {
+    let Target { uid, gid } = target;
 
     setgroups(&[gid]).context("setgroups (dropping supplementary groups)")?;
     setgid(gid).context("setgid")?;

@@ -274,6 +274,16 @@ pub async fn bind(
     config: Arc<SshServerConfig>,
     deps: HandlerDeps,
 ) -> Result<BoundServer, SshServerError> {
+    bind_on(config, deps, None).await
+}
+
+/// [`bind`] on `socket`, when the caller took `listen_addr` ahead
+/// ([`crate::listen::bind`]), as a Gateway that drops privileges does.
+pub async fn bind_on(
+    config: Arc<SshServerConfig>,
+    deps: HandlerDeps,
+    socket: Option<std::net::TcpListener>,
+) -> Result<BoundServer, SshServerError> {
     validate_config(&config)?;
 
     let lb_cidrs = netmatch::parse_cidrs(&config.proxy.lb_cidrs)?;
@@ -307,7 +317,7 @@ pub async fn bind(
         ..Default::default()
     };
 
-    let listener = TcpListener::bind(&config.listen_addr).await?;
+    let listener = crate::listen::listener(&config.listen_addr, socket).await?;
     let local_addr = listener.local_addr()?;
 
     let inner = Arc::new(ServerInner {

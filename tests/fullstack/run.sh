@@ -208,6 +208,10 @@ preserve_evidence() {
   cp -p "$WORKDIR"/kms/kms.env "$WORKDIR"/kms/cp-insecure-endpoint.log "$WORKDIR"/kms/cp-endpoint-override-refused.log "$EVIDENCE_DIR/" 2>/dev/null || true
   cp -p "$WORKDIR"/kms/requests.log "$EVIDENCE_DIR/kms-requests.log" 2>/dev/null || true
   cp -p "$WORKDIR"/cp-groups*.log "$WORKDIR"/groups/idp-*.log "$EVIDENCE_DIR/" 2>/dev/null || true
+  # The systemd leg's Gateway logs to the journal, under a unit name unique to this run.
+  if [[ -n "${SYSTEMD_INSTALLED:-}" ]]; then
+    systemd_journal > "$EVIDENCE_DIR/gateway-systemd.log"
+  fi
   # local-kms's own output lives inside the container, so it has to be pulled out before
   # teardown removes it. The explicit PATH is not decoration: a die() inside a rest-only
   # operator step leaves the docker stub on PATH, and this runs before cleanup restores it.
@@ -243,6 +247,7 @@ cleanup() {
     return
   fi
   for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
+  teardown_systemd_gateway
   docker rm -f "$NODE_CONTAINER" "$AGENT_NODE_CONTAINER" "$KMS_CONTAINER" "$VAULT_CONTAINER" \
     "$AGENT_OIDC_CONTAINER" "$AGENT_MTLS_CONTAINER" "$AGENT_CLONE_CONTAINER" >/dev/null 2>&1 || true
   "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
@@ -3901,6 +3906,256 @@ print(json.dumps({"name": "fullstack-proxyjump-deny",
 
 # ── With the real CP DOWN, a new session must fail CLOSED - never fail-open. LAST case
 # (it kills the CP). The full-stack proves this in a way MockCp cannot: a real dead decision plane.
+# ── the shipped systemd unit, with the privilege drop ────────────────────────
+# release#240: under the shipped unit with hardening.run_as_user set, a 1.0.0 Gateway
+# refused every session. It created what it keeps in its data directory as root, before
+# the drop, and the unit gives root no CAP_DAC_OVERRIDE, so neither the dropped process
+# nor a restarted root could use it. This leg runs a second Gateway the way a bare-metal
+# install does: the shipped unit file, unchanged but for this run's paths, started as
+# root under the unit's capability bounding set, binding a privileged port, and dropping
+# to a system user with the hardened profile. It has to record a session, start again on
+# the state it left, and renew its identity into the data directory after the drop.
+# Needs systemd and passwordless sudo; everything it installs is removed on exit.
+SYSTEMD_UNIT="sl-fullstack-gateway-$$"
+SYSTEMD_USER="${FS_SYSTEMD_USER:-sl-fs-gateway}"
+SYSTEMD_USER_CREATED=""
+SYSTEMD_INSTALLED=""
+SYSTEMD_DIR="/run/sl-fullstack-$$"
+SYSTEMD_DATA_DIR="/var/lib/sl-fullstack-gateway-$$"
+FS_GW_SYSTEMD_SSH_PORT="${FS_GW_SYSTEMD_SSH_PORT:-822}"
+GW_SYSTEMD_NAME="${GW_NAME}-systemd"
+SYSTEMD_GENERATION=""
+SYSTEMD_RESTART_GENERATION=""
+SYSTEMD_HANDED_OVER=""
+
+systemd_journal() { sudo journalctl -u "$SYSTEMD_UNIT" --no-pager -o cat 2>/dev/null || true; }
+systemd_listening() { grep -c "outer SSH leg listening" <<<"$(systemd_journal)" || true; }
+systemd_ssh() { FS_GW_SSH_PORT="$FS_GW_SYSTEMD_SSH_PORT" ssh_attempt "$@"; }
+
+install_systemd_gateway() {
+  command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] \
+    || die "the systemd leg needs a host that runs systemd"
+  sudo -n true 2>/dev/null || die "the systemd leg needs passwordless sudo: the unit starts the Gateway as root"
+  local D="$WORKDIR" minted token caps
+  mint_admin_token
+  minted="$(api_ok POST /v1/gateway-enrollment-tokens "$(json gatewayName "$GW_SYSTEMD_NAME" ttlSeconds %7200)")"
+  token="$(json_get "$minted" token)"
+  [[ -n "$token" ]] || die "the mint returned no token for $GW_SYSTEMD_NAME: $minted"
+
+  if ! id -u "$SYSTEMD_USER" >/dev/null 2>&1; then
+    sudo useradd --system --no-create-home --shell /usr/sbin/nologin "$SYSTEMD_USER" \
+      || die "could not create the system user $SYSTEMD_USER"
+    SYSTEMD_USER_CREATED=1
+  fi
+  SYSTEMD_INSTALLED=1
+  # ProtectHome=yes hides /home, where CI checks the repository out, so the binary, its
+  # config and the Control Plane's CA go under /run, root's, as /etc/sessionlayer is.
+  sudo install -d -m 0755 "$SYSTEMD_DIR"
+  sudo install -m 0755 "$GATEWAY_BIN" "$SYSTEMD_DIR/sessionlayer-gateway"
+  sudo install -m 0644 "$D/ca.pem" "$SYSTEMD_DIR/cp-mtls-ca.pem"
+  # installation/gateway.md's own step: `sudo install -d -m 0700 /var/lib/sessionlayer-gateway`.
+  sudo install -d -m 0700 "$SYSTEMD_DATA_DIR"
+
+  # The hardened profile of installation/gateway.md, this run's paths in place of
+  # /etc/sessionlayer and /var/lib/sessionlayer-gateway. The spool threshold is the small
+  # one, so a session spills ciphertext into the spool as run_as_user. A renew-ahead
+  # fraction of 0 renews at once, and then about once a minute, all after the drop.
+  CP_MTLS_ENDPOINT="$FS_GW_CP_MTLS_ENDPOINT" \
+  CP_SERVER_NAME="$FS_GW_CP_SERVER_NAME" \
+  GW_DATA_DIR="$SYSTEMD_DATA_DIR" \
+  GW_ENROLL_TOKEN="$token" \
+  GW_CA_PEM="$SYSTEMD_DIR/cp-mtls-ca.pem" \
+  GW_NAME="$GW_SYSTEMD_NAME" \
+  GW_SSH_ADDR="127.0.0.1:${FS_GW_SYSTEMD_SSH_PORT}" \
+  GW_HARDENING='{}' \
+  GW_SPOOL_THRESHOLD=65536 \
+  GW_MAX_DECISION_TTL_SECS="$GW_MAX_DECISION_TTL_SECS" \
+    envsubst '${CP_MTLS_ENDPOINT} ${CP_SERVER_NAME} ${GW_DATA_DIR} ${GW_ENROLL_TOKEN} ${GW_CA_PEM} ${GW_NAME} ${GW_SSH_ADDR} ${GW_HARDENING} ${GW_SPOOL_THRESHOLD} ${GW_MAX_DECISION_TTL_SECS}' \
+    < "$SCRIPT_DIR/config/gateway-core.json.tmpl" > "$D/gateway-systemd.json"
+  python3 - "$D/gateway-systemd.json" "$SYSTEMD_USER" "$SYSTEMD_DIR" "$SYSTEMD_DATA_DIR" <<'PY' \
+    || die "could not render the systemd Gateway's config"
+import json, sys
+path, user, etc, data = sys.argv[1:]
+with open(path) as f:
+    cfg = json.load(f)
+cfg["identity"].update(renew_ahead_fraction=0.0, renew_jitter_fraction=0.0)
+cfg["hardening"] = {
+    "run_as_user": user,
+    "landlock": {
+        "enabled": True,
+        "read_only_paths": [etc, "/etc/ssl/certs", "/etc/resolv.conf", "/etc/hosts",
+                            "/etc/nsswitch.conf", "/lib", "/lib64", "/usr/lib", "/dev", "/proc"],
+        "read_write_paths": [data],
+    },
+    "seccomp": {"mode": "enforce"},
+}
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+PY
+  # Root's and 0600, like a gateway.json that carries its enrolment token.
+  sudo install -m 0600 "$D/gateway-systemd.json" "$SYSTEMD_DIR/gateway.json"
+
+  # The shipped unit file as it is. The drop-in names this run's binary, config and data
+  # directory, and turns the restart on failure off, so a failed start fails the leg.
+  sudo install -m 0644 "$GW_REPO/deploy/systemd/sessionlayer-gateway.service" \
+    "/run/systemd/system/$SYSTEMD_UNIT.service"
+  sudo install -d -m 0755 "/run/systemd/system/$SYSTEMD_UNIT.service.d"
+  printf '%s\n' '[Service]' 'ExecStart=' \
+    "ExecStart=$SYSTEMD_DIR/sessionlayer-gateway --config $SYSTEMD_DIR/gateway.json" \
+    'ReadWritePaths=' "ReadWritePaths=$SYSTEMD_DATA_DIR" 'Restart=no' \
+    "Environment=RUST_LOG=${GW_RUST_LOG:-info}" \
+    | sudo tee "/run/systemd/system/$SYSTEMD_UNIT.service.d/fullstack.conf" >/dev/null
+  sudo systemctl daemon-reload
+
+  # The point of the leg: root here has CAP_CHOWN and no CAP_DAC_OVERRIDE.
+  caps="$(systemctl show -p CapabilityBoundingSet --value "$SYSTEMD_UNIT")"
+  grep -qw cap_chown <<<"$caps" || die "the unit's bounding set lost CAP_CHOWN: $caps"
+  ! grep -qw cap_dac_override <<<"$caps" || die "the unit's bounding set grants CAP_DAC_OVERRIDE: $caps"
+  ok "systemd: the shipped unit installed as $SYSTEMD_UNIT (bounding set: $caps); data dir $SYSTEMD_DATA_DIR is root's, 0700"
+}
+
+# Starts or restarts the unit and waits for one more "outer SSH leg listening" line.
+start_systemd_gateway() {
+  local verb="$1" seen deadline=$((SECONDS + 180))
+  seen="$(systemd_listening)"
+  sudo systemctl "$verb" "$SYSTEMD_UNIT" || die "systemctl $verb $SYSTEMD_UNIT failed:\n$(systemd_journal | tail -40)"
+  until [[ "$(systemd_listening)" -gt "$seen" ]]; do
+    ! systemctl is-failed --quiet "$SYSTEMD_UNIT" \
+      || die "the systemd Gateway exited while starting:\n$(systemd_journal | tail -40)"
+    [[ $SECONDS -lt $deadline ]] || die "the systemd Gateway's outer leg never started:\n$(systemd_journal | tail -40)"
+    sleep 1
+  done
+}
+
+# The serving process runs as the user with no capability left.
+assert_systemd_gateway_dropped() {
+  local pid uid gid status
+  pid="$(systemctl show -p MainPID --value "$SYSTEMD_UNIT")"
+  [[ -n "$pid" && "$pid" != 0 ]] || die "$SYSTEMD_UNIT has no main process"
+  uid="$(id -u "$SYSTEMD_USER")"
+  gid="$(id -g "$SYSTEMD_USER")"
+  status="$(sudo cat "/proc/$pid/status")" || die "could not read /proc/$pid/status"
+  [[ "$(awk '/^Uid:/ {print $2, $3, $4, $5}' <<<"$status")" == "$uid $uid $uid $uid" ]] \
+    || die "the Gateway's uids are not all $SYSTEMD_USER's ($uid): $(grep '^Uid:' <<<"$status")"
+  [[ "$(awk '/^Gid:/ {print $2, $3, $4, $5}' <<<"$status")" == "$gid $gid $gid $gid" ]] \
+    || die "the Gateway's gids are not all $gid: $(grep '^Gid:' <<<"$status")"
+  [[ "$(awk '/^CapPrm:/ {print $2}' <<<"$status")" == 0000000000000000 && \
+     "$(awk '/^CapEff:/ {print $2}' <<<"$status")" == 0000000000000000 ]] \
+    || die "the Gateway kept capabilities after the drop: $(grep '^Cap' <<<"$status")"
+}
+
+# Everything in the data directory is the user's, directories 0700 and files 0600.
+assert_systemd_data_dir_private() {
+  local uid gid listing bad want
+  uid="$(id -u "$SYSTEMD_USER")"
+  gid="$(id -g "$SYSTEMD_USER")"
+  listing="$(sudo find "$SYSTEMD_DATA_DIR" -printf '%U %G %m %y %P\n')" || die "could not list $SYSTEMD_DATA_DIR"
+  bad="$(awk -v u="$uid" -v g="$gid" '$1 != u || $2 != g || ($4 == "d" && $3 != "700") || ($4 == "f" && $3 != "600") || ($4 != "d" && $4 != "f")' <<<"$listing")"
+  [[ -z "$bad" ]] || die "the data directory holds something not $SYSTEMD_USER's alone (uid $uid, dirs 0700, files 0600):\n$bad\n--- all ---\n$listing"
+  for want in "f .gateway-identity.lock" "f identity.json" "f recording-hedge.key" "d recording-spool"; do
+    grep -q " $want$" <<<"$listing" || die "the data directory has no ${want#* }:\n$listing"
+  done
+}
+
+# A session through the systemd Gateway, its recording finalized and read with the
+# customer key. The output is over the spool threshold, so it spills to disk first.
+assert_systemd_session_records() {
+  local marker="$1" D="$WORKDIR" before out recording="" deadline signed url decrypted
+  mint_admin_token
+  before="$(api_ok GET "/v1/recordings?identity=$CLIENT_IDENTITY" \
+    | python3 -c 'import json,sys; print(" ".join(i["id"] for i in json.load(sys.stdin).get("items") or []))')"
+  out="$(systemd_ssh "$NODE_LOGIN" "$NODE_NAME" "head -c 120000 /dev/zero | base64; echo $marker")" \
+    || die "a session through the systemd Gateway failed: $(tail -5 <<<"$out")\n--- journal ---\n$(systemd_journal | tail -30)"
+  grep -q "^$marker$" <<<"$out" || die "the systemd Gateway did not carry the session: $(tail -5 <<<"$out")"
+  deadline=$((SECONDS + 90))
+  while [[ $SECONDS -lt $deadline ]]; do
+    recording="$(api_ok GET "/v1/recordings?identity=$CLIENT_IDENTITY" | BEFORE="$before" python3 -c '
+import json, os, sys
+before = set(os.environ["BEFORE"].split())
+for item in json.load(sys.stdin).get("items") or []:
+    if item["id"] not in before and item.get("status") == "finalized":
+        print(json.dumps(item))
+        break')"
+    [[ -n "$recording" ]] && break
+    sleep 2
+  done
+  [[ -n "$recording" ]] \
+    || die "the systemd Gateway's session has no finalized recording:\n$(systemd_journal | tail -30)"
+  signed="$(api_ok POST "/v1/recordings/$(json_get "$recording" id)/export")"
+  url="$(json_get "$signed" url)"
+  rm -f "$D/systemd.bin"
+  curl -sf -o "$D/systemd.bin" "$url" || die "the systemd session's export URL did not serve the object"
+  printf '%s' "$recording" > "$D/record-systemd.json"
+  decrypted="$("$DECRYPT_BIN" --record "$D/record-systemd.json" --allow-unanchored --payload \
+      "$D/customer_key.pkcs8.der" "$D/systemd.bin" 2>"$D/decrypt-systemd.err")" \
+    || die "the customer key could not read the systemd session's recording: $(cat "$D/decrypt-systemd.err")"
+  grep -qx "STRUCTURE=complete" <<<"$decrypted" \
+    || die "the systemd session's recording is not COMPLETE: $(sed -n '/^PAYLOAD:/q;p' <<<"$decrypted")"
+  grep -q "$marker" <<<"$decrypted" || die "the systemd session's output is not in its decrypted recording"
+}
+
+systemd_generation() {
+  sudo python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["generation"])' \
+    "$SYSTEMD_DATA_DIR/identity.json" 2>/dev/null || true
+}
+
+# Waits for identity.json to carry a generation above $1, written by the renew-ahead loop
+# of the process that dropped; sets SYSTEMD_RENEWED to it.
+await_systemd_renewal() {
+  local floor="$1" deadline=$((SECONDS + 150)) gen
+  while :; do
+    gen="$(systemd_generation)"
+    [[ -n "$gen" && "$gen" -gt "$floor" ]] && break
+    [[ $SECONDS -lt $deadline ]] \
+      || die "the systemd Gateway did not renew its identity past generation $floor (now '${gen}'):\n$(systemd_journal | grep -iE 'renew|identity' | tail -20)"
+    sleep 2
+  done
+  grep -q "renewed mTLS identity" <<<"$(systemd_journal)" \
+    || die "identity.json moved to generation $gen with no renewal in the journal"
+  SYSTEMD_RENEWED="$gen"
+}
+
+assert_systemd_run_as_user() {
+  log "systemd: the shipped unit, hardening.run_as_user=$SYSTEMD_USER, root binding :$FS_GW_SYSTEMD_SSH_PORT then dropping"
+  local SYSTEMD_RENEWED=""
+  install_systemd_gateway
+  start_systemd_gateway start
+  assert_systemd_gateway_dropped
+  assert_systemd_session_records "SYSTEMD_FIRST_$$"
+  await_systemd_renewal 0
+  SYSTEMD_GENERATION="$SYSTEMD_RENEWED"
+  assert_systemd_data_dir_private
+  SYSTEMD_HANDED_OVER="$(awk -F'handed_over=' '/privilege dropped after bind/ { split($2, n, " "); print n[1]; exit }' <<<"$(systemd_journal)")"
+  [[ -n "$SYSTEMD_HANDED_OVER" && "$SYSTEMD_HANDED_OVER" -ge 1 ]] \
+    || die "the first start did not hand the data directory over before the drop:\n$(systemd_journal | head -20)"
+  ok "systemd: dropped to $SYSTEMD_USER after binding :$FS_GW_SYSTEMD_SSH_PORT; a session recorded and decrypted; the identity renewed to generation $SYSTEMD_GENERATION"
+
+  # Root again, on a data directory that is now the user's and that root cannot open.
+  start_systemd_gateway restart
+  assert_systemd_gateway_dropped
+  grep -q "handed_over=0" <<<"$(systemd_journal)" \
+    || die "the restart changed the owner of something in the data directory:\n$(systemd_journal | grep 'privilege dropped')"
+  grep -q "loaded persisted mTLS identity" <<<"$(systemd_journal)" \
+    || die "the restarted Gateway did not load the identity it persisted:\n$(systemd_journal | tail -30)"
+  assert_systemd_session_records "SYSTEMD_RESTARTED_$$"
+  await_systemd_renewal "$SYSTEMD_GENERATION"
+  SYSTEMD_RESTART_GENERATION="$SYSTEMD_RENEWED"
+  assert_systemd_data_dir_private
+  sudo systemctl stop "$SYSTEMD_UNIT" || die "could not stop $SYSTEMD_UNIT"
+  ok "systemd: restarted on its own state, carried and recorded a session, and renewed to generation $SYSTEMD_RESTART_GENERATION; the data directory is $SYSTEMD_USER's alone"
+}
+
+# Removes what install_systemd_gateway put on the host. Runs from cleanup, on every exit.
+teardown_systemd_gateway() {
+  [[ -n "$SYSTEMD_INSTALLED" ]] || return 0
+  sudo systemctl stop "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
+  sudo rm -rf "/run/systemd/system/$SYSTEMD_UNIT.service" "/run/systemd/system/$SYSTEMD_UNIT.service.d"
+  sudo systemctl daemon-reload >/dev/null 2>&1 || true
+  sudo systemctl reset-failed "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
+  sudo rm -rf "$SYSTEMD_DIR" "$SYSTEMD_DATA_DIR"
+  if [[ -n "$SYSTEMD_USER_CREATED" ]]; then sudo userdel "$SYSTEMD_USER" >/dev/null 2>&1 || true; fi
+}
+
 assert_cp_down() {
   log "CP-down: killing the real CP; a NEW session MUST fail closed (never fail-open)"
   kill "$CP_PID" 2>/dev/null || true
@@ -3965,8 +4220,14 @@ $(printf '\033[32m========================================================\033[0
   Drain         : SIGTERM with a live session: it ended ${DRAIN_SESSION_ENDED}s after the
                   signal, the process exited at ${DRAIN_PROCESS_EXITED}s, and its recording
                   was finalized and decrypted; the Gateway restarted on its identity
+  systemd       : the shipped unit started a second Gateway as root, which bound
+                  :$FS_GW_SYSTEMD_SSH_PORT, handed its data directory to $SYSTEMD_USER and dropped
+                  to it; it recorded a session, renewed its identity (generation
+                  $SYSTEMD_GENERATION), restarted on its own state, recorded again and renewed
+                  again (generation $SYSTEMD_RESTART_GENERATION), all in a data directory that
+                  is $SYSTEMD_USER's alone
   Logs          : $WORKDIR/{cp,cp-groups,cp-groups-stale,gateway}.log, groups/idp-requests.log,
-                  kms/kms.env
+                  kms/kms.env; the systemd Gateway's journal in the evidence directory
 EOF
 }
 
@@ -4652,6 +4913,7 @@ main() {
   assert_cp_replica_kill
 
   assert_sigterm_drain
+  assert_systemd_run_as_user
   assert_cp_down
   report
 }
