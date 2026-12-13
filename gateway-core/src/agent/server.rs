@@ -155,6 +155,16 @@ pub async fn bind(
     deps: AgentTransportDeps,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<BoundAgentTransport, AgentTransportError> {
+    bind_on(deps, shutdown, None).await
+}
+
+/// [`bind`] on `socket`, when the caller took `listen_addr` ahead
+/// ([`crate::listen::bind`]), as a Gateway that drops privileges does.
+pub async fn bind_on(
+    deps: AgentTransportDeps,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    socket: Option<std::net::TcpListener>,
+) -> Result<BoundAgentTransport, AgentTransportError> {
     crate::tls::install_ring_provider();
 
     let issued = issue_server_config(&deps).await?;
@@ -165,7 +175,7 @@ pub async fn bind(
     }
     spawn_pending_gc(deps.pending.clone(), shutdown.clone());
 
-    let listener = TcpListener::bind(&deps.config.listen_addr).await?;
+    let listener = crate::listen::listener(&deps.config.listen_addr, socket).await?;
     let local_addr = listener.local_addr()?;
 
     let inner = Arc::new(Inner {

@@ -7,6 +7,20 @@ Notable changes to the SessionLayer Gateway, by release. Versions follow
 
 ### Fixed
 
+- **A Gateway with `hardening.run_as_user` set refused every session**
+  (#139). It created its identity, recording spool and keys in `data_dir` as
+  root, before the privilege drop, and after the drop it could not use them.
+  Handing the directory to the user did not help either: the systemd unit gives
+  root no `CAP_DAC_OVERRIDE`, so the next start could not open it. A Gateway
+  that drops privileges now does two things as root. It takes its listening
+  sockets, and if `data_dir` is still root's, it makes the directory and
+  everything in it `run_as_user`'s, with the unit's `CAP_CHOWN`. It then drops
+  before it opens `data_dir` or calls the Control Plane, so enrolment, renewal,
+  the spool and the keys are handled as `run_as_user` on every start. A client
+  that connects while the Gateway starts waits until it serves. The data-dir
+  lock file is now created `0600`, like the rest of `data_dir`. The container
+  image and the chart start unprivileged and never drop, so nothing changes for
+  them.
 - **A node anchored by its ECDSA host key aborted every session when it also
   had an Ed25519 key** (#138). The inner leg offered russh's default host-key
   algorithms, Ed25519 first, so such a node presented its Ed25519 key, and the
@@ -16,6 +30,25 @@ Notable changes to the SessionLayer Gateway, by release. Versions follow
   certifies. The other algorithms follow, so a node that holds none of the
   anchored types is still refused as unverified. Which keys verify is
   unchanged.
+
+### What to configure
+
+- With `run_as_user` set, `data_dir` has to be either root's and private
+  (`0700`, as `install -d -m 0700` creates it) or already `run_as_user`'s. A
+  root-owned `data_dir` that others can read or enter, or one that belongs to a
+  third user, stops the start. Root follows the path only through directories
+  that are root's and that nobody else can write (or that are sticky), and
+  only through symbolic links that are root's; any other route stops the start.
+  A configured `ssh.recorder.spool_dir` outside `data_dir` is handed over the
+  same way. Under the systemd unit it must also be added to `ReadWritePaths`
+  (and to Landlock's `read_write_paths`), or `ProtectSystem=strict` keeps it
+  read-only and the Gateway stops at startup.
+- `ha.drain.readyz_addr` is bound after the drop, so with `run_as_user` set it
+  has to be an unprivileged port.
+- The Gateway still reads its config file as root. The other files the config
+  names (`bootstrap.ca_cert_path`, `ssh.recorder.upload_ca_pem_path`, and
+  `ssh.host_key_path` when it is outside `data_dir`) are read after the drop,
+  so `run_as_user` has to be able to read them.
 
 ## 1.0.0 (2026-12-13)
 

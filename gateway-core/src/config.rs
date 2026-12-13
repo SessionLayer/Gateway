@@ -215,6 +215,8 @@ impl Default for RoutingConfig {
 pub struct DrainConfig {
     pub pre_drain_grace_secs: u64,
     pub deadline_secs: u64,
+    /// Bound after any privilege drop, so with `hardening.run_as_user` set it has to
+    /// be a port `run_as_user` may bind (unprivileged, by default 1024 and up).
     pub readyz_addr: String,
 }
 

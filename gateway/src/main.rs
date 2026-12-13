@@ -4,9 +4,9 @@ use gateway_core::{
     agent,
     asyncio::{self, IoBackend},
     config::{CoordinationConfig, GatewayConfig, HaConfig},
-    cpauth, ha, handshake, health, identity, mtls, ssh, tls, version,
+    cpauth, ha, handshake, health, identity, listen, mtls, ssh, tls, version,
 };
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,6 +96,31 @@ fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
 
     hardening::disable_coredumps(&cfg.hardening)?;
 
+    // With `hardening.run_as_user` set the Gateway starts as root, and root does only
+    // what needs root: it takes the listening sockets (the SSH port may be
+    // privileged) and hands the data directory to run_as_user. It drops before the
+    // runtime starts, so the identity, the recording spool, the keys and every
+    // Control Plane call are handled as run_as_user from the first start on. The
+    // drop happens before anything is served: a client that connects early waits in
+    // the backlog until the servers are built.
+    let mut sockets = PreboundSockets::default();
+    let dropped = match hardening::PrivilegeDrop::configured(&cfg.hardening)? {
+        None => None,
+        Some(privilege_drop) => {
+            sockets = PreboundSockets::bind(&cfg)?;
+            let mut handed_over = privilege_drop.hand_over(&cfg.data_dir)?;
+            // A spool directory of its own outside the data directory is written
+            // after the drop too. One inside it is handed over with it.
+            if let Some(spool) = cfg.ssh.recorder.spool_dir.as_deref() {
+                if !lexically_within(spool, &cfg.data_dir) {
+                    handed_over += privilege_drop.hand_over(spool)?;
+                }
+            }
+            Some((privilege_drop.drop_privileges()?, handed_over))
+        }
+    };
+
+    // Probed after the drop, as the user the runtime runs as.
     let io_uring_active = matches!(
         asyncio::select_io(cfg.io_backend).backend(),
         IoBackend::Uring
@@ -123,6 +148,15 @@ fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
             cp_mtls_endpoint = %cfg.cp_mtls_endpoint,
             "SessionLayer Gateway starting"
         );
+        if let Some((report, handed_over)) = &dropped {
+            tracing::info!(
+                uid = report.uid,
+                gid = report.gid,
+                handed_over,
+                data_dir = %cfg.data_dir.display(),
+                "privilege dropped after binding and handing over the data directory (irreversible)"
+            );
+        }
 
         let renew = bootstrap_identity(&cfg).await?;
         if renew.is_none() {
@@ -140,7 +174,17 @@ fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
 
         let mut serves: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
 
-        let outer = start_outer_leg(&cfg, renew.as_ref(), drain_rx.clone(), &mut serves).await?;
+        let outer = start_outer_leg(
+            &cfg,
+            renew.as_ref(),
+            drain_rx.clone(),
+            &mut sockets,
+            &mut serves,
+        )
+        .await?;
+        // A socket taken ahead for a server that did not start (no identity, so no
+        // outer leg) is closed, so its port refuses connections rather than queue them.
+        drop(std::mem::take(&mut sockets));
 
         let (ready_tx, ready_rx) = tokio::sync::watch::channel(true);
         let (readyz_stop_tx, readyz_stop_rx) = tokio::sync::watch::channel(false);
@@ -155,7 +199,7 @@ fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
             }));
         }
 
-        hardening::apply(&cfg.hardening, io_uring_active)?;
+        hardening::confine(&cfg.hardening, io_uring_active)?;
 
         for serve in serves {
             serve();
@@ -325,6 +369,61 @@ struct OuterLeg {
     served_relays: Option<Arc<ha::peer_client::ServedRelays>>,
 }
 
+/// The listening sockets a Gateway that drops privileges takes as root, before the
+/// drop, for its servers to serve once they are built. Without a drop each server
+/// binds its address itself, as before.
+#[derive(Default)]
+struct PreboundSockets {
+    ssh: Option<std::net::TcpListener>,
+    agent: Option<std::net::TcpListener>,
+}
+
+impl PreboundSockets {
+    fn bind(cfg: &GatewayConfig) -> anyhow::Result<Self> {
+        let bind = |addr: &str, key: &str| -> anyhow::Result<Option<std::net::TcpListener>> {
+            if addr.is_empty() {
+                return Ok(None);
+            }
+            listen::bind(addr)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("binding {key} {addr}: {e}"))
+        };
+        // The agent transport runs only beside the outer leg (start_outer_leg).
+        if cfg.ssh.listen_addr.is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            ssh: bind(&cfg.ssh.listen_addr, "ssh.listen_addr")?,
+            agent: bind(&cfg.ssh.agent.listen_addr, "ssh.agent.listen_addr")?,
+        })
+    }
+}
+
+/// Whether `path` names `dir` or something under it. Both are made absolute and
+/// their `.` and `..` resolved lexically, without reading the filesystem: root cannot
+/// look inside a data directory that is already run_as_user's. So `<data_dir>/../x`
+/// is outside. A path that reaches into `dir` only through a symbolic link counts as
+/// outside too; its own hand-over then refuses the route through the user's directory.
+fn lexically_within(path: &Path, dir: &Path) -> bool {
+    fn normal(p: &Path) -> Option<PathBuf> {
+        let mut out = PathBuf::new();
+        for c in std::path::absolute(p).ok()?.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        Some(out)
+    }
+    match (normal(path), normal(dir)) {
+        (Some(path), Some(dir)) => path.starts_with(dir),
+        _ => false,
+    }
+}
+
 const TEARDOWN_SETTLE_BOUND: Duration = Duration::from_secs(5);
 
 async fn drain_live_sessions(
@@ -355,6 +454,7 @@ async fn start_outer_leg(
     cfg: &GatewayConfig,
     renew: Option<&identity::RenewHandle>,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    sockets: &mut PreboundSockets,
     serves: &mut Vec<Box<dyn FnOnce() + Send>>,
 ) -> anyhow::Result<Option<OuterLeg>> {
     if cfg.ssh.listen_addr.is_empty() {
@@ -440,6 +540,7 @@ async fn start_outer_leg(
         lock_set.clone(),
         snap_rx,
         shutdown.clone(),
+        sockets.agent.take(),
         serves,
     )
     .await?
@@ -480,7 +581,7 @@ async fn start_outer_leg(
         proxy_jump,
     };
 
-    let server = ssh::bind(ssh_cfg, deps).await?;
+    let server = ssh::bind_on(ssh_cfg, deps, sockets.ssh.take()).await?;
     tracing::info!(addr = %server.local_addr(), "outer SSH leg bound (serving after hardening)");
     let mut shutdown = shutdown;
     serves.push(Box::new(move || {
@@ -508,6 +609,7 @@ async fn start_agent_transport(
     lock_set: Arc<ssh::locks::LockSet>,
     cred_watch: tokio::sync::watch::Receiver<cpauth::CredentialSnapshot>,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    socket: Option<std::net::TcpListener>,
     serves: &mut Vec<Box<dyn FnOnce() + Send>>,
 ) -> anyhow::Result<
     Option<(
@@ -533,7 +635,7 @@ async fn start_agent_transport(
     let served_relays = Arc::new(ha::peer_client::ServedRelays::default());
     let self_name = cred.gateway_name.clone();
 
-    let transport = agent::server::bind(
+    let transport = agent::server::bind_on(
         agent::server::AgentTransportDeps {
             cpauth: cpauth.clone(),
             gateway_id: cred.gateway_id.clone(),
@@ -549,6 +651,7 @@ async fn start_agent_transport(
             config: acfg.clone(),
         },
         shutdown.clone(),
+        socket,
     )
     .await?;
     let local_addr = transport.local_addr();
@@ -682,6 +785,19 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spool_dir_is_inside_the_data_dir_only_after_dot_dot_is_resolved() {
+        let data = Path::new("/var/lib/sessionlayer-gateway");
+        let within = |p: &str| lexically_within(Path::new(p), data);
+        assert!(within("/var/lib/sessionlayer-gateway"));
+        assert!(within("/var/lib/sessionlayer-gateway/recording-spool"));
+        assert!(within("/var/lib/sessionlayer-gateway/./a/../spool"));
+        assert!(!within("/var/lib/sessionlayer-gateway/../spool"));
+        assert!(!within("/var/lib/sessionlayer-gateway/a/../../spool"));
+        assert!(!within("/var/lib/sessionlayer-gateway-spool"));
+        assert!(!within("/var/spool/sessionlayer"));
+    }
 
     #[test]
     fn default_config_bootstraps_no_identity() {

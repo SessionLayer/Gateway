@@ -30,7 +30,8 @@ real Gateway/Agent launch - the harness stands up itself.
 Ports default **high** and are all env-overridable, so a run coexists with a developer's
 already-running parent dev stack: `FS_PG_PORT` (55432), `FS_S3_PORT` (59000),
 `FS_CP_MTLS_PORT` (19443), `FS_CP_REST_PORT` (18080), `FS_GW_SSH_PORT` (12201),
-`FS_KMS_PORT` (14566), `FS_KMS_BACKEND_PORT` (14567), `FS_IDP_PORT` (19555). Scratch
+`FS_KMS_PORT` (14566), `FS_KMS_BACKEND_PORT` (14567), `FS_IDP_PORT` (19555), and
+`FS_GW_SYSTEMD_SSH_PORT` (822, privileged on purpose). Scratch
 lives in `SL_FS_WORKDIR` (`/tmp/sl-fullstack`) - a fixed, shared path, so a second run's
 `preflight` (`rm -rf "$WORKDIR"`) can delete a prior run's logs on a box where more than
 one of these runs. `cleanup` therefore copies `cp.log`, `gateway.log` and the Key Vault
@@ -68,6 +69,13 @@ in `/etc/hosts` if it is not already there, because the Key Vault double's TLS
 certificate and the real SDK's challenge-resource check both require it to be served
 from a hostname, never an IP - see `keyvault/README.md`. If `sudo -n` fails, the run
 dies naming that reason rather than silently degrading.
+
+The systemd leg (row 17) needs a host that runs systemd and passwordless `sudo`, since the
+unit starts the Gateway as root. It installs the unit under `/run/systemd/system`, the
+binary, config and Control Plane CA under `/run/sl-fullstack-<pid>`, and the data directory
+at `/var/lib/sl-fullstack-gateway-<pid>`, creates the system user `sl-fs-gateway`
+(`FS_SYSTEMD_USER`) if it does not exist, and removes all of them on exit unless `KEEP_UP`
+is set. The Gateway's journal is copied into the evidence directory.
 
 The AWS KMS leg (row 14) needs no host tooling beyond `docker`, `curl`, `openssl` and
 `python3`: it runs `nsmithuk/local-kms` and drives it with plain JSON calls, so neither an
@@ -168,6 +176,8 @@ claimed here that `run.sh` does not assert would be worse than no table at all.
 | 14 | **AWS KMS CA backend**: the Control Plane refuses to start behind **either** endpoint-override gate, each proven by booting the real jar - omitting `allow-endpoint-override` is refused for the redirect itself, and permitting the override with a plaintext URL is still refused for the scheme - and the startup warning naming the redirected endpoint is asserted, since that is an override's only runtime trace. Before rotation, KMS serves zero calls beyond the harness's own, despite the Control Plane booting fully configured for it. The session CA - by then on Key Vault - is rotated **on again** to a KMS-held key over REST with no database credential, the Control Plane is proven to publish the key KMS itself generated, trust is redistributed, and a real session's inner-leg certificate is signed there (KMS's own request log records the `Sign`; it recorded none before). The pinned ARN is then re-created from **different key material**, so it resolves, answers and signs with the wrong key: the session is refused and issues no certificate even though KMS's sign count *rises*, which is what separates the pinned-key check from an unreachable KMS - a permanent scenario on every run, not a manual exercise. With the KMS container stopped, a new session fails closed and issues no certificate, KMS's sign count staying flat as a second, independent signal. Both failure scenarios end by restoring KMS and running a normal session, so "it failed" is distinguishable from "the harness broke" | **LIVE (core)** |
 | 15 | **IdP groups**: SSH group membership comes from the Control Plane's own snapshot of what its IdP asserted, never from the Gateway. With the Control Plane pointed at an OIDC double: (1) a device-flow login, approved through the real verification page, IdP and confirmation page, captures alice's groups and a group allow lets her in; (2) mallory's sign-in captures a group a group deny names, and she gets the generic denial; (3) carol's pin login is refused while her membership is missing and allowed once an IdP bearer for her has been presented to the REST API; (4) a group lock ends a member's live shell (`endReason=locked`) and spares a non-member's past a resync; (5) a lock on a group nobody is in ends the shell of an identity that never signed in, and refuses its next login with `group_membership_unknown_deny`; (6) with a one-minute snapshot TTL, a snapshot going stale ends a live shell under an existing lock with no new lock, refuses the next login on `stale` membership, and a fresh bearer lets it in again | **LIVE (core)** - see below |
 | 16 | **Auto-pin** (FR-AUTH-10/11): a fresh key nobody pinned is refused on its own; the client signs with it and then completes a REST-issued OTP, and the Control Plane pins that proven key (`GET /v1/pins` lists it with `origin=auto`). The next connection gets in on the key alone, with no prompt. A lock on the identity denies the pinned key and leaves the pin listed; after `DELETE /v1/pins/{id}` and the lock's removal, the key no longer gets in without a fresh login. That fresh login pins it again as a new pin with a new `id`, never the revoked one, and the next connection is silent again. That a key only offered, never signed with, is not pinned is proven in `outer_leg_it.rs` | **LIVE (core)** |
+
+| 17 | **The shipped systemd unit with the privilege drop**: a second Gateway runs under `deploy/systemd/sessionlayer-gateway.service` as shipped (a drop-in only names this run's binary, config and data directory, and turns off the restart on failure), so it starts as root with the unit's capability bounding set, `CAP_CHOWN` and no `CAP_DAC_OVERRIDE`. It binds a privileged port (`FS_GW_SYSTEMD_SSH_PORT`, 822), hands its root-owned 0700 data directory to a system user, and drops to it under the hardened profile (`run_as_user`, Landlock, seccomp `enforce`); its process then holds that user's uids and gids and no capability. It enrolls, carries a session that spills into the spool and whose recording decrypts, and renews its identity into the data directory. Restarted, it loads that identity from the directory root can no longer open, changes no owner, records another session and renews again. After each start every entry in the data directory is the user's, directories 0700 and files 0600 | **LIVE (core)**; needs systemd and passwordless `sudo`, see [Run it](#run-it) |
 
 Do not claim a row is LIVE unless `run.sh` asserts it.
 
