@@ -3,7 +3,7 @@
 Notable changes to the SessionLayer Gateway, by release. Versions follow
 [Semantic Versioning](https://semver.org/); release tags are `vX.Y.Z`.
 
-## 1.0.1 (unreleased)
+## 1.0.1 (2026-12-14)
 
 ### Fixed
 
