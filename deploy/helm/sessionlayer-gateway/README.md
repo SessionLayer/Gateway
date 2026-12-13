@@ -87,7 +87,7 @@ Each release publishes the chart, signed, to
 `oci://ghcr.io/sessionlayer/charts/sessionlayer-gateway`. Its version is the
 Gateway version without the `v`, and its `appVersion` is the image tag. To
 install a release without a checkout, replace the chart path above with
-`oci://ghcr.io/sessionlayer/charts/sessionlayer-gateway --version 1.0.0`.
+`oci://ghcr.io/sessionlayer/charts/sessionlayer-gateway --version 1.0.1`.
 
 ## Rendering refuses these
 
