@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::ssh_key::Fingerprint;
-use russh::keys::{Certificate, HashAlg, PublicKey};
+use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey};
 
 #[derive(Clone, Default)]
 pub(crate) struct HostTrust {
@@ -103,6 +103,65 @@ impl HostVerifier {
                 .unwrap_or(false)
         })
     }
+
+    /// The host-key algorithms the inner leg offers the node, most preferred first.
+    ///
+    /// The server presents the host key of the first algorithm on the client's list
+    /// that it has a key for (RFC 4253 §7.1), so a node with several host keys shows
+    /// the one this list puts first. The algorithms of the keys the node's anchors
+    /// name come first: the pinned keys, and with a usable host-CA anchor, the keys
+    /// its host certificates certify (the node presents the plain key, which
+    /// [`verify`](Self::verify) binds to a certificate). The rest of russh's
+    /// defaults follow in their own order, so a node that has none of the anchored
+    /// key types still completes key exchange and is refused here, as an unverified
+    /// host, not as a failed handshake. OpenSSH's client orders its list the same
+    /// way from `known_hosts`.
+    ///
+    /// The order only chooses which of an honest node's keys is presented. It
+    /// trusts nothing: whatever key arrives still has to pass [`verify`](Self::verify).
+    pub fn host_key_algorithms(&self) -> Vec<Algorithm> {
+        let anchored: Vec<Algorithm> = self
+            .trust
+            .pinned_host_keys
+            .iter()
+            .filter_map(|b| PublicKey::from_bytes(b).ok())
+            .map(|k| k.algorithm())
+            .chain(self.certified_key_algorithms())
+            .collect();
+        order_by_anchors(&russh::Preferred::DEFAULT.key, &anchored)
+    }
+
+    /// The algorithms of the keys the host certificates certify, when the host-CA
+    /// path can verify at all (the preconditions of `verify_host_ca`).
+    fn certified_key_algorithms(&self) -> Vec<Algorithm> {
+        if self.trust.host_ca_keys.is_empty() || self.trust.expected_principals.is_empty() {
+            return Vec::new();
+        }
+        self.trust
+            .host_certificates
+            .iter()
+            .filter_map(|b| Certificate::from_bytes(b).ok())
+            .filter(|c| c.cert_type() == CertType::Host)
+            .map(|c| c.public_key().algorithm())
+            .collect()
+    }
+}
+
+/// `defaults` with the algorithms that suit a key of an `anchored` type moved to
+/// the front, each part keeping the order of `defaults`. An RSA key suits every RSA
+/// signature algorithm (`rsa-sha2-512`, `rsa-sha2-256`, `ssh-rsa`); any other key
+/// suits only its own algorithm. An anchored type outside `defaults` adds nothing,
+/// since the inner leg could not verify the node's signature with it.
+fn order_by_anchors(defaults: &[Algorithm], anchored: &[Algorithm]) -> Vec<Algorithm> {
+    let suits = |offered: &Algorithm| {
+        anchored.iter().any(|key| match key {
+            Algorithm::Rsa { .. } => matches!(offered, Algorithm::Rsa { .. }),
+            key => key == offered,
+        })
+    };
+    let (first, rest): (Vec<Algorithm>, Vec<Algorithm>) =
+        defaults.iter().cloned().partition(|a| suits(a));
+    first.into_iter().chain(rest).collect()
 }
 
 fn unix_now() -> u64 {
@@ -170,6 +229,150 @@ mod tests {
             pinned_host_keys: Vec::new(),
         };
         assert!(HostVerifier::new(trust).verify(node.public_key()).is_err());
+    }
+
+    const P256: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGaCuHYywgYPiceoAe/l5+rCIyMly2PVwYdPT1NdIKeqpUJAYMZZ4eqpgWw4XxaSf8WaXfRy1nTUCkGM/SX+dTc=";
+    const P384: &str = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBLjMyGJH8ApNQhu3MVGN5eiU3vWQlebY3isjUFxyTQ2UTIc7Y6o3Ebv5Sr9kGpJ10Qv6DVxMORXFM85+NmUU0h5miGpPy1SLyrfdt6VFr53XAmX1L3x8cUrlpwkxC5g2+g==";
+    const RSA: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCRstmEiv8u6uCMJFUw6grby0yYSl2ys1CeYKFltgvH8fdaxaNO3F+6JG8Uktp+8+uQrAMLzi948u+xMxrek0U0b7kV9/MQqLza5iQayGuh3/Z8wSCHtpsrqJLfQSN+XRWfx87+VxDOXmImaE0/psJplly+CYjzxYId0ADraIsPZOOLKMftUwLSE2nL4fFXp8PBS1q9zE83/bCf2wcKDosYItt0Yr1rezRffrxOzgNY1pLGP1LQayvPlbzuZYXAYk7b5G0Yo7thGtUoStGuL4lh2dWtCBNFhSfnYUD1oSsYAugndIN+Fvmnuwsgkwv7vg4YED9YZpGPUJzo7R1RVzvv";
+
+    fn wire(openssh: &str) -> Vec<u8> {
+        PublicKey::from_openssh(openssh)
+            .unwrap()
+            .to_bytes()
+            .unwrap()
+    }
+
+    fn offered(trust: HostTrust) -> Vec<String> {
+        HostVerifier::new(trust)
+            .host_key_algorithms()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn defaults() -> Vec<String> {
+        russh::Preferred::DEFAULT
+            .key
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// The same algorithms as russh's defaults, each once, whatever the order.
+    fn assert_permutation_of_defaults(got: &[String]) {
+        let mut got = got.to_vec();
+        let mut want = defaults();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    fn host_cert(certified: &str, ca: &PrivateKey) -> Vec<u8> {
+        use russh::keys::ssh_key::certificate::Builder;
+        let key = PublicKey::from_openssh(certified).unwrap();
+        let now = unix_now();
+        let mut builder =
+            Builder::new([7u8; 32], key.key_data().clone(), now - 60, now + 3600).unwrap();
+        builder.cert_type(CertType::Host).unwrap();
+        builder.valid_principal("node1").unwrap();
+        builder.key_id("node1").unwrap();
+        builder.sign(ca).unwrap().to_bytes().unwrap()
+    }
+
+    #[test]
+    fn russh_defaults_lead_with_ed25519() {
+        // The defect this ordering fixes: russh offers Ed25519 first, so a node that
+        // has an Ed25519 key presents it, whatever key the node was pinned by.
+        assert_eq!(defaults()[0], "ssh-ed25519");
+    }
+
+    #[test]
+    fn a_pinned_ecdsa_key_leads_the_offer() {
+        let got = offered(HostTrust {
+            pinned_host_keys: vec![wire(P256)],
+            ..HostTrust::default()
+        });
+        assert_eq!(got[0], "ecdsa-sha2-nistp256");
+        assert_eq!(&got[1..], {
+            let mut rest = defaults();
+            rest.retain(|a| a != "ecdsa-sha2-nistp256");
+            rest
+        });
+        assert_permutation_of_defaults(&got);
+    }
+
+    #[test]
+    fn a_pinned_rsa_key_brings_every_rsa_signature_algorithm_forward() {
+        let got = offered(HostTrust {
+            pinned_host_keys: vec![wire(RSA)],
+            ..HostTrust::default()
+        });
+        assert_eq!(&got[..3], ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"]);
+        assert_permutation_of_defaults(&got);
+    }
+
+    #[test]
+    fn several_anchors_keep_the_default_order_among_themselves() {
+        let ed = host_key(8);
+        let got = offered(HostTrust {
+            pinned_host_keys: vec![wire(P384), ed.public_key().to_bytes().unwrap()],
+            ..HostTrust::default()
+        });
+        assert_eq!(&got[..2], ["ssh-ed25519", "ecdsa-sha2-nistp384"]);
+        assert_permutation_of_defaults(&got);
+    }
+
+    #[test]
+    fn a_host_ca_anchor_brings_the_certified_key_type_forward() {
+        let ca = host_key(9);
+        let trust = HostTrust {
+            host_ca_keys: vec![ca.public_key().to_bytes().unwrap()],
+            expected_principals: vec!["node1".to_string()],
+            host_certificates: vec![host_cert(P384, &ca)],
+            pinned_host_keys: Vec::new(),
+        };
+        let got = offered(trust.clone());
+        assert_eq!(got[0], "ecdsa-sha2-nistp384");
+        assert_permutation_of_defaults(&got);
+
+        // Without an expected principal the host-CA path cannot verify, so its
+        // certificates do not reorder anything.
+        let got = offered(HostTrust {
+            expected_principals: Vec::new(),
+            ..trust
+        });
+        assert_eq!(got, defaults());
+    }
+
+    #[test]
+    fn no_usable_anchor_offers_the_defaults_unchanged() {
+        assert_eq!(offered(HostTrust::default()), defaults());
+        assert_eq!(
+            offered(HostTrust {
+                pinned_host_keys: vec![b"not a key".to_vec()],
+                ..HostTrust::default()
+            }),
+            defaults()
+        );
+    }
+
+    #[test]
+    fn the_order_changes_nothing_about_what_verifies() {
+        let ecdsa = PublicKey::from_openssh(P256).unwrap();
+        let other = PublicKey::from_openssh(P384).unwrap();
+        let verifier = HostVerifier::new(HostTrust {
+            pinned_host_keys: vec![ecdsa.to_bytes().unwrap()],
+            ..HostTrust::default()
+        });
+        assert_eq!(verifier.verify(&ecdsa).unwrap(), HostVerified::Pinned);
+        assert!(matches!(
+            verifier.verify(&other),
+            Err(HostVerifyError::Untrusted)
+        ));
+        assert!(matches!(
+            verifier.verify(host_key(10).public_key()),
+            Err(HostVerifyError::Untrusted)
+        ));
     }
 
     #[test]
