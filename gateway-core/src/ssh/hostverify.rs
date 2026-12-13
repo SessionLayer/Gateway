@@ -271,8 +271,10 @@ mod tests {
         use russh::keys::ssh_key::certificate::Builder;
         let key = PublicKey::from_openssh(certified).unwrap();
         let now = unix_now();
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         let mut builder =
-            Builder::new([7u8; 32], key.key_data().clone(), now - 60, now + 3600).unwrap();
+            Builder::new_with_random_nonce(&mut rng, key.key_data().clone(), now - 60, now + 3600)
+                .unwrap();
         builder.cert_type(CertType::Host).unwrap();
         builder.valid_principal("node1").unwrap();
         builder.key_id("node1").unwrap();
