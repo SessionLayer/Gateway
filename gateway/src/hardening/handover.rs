@@ -4,7 +4,7 @@
 //! the recording spool, the keys it creates on a first start), so the directory has to be that
 //! user's. The systemd unit gives root no `CAP_DAC_OVERRIDE`, and a root without it cannot open a
 //! 0700 directory it does not own, so the Gateway never works in the directory as root: before the
-//! drop root does only this. If the directory is still root's (a fresh install, or a Gateway that
+//! drop root does only this: if the directory is still root's (a fresh install, or a Gateway that
 //! ran as root before), it makes the directory and everything in it `run_as_user`'s, with
 //! `CAP_CHOWN`.
 //! Every later start finds it already the user's and changes nothing. A directory changes owner

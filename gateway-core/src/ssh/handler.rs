@@ -2329,9 +2329,10 @@ fn granted_capabilities(context: Option<&DecisionContext>) -> Vec<i32> {
     }
 }
 
-/// Granted capabilities from the decision context, defaulting to shell+exec when it declares none.
-/// Returned as granted; agent forwarding is refused unconditionally in `agent_request`, not
-/// filtered here.
+/// The Linux login the inner leg runs as: the one the CP SIGNED, never the one the client asked
+/// for. They agree only because the CP echoes the request into the context, so a context naming a
+/// different login is a mis-bound decision and fails closed here rather than silently
+/// authenticating to the node as somebody else.
 fn inner_leg_principal(context: &DecisionContext, requested: &str) -> Result<String, SshOutcome> {
     if context.principal != requested {
         return Err(SshOutcome::PolicyDenied);
