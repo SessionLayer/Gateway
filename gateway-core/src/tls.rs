@@ -8,11 +8,13 @@ use rustls::SignatureScheme;
 use std::sync::Arc;
 use webpki::ring as webpki_algs;
 
-/// The *ring*-backed provider every TLS endpoint in the process uses. rustls 0.23.48 deprecated
-/// `rustls::crypto::ring::default_provider()` because *ring* has no post-quantum key exchange, so
-/// this assembles the same provider from the public building blocks (default suites and kx groups,
-/// webpki's *ring* verification algorithms, *ring* randomness and keys). The key exchange stays
-/// classical.
+/// The *ring*-backed provider every TLS endpoint in the process uses.
+///
+/// rustls 0.23.48 deprecated `rustls::crypto::ring::default_provider()` because
+/// *ring* has no post-quantum key exchange. This assembles the same provider from
+/// the public *ring* building blocks instead: the default cipher suites and key
+/// exchange groups, webpki's *ring* signature verification algorithms, and *ring*
+/// for randomness and private keys. The key exchange is classical, as before.
 pub fn ring_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: ring_suites::DEFAULT_CIPHER_SUITES.to_vec(),
