@@ -16,6 +16,7 @@ fail() {
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# --- version grammar and order ----------------------------------------------
 
 ordered=(0.0.2 0.1.0 1.0.0-alpha.1 1.0.0-alpha.2 1.0.0-alpha.10 1.0.0-beta.1 1.0.0-rc.1 1.0.0-rc.2 1.0.0 1.0.1 1.1.0 2.0.0-alpha.0 10.0.0)
 for ((i = 1; i < ${#ordered[@]}; i++)); do
@@ -32,6 +33,7 @@ is_prerelease 1.0.0-alpha.1 || fail "1.0.0-alpha.1 is not a prerelease"
 is_prerelease 1.0.0-rc.3 || fail "1.0.0-rc.3 is not a prerelease"
 if is_prerelease 1.0.0; then fail "1.0.0 is a prerelease"; fi
 
+# --- versions: manifest, chart and tag agree --------------------------------
 
 FAKE_MANIFEST=
 manifest_version() { echo "$FAKE_MANIFEST"; }
@@ -74,6 +76,7 @@ chart 1.2.3 v1.2.3
   || fail "versions without TAG did not default to the manifest version"
 grep -qx "tag=v1.2.3" "$work/out" || fail "versions without TAG: expected tag=v1.2.3"
 
+# --- ordering: versions only increase ----------------------------------------
 
 REMOTE_TAGS=
 git() {

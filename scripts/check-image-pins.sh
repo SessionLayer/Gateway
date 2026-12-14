@@ -40,6 +40,7 @@ function bad(ref) { printf "%s:%d: %s\n", FILENAME, FNR, ref; found = 1 }
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 
+# Dockerfiles.
 git ls-files -z -- ':(glob)**/*Dockerfile*' ':(glob)**/*.dockerfile' ':(glob)**/Containerfile*' "${EXCLUDE[@]}" |
   xargs -0 -r awk -v q="'" "$AWK_LIB"'
     FNR == 1 { delete stage; delete arg }
@@ -68,6 +69,7 @@ git ls-files -z -- ':(glob)**/*Dockerfile*' ':(glob)**/*.dockerfile' ':(glob)**/
     }
     END { exit found }' >>"$out" || true
 
+# YAML: compose files, workflows, Kubernetes manifests and Helm values.
 git ls-files -z -- '*.yml' '*.yaml' "${EXCLUDE[@]}" |
   xargs -0 -r awk -v q="'" "$AWK_LIB"'
     /^[ \t]*(-[ \t]+)?(image|container):[ \t]*[^ \t#|>{]/ {
@@ -80,6 +82,7 @@ git ls-files -z -- '*.yml' '*.yaml' "${EXCLUDE[@]}" |
     }
     END { exit found }' >>"$out" || true
 
+# Java test code: Testcontainers images.
 git ls-files -z -- '*.java' "${EXCLUDE[@]}" |
   xargs -0 -r awk -v q="'" "$AWK_LIB"'
     {
