@@ -4,9 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Nightly on the default branch, so main is re-checked without a commit - in
-  # particular `cargo audit` / `cargo deny` against the advisory database as it is
-  # that day, and the pinned test images still pulling.
+  # Nightly: re-checks main without a commit (advisory databases move; pinned images must still pull).
   schedule:
     - cron: "0 5 * * *"
   workflow_dispatch:
@@ -14,16 +12,14 @@ on:
 permissions:
   contents: read
 
-# The nightly run gets its own group so it never cancels, or is cancelled by, a push
-# run on main.
+# Nightly gets its own group so it never cancels, or is cancelled by, a push run on main.
 concurrency:
   group: ci-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly-' || '' }}${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The required status check is literally `gate`. Do NOT rename this job, add a
-  # matrix, or set a custom `name:` - a mismatch hangs branch-protection
-  # auto-merge. One job, one gate.
+  # The required status check is literally `gate`: don't rename it, add a matrix or set
+  # `name:`, or branch-protection auto-merge hangs.
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -34,14 +30,10 @@ jobs:
       - name: Contracts drift check
         run: ./scripts/vendor-contracts.sh --check
 
-      # Every image a test, compose file, Dockerfile or workflow pulls is pinned by
-      # digest, so a moved, re-pushed or deleted tag cannot change what CI runs.
       - name: Image references are pinned by digest
         run: ./scripts/check-image-pins.sh
 
-      # Toolchain pinned to match rust-toolchain.toml (1.97.1). dtolnay's action
-      # requires an explicit `toolchain` input (it does not read the toml), so
-      # keep this in sync with rust-toolchain.toml.
+      # dtolnay's action does not read rust-toolchain.toml: keep this in sync with it (1.97.1).
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master (pinned)
         with:
@@ -57,13 +49,9 @@ jobs:
         with:
           tool: protoc,cargo-nextest,cargo-deny,cargo-audit
 
-      # hardening_e2e's coredump guard proves the RLIMIT_CORE=0 / PR_SET_DUMPABLE=0
-      # protection by crashing a canary WITHOUT it and confirming a core containing the
-      # marker really does appear -- the negative control. Runners default core_pattern
-      # to an apport/systemd-coredump pipe, which writes no local file, so that control
-      # cannot fire and the guard would pass identically whether the protection worked
-      # or had been deleted. Point it at a local file so the test is real coverage; the
-      # test hard-fails rather than passing vacuously if this is ever dropped.
+      # hardening_e2e's coredump guard needs a negative control: a canary crashed WITHOUT the
+      # protection must leave a local core. Runners pipe core_pattern to apport/systemd-coredump,
+      # so the control could not fire; the test hard-fails if this step is dropped.
       - name: Make core dumps land locally (so the coredump guard is not vacuous)
         run: sudo sysctl -w kernel.core_pattern=core
 
@@ -76,19 +64,16 @@ jobs:
       - name: cargo nextest
         run: cargo nextest run --all-features
 
-      # The vendored russh is its own workspace, so nextest above never reaches it.
-      # Its SessionLayer patches carry their own tests
-      # (third_party/russh/SESSIONLAYER-PATCHES.md); run them with the features the
-      # Gateway builds it with.
+      # The vendored russh is its own workspace, so nextest never reaches it. Run its patch
+      # tests (third_party/russh/SESSIONLAYER-PATCHES.md) with the Gateway's features.
       - name: vendored russh patch tests
         run: >-
           cargo test --manifest-path third_party/russh/Cargo.toml
           --no-default-features --features ring --lib -- server::encrypted::tests
 
-      # The vendored ssh-key is its own workspace too. Run its patch tests
-      # (third_party/ssh-key/SESSIONLAYER-PATCHES.md) and upstream's certificate and
-      # public-key tests, with the features the Gateway builds it with (`cargo tree
-      # -e features -i ssh-key`).
+      # Own workspace too: patch tests (third_party/ssh-key/SESSIONLAYER-PATCHES.md) plus
+      # upstream's certificate and public-key tests, with the Gateway's features
+      # (`cargo tree -e features -i ssh-key`).
       - name: vendored ssh-key patch tests
         run: >-
           cargo test --manifest-path third_party/ssh-key/Cargo.toml
@@ -108,25 +93,19 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           sudo apt-get update
-          # gcc-aarch64-linux-gnu is the cross compiler; libc6-dev-arm64-cross adds the
-          # target libc headers/objects in the cross sysroot (without it the cross-gcc
-          # falls back to the host /usr/include and ring's C build fails on
-          # bits/libc-header-start.h).
+          # libc6-dev-arm64-cross is the target sysroot: without it the cross-gcc uses the host
+          # /usr/include and ring's C build fails on bits/libc-header-start.h.
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           cargo check --workspace --all-features --target aarch64-unknown-linux-gnu
 
-  # The release binaries are built inside the digest-pinned image of
-  # scripts/release-build.sh, which the release workflow and every independent
-  # rebuild use, and the image job below copies them in as they are. Two fresh
-  # containers per platform must produce the same digest, so non-determinism
-  # shows up on a pull request rather than on a release tag.
+  # Built in the digest-pinned image of scripts/release-build.sh, as the release does. Two fresh
+  # containers per platform must give the same digest, so non-determinism fails a PR, not a tag.
   release-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
-      # glibc of the runtime image, gcr.io/distroless/cc-debian12 (Debian 12). The
-      # build image is Debian 13, so a binary that picked up a newer symbol would
-      # link here and fail to start in the image.
+      # glibc of the runtime image, distroless/cc-debian12. The build image is Debian 13, so a
+      # newer symbol would link here and fail to start in the image.
       RUNTIME_GLIBC: "2.36"
     steps:
       - name: Checkout
@@ -171,7 +150,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # deploy/Dockerfile copies these as they are; it compiles nothing.
       - name: Download the release-build binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -207,9 +185,8 @@ jobs:
             VERSION=${{ github.ref_name }}
             REVISION=${{ github.sha }}
 
-      # The image must run the very bytes release-build built and checked, not a
-      # binary compiled some other way. Read without running it, so the arm64
-      # image needs no emulator.
+      # The image must carry the exact bytes release-build produced. Read without running, so
+      # arm64 needs no emulator.
       - name: Assert each platform carries the release-build binary
         run: |
           set -euo pipefail
@@ -238,9 +215,7 @@ jobs:
             ""|root|0|root:*|0:*) echo "::error::image runs as ${user:-<empty>}; runAsNonRoot cannot enforce this"; exit 1 ;;
           esac
 
-          # The positive control: the entrypoint itself must run. Without it, a
-          # container runtime broken for any unrelated reason would make the
-          # no-shell assertion below pass for the wrong reason.
+          # Positive control: a broken runtime would otherwise pass the no-shell check below.
           docker run --rm "$IMG" --version
 
           entrypoint=$(docker image inspect -f '{{json .Config.Entrypoint}}' "$IMG")
@@ -255,8 +230,7 @@ jobs:
           fi
           echo "no shell in the final layer"
 
-          # The data directory is the runtime user's, so an anonymous volume or a
-          # PVC without an fsGroup lands writable; its parents stay root's.
+          # The data dir is the runtime user's, so a volume without an fsGroup is writable; its parents stay root's.
           cid=$(docker create "$IMG")
           owners=$(docker export "$cid" | tar --numeric-owner -tvf - \
             | awk '$6 == "var/" || $6 == "var/lib/" || $6 == "var/lib/sessionlayer-gateway/" { print $1, $2, $6 }')
@@ -311,8 +285,7 @@ jobs:
 
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      # The release refuses a tag unless Cargo.toml, the chart version and the
-      # chart's appVersion all carry it, so a bump that misses one fails here first.
+      # The release refuses a tag unless Cargo.toml, chart version and appVersion all carry it.
       - name: Chart version tracks the app version
         run: |
           .github/scripts/release-preflight-test.sh
@@ -332,9 +305,7 @@ jobs:
             helm template chart-ci "$CHART" -f "$values" > "$out"
             [ -s "$out" ] || { echo "::error::$name rendered nothing"; exit 1; }
 
-            # A bare exit code cannot tell a clean run from an empty one:
-            # kubeconform exits 0 over zero resources, and a resource whose
-            # schema it never found is 'skipped', not failed.
+            # kubeconform exits 0 over zero resources, and a resource with no schema is 'skipped', not failed.
             report=$(kubeconform -strict -summary -output json \
               -schema-location default -kubernetes-version "$KUBE_VERSION" "$out")
             echo "$report" | jq -c '.summary'
@@ -350,10 +321,8 @@ jobs:
             echo "::endgroup::"
           done
 
-          # The generated config carries the enrollment token, so it belongs in a
-          # Secret. A ConfigMap here would be a regression nothing else catches.
-          # Counted rather than window-matched: a `grep -B<n>` around the token
-          # silently misses a ConfigMap header further away than n lines.
+          # The config carries the enrollment token, so it must be a Secret. Counted rather than
+          # window-matched: `grep -B<n>` misses a ConfigMap header further than n lines away.
           rendered="$RUNNER_TEMP/rendered-config-values.rendered.yaml"
           grep -q '^kind: Secret$' "$rendered" \
             || { echo "::error::gateway.json is not rendered into a Secret"; exit 1; }
@@ -368,8 +337,7 @@ jobs:
 
           grep -q '^  externalTrafficPolicy: Local$' "$RUNNER_TEMP/production-values.rendered.yaml" \
             || { echo "::error::the LoadBalancer Service does not preserve the client address"; exit 1; }
-          # The same field is rejected by the API server on a ClusterIP
-          # Service, and kubeconform validates against a schema that permits it.
+          # The API server rejects the field on a ClusterIP Service; kubeconform's schema permits it.
           if helm template chart-ci "$CHART" -f "$CHART"/ci/production-values.yaml \
                --set service.type=ClusterIP | grep -q 'externalTrafficPolicy'; then
             echo "::error::externalTrafficPolicy rendered onto a ClusterIP Service, which the API server refuses"
@@ -379,26 +347,21 @@ jobs:
           grep -q '"lb_cidrs"' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
             || { echo "::error::ssh.proxy.lbCidrs did not reach the rendered gateway.json"; exit 1; }
 
-          # A pod replacing a deleted or evicted one waits for the draining pod's
-          # data-dir lock for as long as that pod may take to exit.
+          # A replacement pod waits for the draining pod's data-dir lock for as long as it may take to exit.
           grep -q '"data_dir_lock_wait_secs": 90' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
             || { echo "::error::terminationGracePeriodSeconds did not reach identity.data_dir_lock_wait_secs"; exit 1; }
 
-          # The kubelet probes from the node's address, which the SSH allowlist
-          # leaves out, so liveness and startup must not connect to the SSH port.
+          # The kubelet probes from an address the SSH allowlist excludes: no probe on the SSH port.
           for probe in livenessProbe startupProbe; do
             grep -q 'port: readyz$' <<<"$(grep -A3 "^          $probe:" "$RUNNER_TEMP/production-values.rendered.yaml")" \
               || { echo "::error::$probe does not use the readiness port"; exit 1; }
           done
 
-          # The readiness probe reads /readyz, which the binary serves only when
-          # ha.drain.readyz_addr is set; it is off by default outside the chart.
+          # /readyz is served only when ha.drain.readyz_addr is set (off by default outside the chart).
           grep -q '"readyz_addr": "0.0.0.0:8081"' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
             || { echo "::error::the rendered gateway.json does not turn /readyz on, so the readiness probe would fail"; exit 1; }
 
-          # The recording store's CA has to land where the config says it is, in
-          # both configuration paths: a path with no file behind it fails the
-          # Gateway's start exactly as a missing path does.
+          # The store's CA must exist where the config says, in both config paths: a path with no file fails start.
           grep -q '"upload_ca_pem_path": "/etc/sessionlayer/recorder-upload-ca.pem"' "$RUNNER_TEMP/rendered-config-values.rendered.yaml" \
             || { echo "::error::ssh.recorder.uploadCa did not reach the rendered gateway.json"; exit 1; }
           for name in rendered-config-values production-values; do
@@ -415,10 +378,9 @@ jobs:
             *) echo "::error::image.digest did not win over image.tag: $ref"; exit 1 ;;
           esac
 
-      # W-99: every container of every rendered workload runs as a numeric
-      # non-root UID with a read-only root filesystem, a RuntimeDefault seccomp
-      # profile and no capabilities, behind a NetworkPolicy. The self-test runs
-      # first: a checker that could no longer fail would pass any chart.
+      # W-99: every container runs as numeric non-root with a read-only root, RuntimeDefault
+      # seccomp and no capabilities, behind a NetworkPolicy. The self-test runs first: a checker
+      # that cannot fail passes any chart.
       - name: Assert the rendered pod hardening
         run: |
           python3 .github/scripts/check-chart-hardening.py --self-test
@@ -470,10 +432,8 @@ jobs:
           refuse "set trustAnchor.existingConfigMap" \
             helm template chart-ci "$CHART" -f "$rendered" --set trustAnchor.existingConfigMap=null
 
-          # An empty allowlist is not "no opinion": the binary warns and then
-          # accepts SSH from every source address. --set cannot express an empty
-          # list, so this goes through a values file, which is also the way an
-          # operator would reach it.
+          # An empty allowlist makes the binary accept SSH from every address. --set cannot
+          # express an empty list, so use a values file.
           printf 'ssh:\n  sourceIpAllowlist: []\n' > "$RUNNER_TEMP/empty-allowlist.yaml"
           refuse "sourceIpAllowlist is empty" \
             helm template chart-ci "$CHART" -f "$rendered" -f "$RUNNER_TEMP/empty-allowlist.yaml"
@@ -481,8 +441,7 @@ jobs:
           refuse "sourceIpAllowlist is empty" \
             helm template chart-ci "$CHART" -f "$rendered" -f "$RUNNER_TEMP/empty-override.yaml"
 
-          # The Gateway refuses to start with an https recording store and no CA
-          # to verify it by, so the chart refuses first and names the value.
+          # The Gateway won't start with an https store and no CA: the chart refuses first, naming the value.
           refuse "set ssh.recorder.uploadCa.existingConfigMap" \
             helm template chart-ci "$CHART" -f "$rendered" --set ssh.recorder.uploadCa.existingConfigMap=
           printf 'config:\n  overrides:\n    ssh:\n      recorder:\n        require_https: false\n' > "$RUNNER_TEMP/plain-http-store.yaml"
@@ -492,8 +451,7 @@ jobs:
 
           refuse "not above the worst-case drain" \
             helm template chart-ci "$CHART" -f "$rendered" --set ha.drain.deadlineSecs=60
-          # A slower object store lengthens the finalize step, and the guard must
-          # count it: 5 + 30 + 60 + 15 = 110 is over the 90s default.
+          # A slower store lengthens finalize and the guard must count it: 5 + 30 + 60 + 15 = 110 > 90s default.
           printf 'config:\n  overrides:\n    ssh:\n      recorder:\n        upload_timeout_secs: 60\n' > "$RUNNER_TEMP/slow-upload.yaml"
           refuse "not above the worst-case drain" \
             helm template chart-ci "$CHART" -f "$rendered" -f "$RUNNER_TEMP/slow-upload.yaml"
@@ -503,10 +461,7 @@ jobs:
           refuse "not above the worst-case drain" \
             helm template chart-ci "$CHART" -f "$prod" --set terminationGracePeriodSeconds=80
 
-          # The startup probe has to outlast a replacement pod's wait for the data-dir
-          # lock, which is the termination grace period.
-          # The load balancer has to see a draining Gateway unready before it stops
-          # accepting at the end of the pre-drain grace.
+          # The load balancer must see a draining Gateway unready before the pre-drain grace ends.
           refuse "Shorten the probe or lengthen the grace" \
             helm template chart-ci "$CHART" -f "$rendered" --set probes.readiness.periodSeconds=5 \
               --set probes.readiness.failureThreshold=3
@@ -520,8 +475,7 @@ jobs:
           renders "a startup probe that outlasts the lock wait" \
             helm template chart-ci "$CHART" -f "$rendered" --set probes.startup.failureThreshold=19
 
-          # Without bootstrap the Gateway can only load an identity it already
-          # holds, and an emptyDir never holds one.
+          # Without bootstrap the Gateway can only load an existing identity; an emptyDir never holds one.
           refuse "bootstrap.enabled=false with persistence.enabled=false" \
             helm template chart-ci "$CHART" -f "$rendered" --set bootstrap.enabled=false --set persistence.enabled=false
           renders "an enrolled Gateway on its persistent data dir" \
@@ -534,11 +488,9 @@ jobs:
           refuse "one release deploys one Gateway" \
             helm template chart-ci "$CHART" -f "$rendered" --set replicaCount=3
 
-          # The budget guard, over every input path. --set yields an int64 where a
-          # values file yields a float64 and a percentage yields a string, and a
-          # guard written against one of those is blind to the others. The
-          # budget is off by default, so each of these turns it on: an
-          # assertion that a disabled template refuses nothing proves nothing.
+          # The budget guard over every input path: --set yields an int64, a values file a float64,
+          # a percentage a string, and a guard written for one is blind to the others. Off by
+          # default, so each case turns it on.
           pdb="--set podDisruptionBudget.enabled=true"
           refuse "is not below replicaCount" \
             helm template chart-ci "$CHART" -f "$prod" $pdb --set podDisruptionBudget.minAvailable=99
@@ -561,9 +513,8 @@ jobs:
           refuse "/image/digest" \
             helm lint "$CHART" -f "$prod" --set image.digest=sha256:abc
 
-      # The enrolled identity has to outlive the pod. In an emptyDir it does
-      # not, and the next pod re-enrolls with a single-use token that is
-      # already spent, so the Gateway stays down after its first restart.
+      # The identity must outlive the pod: in an emptyDir the next pod re-enrolls with a spent
+      # single-use token and stays down.
       - name: Assert the identity survives a pod restart by default
         run: |
           set -euo pipefail
@@ -619,8 +570,7 @@ jobs:
             *) echo "::error::persistence.enabled=false did not render an emptyDir:"; printf '%s\n' "$got"; exit 1 ;;
           esac
 
-          # The identity store's lock is exclusive, so a surge pod can never
-          # start beside the old one. Recreate on both persistence settings.
+          # The identity store's lock is exclusive, so a surge pod never starts: Recreate on both settings.
           want=$(printf '%s\n' '  strategy:' '    type: Recreate')
           for p in true false; do
             got=$(deployment -f "$prod" --set persistence.enabled=$p | grep -A1 '^  strategy:$' || true)
@@ -632,10 +582,8 @@ jobs:
           done
           echo "strategy: Recreate"
 
-          # With no bootstrap block the binary runs without any Control Plane
-          # identity instead of loading the one it holds. Off must still render
-          # the block, carrying only the name the Control Plane's certificate
-          # is checked against.
+          # With no bootstrap block the binary loads no Control Plane identity: off must still
+          # render the block, with only the server_name the certificate is checked against.
           config_json -f "$rendered" --set bootstrap.enabled=false \
             | jq -e '.bootstrap == {"server_name": "controlplane.sessionlayer.svc"}' >/dev/null \
             || { echo "::error::bootstrap.enabled=false did not render a bootstrap block of only server_name"; exit 1; }
@@ -740,9 +688,8 @@ jobs:
           ghcr.io/sessionlayer/mirror:prom-prometheus-v3.16.0-e04987641b57@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
           test rules prometheus-gateway-red-rules.test.yaml
 
-  # A failed nightly run on main opens one tracking issue labelled
-  # nightly-failure, or comments on the one already open, so a red night is seen
-  # the next morning. 1.0 needs seven green nights in a row before rc.1 (EC-7).
+  # A failed nightly on main opens (or comments on) one nightly-failure issue. 1.0 needs seven
+  # green nights in a row before rc.1 (EC-7).
   nightly-failure:
     needs: [gate, release-build, image, chart, alert-rules]
     if: failure() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))

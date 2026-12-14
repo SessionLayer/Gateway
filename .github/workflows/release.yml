@@ -69,9 +69,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The tag is what every artifact is named and labelled after; Cargo.toml
-      # is what the binary reports about itself (--version-json); the chart is
-      # what names the image. All three must say the same version.
+      # The tag names every artifact, Cargo.toml is what --version-json reports, the chart names
+      # the image: all three must agree.
       - name: Tag, Cargo.toml and chart agree
         id: versions
         env:
@@ -106,10 +105,8 @@ jobs:
       VERSION: ${{ needs.preflight.outputs.version }}
       PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
       BIN: sessionlayer-gateway
-      # The release binary is built for x86_64 Linux inside the pinned build image
-      # (scripts/release-build.sh); the asset name says which target that is
-      # (Q-14: <bin>-<version>-<os>-<arch>). The arm64 binary from the same build
-      # goes into the image only.
+      # The release asset is the x86_64 binary (Q-14: <bin>-<version>-<os>-<arch>); the arm64
+      # binary from the same build goes into the image only.
       TARGET: linux-amd64
     outputs:
       amd64_sha256: ${{ steps.build.outputs.amd64_sha256 }}
@@ -118,15 +115,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Drafts are visible only to a token with push access, which is why this
-      # check lives here and not in preflight.
+      # Drafts are visible only to a token with push access, hence here and not in preflight.
       - name: No release exists for this version
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/release-preflight.sh release-absent
 
-      # Only for the SBOM below: cargo-cyclonedx reads the lockfile and the
-      # package metadata. The release binaries are not built with this toolchain.
+      # Only for the SBOM: the release binaries are not built with this toolchain.
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
@@ -138,14 +133,11 @@ jobs:
         if: github.event_name == 'push'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Both binaries are built inside the build image scripts/release-build.sh
-      # pins by digest, with protoc and the aarch64 cross toolchain from a fixed
-      # package snapshot, so the runner contributes nothing that reaches the bytes:
-      # ubuntu-latest moving from 24.04 to 26.04 once changed the C startup objects
-      # in a release without any commit here. Two fresh containers per platform
-      # must produce the same digest. The image digest, at this tag, is also what
-      # an independent rebuild uses (the provenance attests the tag's commit), and
-      # the release notes name it. The image job copies these exact binaries.
+      # Built in the image scripts/release-build.sh pins by digest, with tools from a fixed
+      # package snapshot, so the runner contributes nothing to the bytes (ubuntu-latest moving to
+      # 26.04 once changed the C startup objects with no commit here). Two fresh containers per
+      # platform must give the same digest. An independent rebuild uses the image digest at this
+      # tag (provenance attests the tag's commit), and the release notes name it.
       - name: Reproducible release build (pinned build image, twice)
         id: build
         run: |
@@ -163,8 +155,7 @@ jobs:
           mkdir -p target/release
           cp "$RUNNER_TEMP/build-1/linux-amd64/$BIN" "target/release/$BIN"
 
-      # Cargo.toml was checked in preflight; this checks the built bytes, which
-      # are what a node runs and what --version-json reports.
+      # Preflight checked Cargo.toml; this checks the built bytes.
       - name: Assert the binary embeds the tag's version
         run: |
           set -euo pipefail
@@ -174,7 +165,6 @@ jobs:
           echo "$BIN --version-json: $embedded    tag: $TAG"
           [ "$embedded" = "$VERSION" ] || { echo "::error::the binary reports version '$embedded', not $VERSION"; exit 1; }
 
-      # The image job copies these into the image as they are; it compiles nothing.
       - name: Hand both binaries to the image job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -188,16 +178,13 @@ jobs:
       - name: Generate SBOM (CycloneDX 1.5, reproducible)
         run: |
           cargo cyclonedx -f json --spec-version 1.5 --all --describe binaries
-          # cargo-cyclonedx stamps a fresh metadata.timestamp + random serialNumber;
-          # strip them so the SBOM is byte-reproducible (cargo-cyclonedx has no
-          # --output-reproducible; 0.5.9 also caps at spec 1.5).
+          # cargo-cyclonedx stamps a fresh timestamp and random serialNumber; strip them for a
+          # byte-reproducible SBOM (it has no reproducible flag; 0.5.9 also caps at spec 1.5).
           jq -S 'del(.metadata.timestamp) | del(.serialNumber)' "gateway/${BIN}_bin.cdx.json" > "${BIN}.cdx.json"
           jq -e '.bomFormat=="CycloneDX" and .specVersion=="1.5" and (.components|length>0)' "${BIN}.cdx.json" >/dev/null
 
-      # Q-14 asset names: <bin>-<version>-<os>-<arch>, its SBOM beside it, one
-      # SHA256SUMS, a <file>.sigstore.json signature bundle per file, and one
-      # <bin>-<version>.provenance.sigstore.json. Staged under release-assets/,
-      # which shares no name with anything in the checkout.
+      # Q-14 assets: the binary, its SBOM, SHA256SUMS, a <file>.sigstore.json per file and one
+      # <bin>-<version>.provenance.sigstore.json, staged in release-assets/ (a name nothing else in the checkout uses).
       - name: Assemble release artifacts
         run: |
           set -euo pipefail
@@ -236,8 +223,7 @@ jobs:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: cp "$BUNDLE" "release-assets/$PROVENANCE"
 
-      # The assets are checked the way an operator checks them, against this
-      # workflow on this tag, before anything is uploaded.
+      # Checked as an operator would, against this workflow on this tag, before upload.
       - name: Verify the release assets
         if: github.event_name == 'push'
         env:
@@ -257,10 +243,8 @@ jobs:
               --source-ref "refs/tags/${TAG}"
           done
 
-      # A draft, so nothing is visible until the image and the chart have been
-      # verified. --verify-tag: never let this step create a tag. No --clobber
-      # anywhere: the release-absent check above means there is nothing to clobber,
-      # and an upload that would replace an asset must fail rather than succeed.
+      # A draft: nothing is visible until the image and chart are verified. --verify-tag stops
+      # this step creating a tag; no --clobber, so an upload that would replace an asset fails.
       - name: Create the draft release
         if: github.event_name == 'push'
         env:
@@ -308,10 +292,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # deploy/Dockerfile compiles nothing: each platform's image copies the
-      # binary the release job built twice, and the amd64 one is the release
-      # asset. A binary that is not byte for byte what the release job built
-      # stops the job before anything is pushed.
+      # deploy/Dockerfile compiles nothing: it copies the binaries the release job built twice.
+      # Any binary differing from that build stops the job before the push.
       - name: Download the release binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -332,8 +314,7 @@ jobs:
             [ "$got" = "$want" ] || { echo "::error::dist/linux-$arch/sessionlayer-gateway is not the binary the release job built"; exit 1; }
           done
 
-      # The arm64 binary was cross-compiled in the release job, and copying it in
-      # runs nothing, so no platform is emulated to BUILD.
+      # arm64 was cross-compiled in the release job and copying runs nothing, so no emulation to build.
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -345,8 +326,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # Checked again right before the push: a push replaces whatever the tag
-      # pointed at, and a re-run of this job must not replace the first run's image.
+      # Checked again right before the push: a push replaces the tag, and a re-run must not replace the first run's image.
       - name: The image tag does not exist yet
         env:
           GH_TOKEN: ${{ github.token }}
@@ -408,10 +388,8 @@ jobs:
       AMD64_SHA256: ${{ needs.release.outputs.amd64_sha256 }}
       ARM64_SHA256: ${{ needs.release.outputs.arm64_sha256 }}
     steps:
-      # Registering binfmt lets the arm64 child manifest be executed on this
-      # amd64 runner. Without it the arm64 half of every published index would be
-      # a platform nobody has ever run - a manifest that claims more than was
-      # checked.
+      # binfmt lets this amd64 runner execute the arm64 child manifest; without it the arm64
+      # half of every index would be a platform nobody ran.
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
@@ -423,9 +401,8 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Read access, so the integrity checks below also run while the package is
-      # still private. Whether anyone else can pull it is the last check, and it
-      # is made without this login.
+      # Read access, so the checks run while the package is still private; the final
+      # anonymous-pull check is made without this login.
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -454,10 +431,9 @@ jobs:
           	echo "signature verified: $target ($n)"
           }
 
-          # 1. The index, and then every platform manifest under it. `cosign sign` runs
-          #    with --recursive precisely so the children are signed; verifying only the
-          #    index would stay green if --recursive ever stopped doing that, and the
-          #    child is what a node actually resolves the index to.
+          # 1. The index and every platform manifest under it: `cosign sign --recursive` signs the
+          #    children, and verifying only the index would stay green if that stopped; a node
+          #    resolves to the child.
           verify_signature "$REF"
 
           INDEX=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}')
@@ -469,21 +445,16 @@ jobs:
           [ "$PLATFORMS" = "amd64,arm64" ] || { echo "::error::index platforms are '$PLATFORMS', expected exactly 'amd64,arm64'"; exit 1; }
           echo "platforms: $PLATFORMS"
 
-          # 3. Provenance, pinned to this workflow on this tag. The bare
-          #    `gh attestation verify --repo` form accepts an attestation from any
-          #    workflow in the repository, which is the weaker form our own supply-chain
-          #    guide tells operators not to rely on.
+          # 3. Provenance, pinned to this workflow on this tag: bare `--repo` accepts an attestation
+          #    from any workflow in the repository (the weak form our supply-chain guide warns against).
           gh attestation verify "oci://${REF}" \
           	--repo "$GITHUB_REPOSITORY" \
           	--signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
           	--source-ref "refs/tags/${TAG}"
 
-          # 4. Every platform's SBOM carries components. Summing the counts and testing
-          #    the sum passes when one platform's document is empty, and the platform
-          #    whose SBOM silently empties is the one nobody looks at.
-          #    Match on an SPDX *document* rather than on any object carrying a
-          #    `packages` key: a nested empty array inside one document would otherwise
-          #    fail the release for no reason.
+          # 4. Every platform's SBOM has components. Testing a sum passes when one platform's is
+          #    empty. Match an SPDX *document*, not any object with a `packages` key, or a nested
+          #    empty array fails the release for no reason.
           docker buildx imagetools inspect "$REF" --format '{{json .SBOM}}' >sbom.json
           SBOM_COUNTS='[.. | objects | select(has("spdxVersion") and has("packages")) | .packages | length]'
           jq -e "$SBOM_COUNTS | (length > 0) and (map(. > 0) | all)" sbom.json >/dev/null \
@@ -495,13 +466,10 @@ jobs:
           	|| { echo "::error::${IMAGE}:${TAG} resolves to $TAG_DIGEST, not the verified $DIGEST"; exit 1; }
           echo "tag ${TAG} -> $TAG_DIGEST"
 
-          # 5. Each platform carries the tag's version: in its label, and in what its
-          #    binary reports with --version-json. Addressed by the platform
-          #    manifest's own digest, so nothing depends on which platform a
-          #    multi-arch reference happens to resolve to locally. Running the arm64
-          #    child under QEMU is also the proof that its entrypoint works. And the
-          #    binary is byte for byte the one the release job built twice in the
-          #    pinned build image: for amd64, the release asset itself.
+          # 5. Each platform carries the tag's version (label and --version-json) and the exact
+          #    binary the release job built. Addressed by platform digest, so nothing depends on
+          #    which platform an index resolves to locally; running arm64 under QEMU also proves
+          #    its entrypoint.
           jq -r '.manifests[] | select(.platform.os == "linux" and .platform.architecture != "unknown") | "\(.platform.architecture) \(.digest)"' <<<"$INDEX" \
           | while read -r arch child; do
           	label=$(docker buildx imagetools inspect "${IMAGE}@${child}" --format '{{json .Image}}' | jq -r '.config.Labels["org.opencontainers.image.version"]')
@@ -521,9 +489,8 @@ jobs:
           	echo "linux/$arch: label $label, --version-json $embedded, binary $got"
           done
 
-          # 6. Exact version tags only (Q-14): no latest, 1 or 1.0, ever. The other
-          #    tags in the package are the sha256-<digest> tags signatures and
-          #    attestations hang off.
+          # 6. Exact version tags only (Q-14), never latest, 1 or 1.0; the rest are the
+          #    sha256-<digest> tags signatures and attestations hang off.
           REGISTRY_TOKEN=$(curl -sS --retry 3 --retry-connrefused --max-time 30 -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
           	"https://ghcr.io/token?scope=repository:${NAME}:pull&service=ghcr.io" | jq -r '.token // empty')
           [ -n "$REGISTRY_TOKEN" ] || { echo "::error::could not get a registry token to list ${NAME}'s tags"; exit 1; }
@@ -533,21 +500,14 @@ jobs:
           [ -z "$STRAY" ] || { echo "::error::${IMAGE} carries tags other than exact versions: $(echo "$STRAY" | tr '\n' ' ')"; exit 1; }
           echo "tags: exact versions only"
 
-          # 7. And an operator holding no credential can obtain it. A GHCR package
-          #    created by a workflow is private until its visibility is set, and nothing
-          #    in this pipeline sets it - so without this check the whole release goes
-          #    green over an image no one can pull, while the installation guides open
-          #    with `docker pull`. Use the registry's own anonymous token endpoint rather
-          #    than `docker logout`, which does not account for credentials buildx may
-          #    hold elsewhere.
+          # 7. An operator with no credential can pull it. A workflow-created GHCR package is
+          #    private until its visibility is set, which nothing here does, so without this the
+          #    release goes green over an image no one can pull. Uses the registry's anonymous
+          #    token endpoint, not `docker logout`, which misses credentials buildx holds.
           #
-          #    "Unreachable" and "refused" must not collapse into one message. A blamed
-          #    cause the check cannot actually distinguish is the same defect this whole
-          #    step exists to remove, one level down: a transient network failure would
-          #    otherwise be reported as a private package, sending someone to fix a
-          #    permission that was never wrong. (`|| code=000`, not `|| echo 000`: curl
-          #    already writes 000 for a failed connection, and appending a second one
-          #    would turn "unreachable" into "refused".)
+          #    "Unreachable" and "refused" must stay distinct, or a network blip is reported as a
+          #    private package. (`|| TOKEN_HTTP=000`, not `|| echo 000`: curl already writes 000
+          #    on a failed connection, and a second would turn "unreachable" into "refused".)
           PRIVATE="the GHCR package is private, so nothing was published. On a package's first release that is expected: the owner sets ${IMAGE} public (Package settings -> Change visibility -> Public), then re-runs the failed jobs of this run"
           TOKEN_HTTP=$(curl -sSL --retry 3 --retry-connrefused --max-time 30 \
           	-o /tmp/ghcr-token.json -w '%{http_code}' \
@@ -572,9 +532,8 @@ jobs:
           	*) echo "::error::anonymous resolve of ${IMAGE}@${DIGEST} returned HTTP $CODE"; exit 1 ;;
           esac
 
-  # The chart is pushed only once the image it names has been verified. Its
-  # version is the app version and its appVersion the image tag (preflight), so
-  # the chart's default image is exactly the image verified above.
+  # Pushed only once the image it names is verified: its version is the app version and its
+  # appVersion the image tag (preflight), so its default image is the one verified above.
   chart:
     needs: [preflight, verify]
     if: >-

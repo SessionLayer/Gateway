@@ -3,34 +3,28 @@
 #
 #   scripts/release-build.sh <out-dir> [amd64|arm64]...
 #
-# Run from the repository root of the commit to build. For each architecture
-# named (both when none is), writes <out-dir>/linux-<arch>/sessionlayer-gateway
-# and <out-dir>/linux-<arch>/build-env.txt. Needs docker and git, and nothing
-# else from the host.
+# Run from the repository root of the commit to build. Writes
+# <out-dir>/linux-<arch>/sessionlayer-gateway and build-env.txt per architecture (both when
+# none is named). Needs docker and git only.
 #
-# The release workflow runs this, and so does anyone who rebuilds a release:
-# the image digest and the package snapshot below are the whole build
-# environment. They live in the tagged commit, and the release's provenance
-# attests that commit, so a rebuilder takes them from the tag, not from this
-# copy. linux-amd64 is the release asset, and deploy/Dockerfile copies both
-# binaries into the container image as they are, so the image runs the bytes
-# that were built here. The host contributes nothing that reaches them:
+# The release workflow and anyone rebuilding a release run this: the image digest and package
+# snapshot below are the whole build environment. They live in the tagged commit, which the
+# provenance attests, so a rebuilder takes them from the tag, not from this copy.
+# linux-amd64 is the release asset, and deploy/Dockerfile copies both binaries into the
+# image as they are. Nothing from the host reaches them:
 #
-# - the image fixes the toolchain, and the C startup objects and static
-#   archives from its gcc and glibc. A runner image moving underneath the build
-#   (ubuntu-latest became Ubuntu 26.04 between two releases) changes nothing.
-#   The image runs as linux/amd64 on any host;
-# - protoc, and for arm64 the aarch64 cross gcc and target glibc, come from the
-#   Debian snapshot archive at a fixed timestamp. apt checks every index against
-#   the archive's signed InRelease, so plain HTTP is fine. rustup adds the
-#   aarch64 standard library of exactly the pinned toolchain release;
-# - the source is mounted read-only at /build and built into /target, the same
-#   paths in every container. SOURCE_DATE_EPOCH is the commit's timestamp, and
-#   the build runs with --locked and CARGO_INCREMENTAL=0.
+# - the image fixes the toolchain and the C startup objects and static archives from its gcc
+#   and glibc (ubuntu-latest moving to 26.04 between two releases changes nothing). It runs
+#   as linux/amd64 on any host;
+# - protoc, and for arm64 the cross gcc and target glibc, come from the Debian snapshot
+#   archive at a fixed timestamp (apt checks the signed InRelease, so plain HTTP is fine);
+#   rustup adds the aarch64 std of exactly the pinned toolchain;
+# - the source is mounted read-only at /build and built into /target in every container;
+#   SOURCE_DATE_EPOCH is the commit's timestamp; the build uses --locked and
+#   CARGO_INCREMENTAL=0.
 #
-# Each architecture is built in a fresh container with an empty target
-# directory and cargo registry, so calling this twice and comparing the digests
-# is a real determinism check (CI and the release workflow do that).
+# Each architecture gets a fresh container with an empty target directory and cargo registry,
+# so building twice and comparing digests is a real determinism check (CI and release do).
 set -euo pipefail
 
 BUILD_IMAGE=rust:1.97.1-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c
@@ -49,8 +43,7 @@ for arch in "${ARCHES[@]}"; do
 done
 [ -f rust-toolchain.toml ] && [ -f Cargo.lock ] || { echo "run from the repository root" >&2; exit 2; }
 
-# The image's toolchain must be the one the commit pins, or the build would
-# silently use a different compiler than CI tests with.
+# The image's toolchain must be the one the commit pins, or CI tests a different compiler.
 CHANNEL=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
 case "$BUILD_IMAGE" in
 	"rust:${CHANNEL}-"*) ;;
@@ -73,9 +66,8 @@ for arch in "${ARCHES[@]}"; do
 			printf "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s trixie main\n" \
 				"$APT_SNAPSHOT" >/etc/apt/sources.list
 
-			# protoc: build.rs generates the CP<->GW gRPC stubs. For arm64,
-			# libc6-dev-arm64-cross is the target sysroot; without it ring
-			# compiles its C against the host headers and fails.
+			# protoc: build.rs generates the CP<->GW gRPC stubs. libc6-dev-arm64-cross is the
+			# arm64 sysroot; without it ring compiles its C against host headers and fails.
 			case "$ARCH" in
 				amd64)
 					triple=x86_64-unknown-linux-gnu
@@ -92,8 +84,7 @@ for arch in "${ARCHES[@]}"; do
 			apt-get update -qq
 			apt-get install -y -qq --no-install-recommends $packages >/dev/null
 
-			# The image installs exactly this toolchain; the toolchain file would
-			# also ask rustup for components the build does not use.
+			# The toolchain file would also ask rustup for components the build does not use.
 			export RUSTUP_TOOLCHAIN="$CHANNEL"
 			rustc --version | grep -q "^rustc $CHANNEL " ||
 				{ echo "the image has $(rustc --version), not $CHANNEL" >&2; exit 1; }

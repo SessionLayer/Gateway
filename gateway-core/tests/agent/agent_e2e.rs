@@ -208,10 +208,10 @@ async fn start_gateway(cp: &MockCp, recorder: RecorderChoice) -> anyhow::Result<
         Duration::from_secs(config.agent.dial_back_timeout_secs),
     ));
 
-    // The presence claim, wired exactly as `gateway/src/main.rs` wires it: holding an
-    // agent's control channel is what makes this Gateway tell the CP it owns the node,
-    // and that claim is what the CP's `health` answer is derived from. Without this loop
-    // the agent path here would work while the node stayed invisible to the API.
+    // The presence claim, wired as `gateway/src/main.rs` wires it: holding an agent's control
+    // channel makes this Gateway tell the CP it owns the node, and the CP's `health` answer
+    // derives from that claim. Without this loop the agent path would work while the node stayed
+    // invisible to the API.
     let presence_addr = format!("{}:0", docker::container_reachable_host_ip());
     HeartbeatLoop::new(
         Arc::new(CpPresenceStore::new(deps.cpauth.clone())),
@@ -651,13 +651,11 @@ async fn a_session_over_the_agent_path_is_still_recorded() -> anyhow::Result<()>
     Ok(())
 }
 
-/// The first link of the `health` answer: a live agent control channel must make THIS
-/// Gateway claim presence at the Control Plane, and the claim must be FRESH.
-///
-/// Freshness is the whole of it. The CP derives `healthy` from a claim heartbeated inside
-/// the staleness TTL and `unreachable` from one that is not, so a row that merely exists
-/// is a different answer than the one an operator reads. Every other presence assertion in
-/// this repo goes through `presence_owner`, which cannot tell those two apart.
+/// The first link of the `health` answer: a live agent control channel must make THIS Gateway
+/// claim presence at the CP, and the claim must be FRESH. The CP derives `healthy` from a claim
+/// heartbeated inside the staleness TTL and `unreachable` from one that is not, so a row that
+/// merely exists is a different answer. Every other presence assertion goes through
+/// `presence_owner`, which cannot tell those two apart.
 #[tokio::test]
 async fn a_live_agent_channel_makes_this_gateway_claim_fresh_presence() -> anyhow::Result<()> {
     build_images().await?;

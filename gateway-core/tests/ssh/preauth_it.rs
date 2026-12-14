@@ -180,8 +180,8 @@ async fn a_key_exchange_that_never_completes_is_dropped_at_the_handshake_deadlin
 
     let started = Instant::now();
     let mut stream = admitted([127, 0, 0, 1], addr).await.expect("banner");
-    // A valid version, so russh moves on to key exchange - and then nothing. russh holds a
-    // disconnect request until key exchange ends, so only cutting the socket removes this peer.
+    // A valid version, so russh moves on to key exchange, then nothing. russh holds a disconnect
+    // request until key exchange ends, so only cutting the socket removes this peer.
     stream.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await.unwrap();
     let elapsed = closed_by_server(&mut stream, started, Duration::from_secs(6)).await;
     assert_closed_between(
@@ -205,9 +205,9 @@ impl client::Handler for AnyHostKey {
     }
 }
 
-/// A client stream whose reads can be frozen: once frozen, nothing the server sends - the
-/// "authentication timed out" disconnect included - is ever read, and the socket is never
-/// closed from this side.
+/// A client stream whose reads can be frozen: once frozen, nothing the server sends (the
+/// "authentication timed out" disconnect included) is read, and the socket is never closed
+/// from this side.
 struct Freezable {
     inner: TcpStream,
     frozen: Arc<AtomicBool>,

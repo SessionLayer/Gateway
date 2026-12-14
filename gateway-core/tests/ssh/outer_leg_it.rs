@@ -590,9 +590,9 @@ async fn cp_down_during_resolution_e2e() -> anyhow::Result<()> {
     let (port, _shutdown) = start_server(&cp, Arc::new(base_config())).await;
     let container = client_container(&pin_key, &cert_key, &cert_line).await;
 
-    // CP-down during resolution: the pin resolve returns UNAVAILABLE; the
-    // publickey attempt degrades to keyboard-interactive, which surfaces the generic
-    // "service temporarily unavailable" - NOT a plain auth failure. Fail closed.
+    // CP down during resolution: the pin resolve returns UNAVAILABLE and publickey degrades to
+    // keyboard-interactive, which surfaces the generic "service temporarily unavailable", not a
+    // plain auth failure. Fail closed.
     cp.set_resolve_unavailable(true);
     let (code, _stdout, stderr) = ssh_exec(
         &container,
@@ -796,8 +796,7 @@ fn key_then_ki_args(port: u16, key_path: &str, target: &str) -> Vec<String> {
 }
 
 /// FR-AUTH-10: after an OTP login the key the client proved it holds is pinned, and the next
-/// connection authenticates by that key alone - no prompt, no browser, no pin planted by
-/// anyone.
+/// connection authenticates by that key alone: no prompt, no browser, no pin planted by anyone.
 #[tokio::test]
 async fn an_otp_login_pins_the_proven_key_and_the_next_connection_is_silent() -> anyhow::Result<()>
 {
@@ -896,10 +895,10 @@ async fn proxy_v2_relay(gateway_port: u16, src: [u8; 4]) -> u16 {
     port
 }
 
-/// Behind an L4 load balancer the address the Control Plane binds a pin to is the client's,
-/// from the PROXY v2 header, never the balancer's. The OTP resolution and the Authorize both
-/// carry it, so the auto pin is bound to the client's /32: the client gets back in through
-/// the balancer silently, and the same key arriving from another client address does not.
+/// Behind an L4 load balancer the address the CP binds a pin to is the client's, from the PROXY v2
+/// header, never the balancer's. The OTP resolution and the Authorize both carry it, so the auto
+/// pin is bound to the client's /32: the client gets back in silently, and the same key from
+/// another client address does not.
 #[tokio::test]
 async fn behind_a_load_balancer_the_pin_is_bound_to_the_proxy_protocol_source() -> anyhow::Result<()>
 {
@@ -1022,11 +1021,10 @@ async fn a_device_flow_login_pins_the_proven_key() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A key the client only OFFERED - the query without a signature - proves nothing: anyone may
-/// hold a public key. The client here is given the public half only, as its identity file, so
-/// after the Gateway accepts the query it cannot load a private key to sign with, and moves on
-/// to keyboard-interactive. The OTP login succeeds, and the Authorize that follows must name no
-/// key at all.
+/// A key the client only OFFERED (the query without a signature) proves nothing: anyone may hold
+/// a public key. The client gets the public half only, so after the Gateway accepts the query it
+/// cannot sign and moves on to keyboard-interactive. The OTP login succeeds, and the Authorize
+/// that follows must name no key at all.
 #[tokio::test]
 async fn a_key_that_was_only_offered_is_never_pinned() -> anyhow::Result<()> {
     build_client_image().await?;
@@ -1151,10 +1149,10 @@ async fn a_long_lived_key_offered_as_a_standing_path_is_refused() -> anyhow::Res
     Ok(())
 }
 
-/// A credential-scope refusal must be a CP DECISION, not a Gateway pre-empt. The client
-/// cannot tell the denials apart - that is intended - but the CP is the sole writer of
-/// the decision log, so a refusal it never sees is a refusal no auditor can see either.
-/// What these assertions pin is that the RPC happened and carried the scope.
+/// A credential-scope refusal must be a CP DECISION, not a Gateway pre-empt: the client cannot
+/// tell the denials apart, but the CP is the sole writer of the decision log, so a refusal it
+/// never sees is invisible to auditors. These assertions pin that the RPC happened and carried
+/// the scope.
 #[tokio::test]
 async fn a_credential_scope_denial_reaches_the_control_plane() -> anyhow::Result<()> {
     build_client_image().await?;
@@ -1234,10 +1232,9 @@ async fn a_credential_scope_denial_reaches_the_control_plane() -> anyhow::Result
     Ok(())
 }
 
-/// The backstop half. Forwarding the scope is what makes the refusal auditable; keeping
-/// the local check is what makes it unforgeable. A CP older than the contract field, or
-/// one that ignores it, must still not be able to hand this Gateway an out-of-scope
-/// allow.
+/// The backstop half. Forwarding the scope makes the refusal auditable; keeping the local check
+/// makes it unforgeable. A CP older than the contract field, or one that ignores it, must still
+/// not be able to hand this Gateway an out-of-scope allow.
 #[tokio::test]
 async fn the_gateway_refuses_an_out_of_scope_login_the_control_plane_allowed() -> anyhow::Result<()>
 {
@@ -1320,10 +1317,9 @@ async fn the_gateway_refuses_an_out_of_scope_login_the_control_plane_allowed() -
     Ok(())
 }
 
-/// An unresolvable target is the CP's decision too: it resolves `node_name` server-side
-/// and audits its own no-match, so a local pre-empt would leave a user probing for node
-/// names with no record anywhere. A MALFORMED username stays local by contrast - it
-/// never names a target, so there is no decision to record.
+/// An unresolvable target is the CP's decision too: it resolves `node_name` server-side and
+/// audits its own no-match, so a local pre-empt would leave a user probing node names with no
+/// record. A MALFORMED username stays local: it names no target, so there is no decision.
 #[tokio::test]
 async fn an_unresolvable_target_reaches_the_control_plane() -> anyhow::Result<()> {
     build_client_image().await?;

@@ -1,9 +1,8 @@
-# Self-contained infra for the full-stack cross-repo E2E. The parent SessionLayer/
-# compose is NOT in any git repo, so CI (which checks out this repo alone, plus CP +
-# Agent) cannot rely on it; this file bundles the only infra the single-instance
-# topologies need. Every image is pinned by digest and pulled from the project's mirror
-# (ghcr.io/sessionlayer/mirror, see .github/mirror-images.txt), so a tag that is moved
-# or deleted upstream cannot change or break what CI runs.
+# Self-contained infra for the full-stack cross-repo E2E. The parent SessionLayer/ compose is in
+# no git repo, so CI (this repo plus CP + Agent) cannot rely on it; this bundles the infra the
+# single-instance topologies need. Images are pinned by digest from the project's mirror
+# (ghcr.io/sessionlayer/mirror, see .github/mirror-images.txt), so an upstream tag change or
+# deletion cannot affect CI.
 #
 # Ports are ENV-overridable and default HIGH so a run can coexist with a developer's
 # already-running parent dev stack on the standard 5432/9000.

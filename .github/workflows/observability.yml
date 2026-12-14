@@ -23,8 +23,7 @@ on:
 permissions:
   contents: read
 
-# The nightly run gets its own group so it never cancels, or is cancelled by, a
-# push run on main.
+# Nightly gets its own group so it never cancels, or is cancelled by, a push run on main.
 concurrency:
   group: observability-${{ github.event_name == 'schedule' && 'nightly-' || '' }}${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -58,9 +57,8 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # A failed nightly run on main opens one tracking issue labelled
-  # nightly-failure, or comments on the one already open, so a red night is seen
-  # the next morning. 1.0 needs seven green nights in a row before rc.1 (EC-7).
+  # A failed nightly on main opens (or comments on) one nightly-failure issue. 1.0 needs seven
+  # green nights in a row before rc.1 (EC-7).
   nightly-failure:
     needs: [collector-and-rules]
     if: failure() && github.event_name == 'schedule'

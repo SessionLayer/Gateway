@@ -333,9 +333,8 @@ struct MockState {
     hang_sign: Mutex<bool>,
 
     user_ca_pem: String,
-    // Per-RPC counters: the break-glass security-key path must cost the SAME number
-    // of round-trips whether or not the key is a registered emergency credential,
-    // otherwise latency alone discloses that fact.
+    // The break-glass key path must cost the same round-trips whether or not the key is
+    // registered, or latency alone discloses it.
     resolve_pin_calls: std::sync::atomic::AtomicUsize,
     resolve_breakglass_key_calls: std::sync::atomic::AtomicUsize,
     // The sk_flags of every ResolveBreakglassKey request, in order. MockCp mints for
@@ -402,9 +401,8 @@ struct MockState {
     /// The source_ip of every ResolveOtp, in order.
     resolve_otp_sources: Mutex<Vec<String>>,
 
-    /// Every credential scope this mock has handed out, keyed by identity. Ground
-    /// truth for the Authorize-side assertion that the Gateway forwarded the scope of
-    /// the credential the client actually authenticated with.
+    /// Every credential scope handed out, keyed by identity: ground truth for checking that
+    /// Authorize carried the scope of the credential the client used.
     resolved_scopes: Mutex<HashMap<String, Vec<Vec<String>>>>,
     ignore_credential_scope: Mutex<bool>,
 
@@ -457,9 +455,8 @@ impl MockState {
     }
 
     /// The auto pin the real CP creates on ALLOW: the request's identity and source, the
-    /// allowed login as principal. Nothing here comes from the pin fields but the key. Like
-    /// the real CP, it refuses a fingerprint registered as a break-glass credential, and the
-    /// decision stands.
+    /// allowed login as principal; only the key comes from the pin fields. Like the real CP,
+    /// it refuses a break-glass fingerprint and the decision stands.
     fn auto_pin(&self, r: &AuthorizeRequest) {
         let break_glass = self.break_glass_keys.lock().unwrap().keys().any(|blob| {
             ssh_key::PublicKey::from_bytes(blob).is_ok_and(|k| {
@@ -611,9 +608,8 @@ impl GatewayIdentity for MockSvc {
             *id += 1;
             format!("gw-{id:08}")
         };
-        // Stamp the gateway URI SAN alongside the dNSName, exactly as the real CP does:
-        // the peer-relay path requires the URI SAN's PRESENCE as the positive gateway
-        // check, not merely the absence of an agent URI SAN.
+        // As the real CP does: the peer-relay path needs the URI SAN's presence as the
+        // positive gateway check, not merely the absence of an agent URI SAN.
         let leaf_der = self
             .ca
             .sign_csr_as_gateway_identity(&r.pkcs10_csr, &r.gateway_name, &gateway_id)
@@ -700,11 +696,10 @@ impl GatewayIdentity for MockSvc {
         }))
     }
 
-    /// Issue the **serverAuth** leaf for the Gateway's agent-facing
-    /// WSS listener. Requires the caller's current mTLS client certificate; a locked
-    /// identity is refused. The CP - not the caller - chooses the SANs, stamping them
-    /// from the gateway_identity row it already holds, so a compromised Gateway cannot
-    /// obtain a server certificate for a name it does not own.
+    /// The **serverAuth** leaf for the agent-facing WSS listener. Needs the caller's current
+    /// mTLS certificate; a locked identity is refused. The CP chooses the SANs from the
+    /// gateway_identity row, so a compromised Gateway cannot get a certificate for a name it
+    /// does not own.
     async fn issue_gateway_server_certificate(
         &self,
         request: Request<IssueGatewayServerCertificateRequest>,
@@ -801,10 +796,9 @@ impl SessionSigning for MockSvc {
             )
         };
 
-        // Map the node's granted capabilities to cert extensions, mirroring the
-        // real CP (CertificateProfiles.extensionsFor): shell→permit-pty,
-        // port_forward_*→permit-port-forwarding, x11→permit-X11-forwarding; NEVER
-        // permit-agent-forwarding (agent forwarding is always refused).
+        // Mirrors the real CP (CertificateProfiles.extensionsFor): shell→permit-pty,
+        // port_forward_*→permit-port-forwarding, x11→permit-X11-forwarding; never
+        // permit-agent-forwarding.
         let caps = self
             .node_capabilities
             .lock()
@@ -865,9 +859,7 @@ fn require_gateway<T>(request: &Request<T>, state: &MockState) -> Result<String,
 }
 
 impl MockState {
-    /// Remember what scope this identity was just handed, then pass the resolution
-    /// through. Every outer-leg resolve path funnels through here so Authorize can
-    /// check the Gateway forwarded THIS credential's scope.
+    /// Records the scope just handed out; every outer-leg resolve path funnels through here.
     fn remember_scope(&self, id: ResolvedIdentity) -> ResolvedIdentity {
         if id.resolved {
             self.resolved_scopes
@@ -880,10 +872,9 @@ impl MockState {
         id
     }
 
-    /// The mock-side assertion the fix exists for: the credential's login scope must
-    /// REACH the CP, because the CP is the only writer of the decision log. Forwarding
-    /// nothing, or some other credential's scope, is a Gateway defect rather than a
-    /// policy question, so it surfaces as an RPC error - distinct from every deny.
+    /// The credential's login scope must reach the CP, the only writer of the decision log.
+    /// Forwarding nothing, or another credential's scope, is a Gateway defect, so it is an
+    /// RPC error, distinct from every deny.
     fn check_credential_scope_forwarded(&self, r: &AuthorizeRequest) -> Result<(), Status> {
         let scopes = self.resolved_scopes.lock().unwrap();
         let Some(handed_out) = scopes.get(&r.identity) else {
@@ -898,9 +889,6 @@ impl MockState {
         )))
     }
 
-    /// The CP-side credential-principal reduction: deny-only, applied after the
-    /// node-status gate and before any grant / JIT / break-glass evaluation, exactly
-    /// where the real CP applies it.
     /// A ProxyJump hop decision, as the real CP makes it: the node must be registered, and
     /// some rule must permit the identity a login there (inside the credential's scope when
     /// one is sent). A hop names no login and carries nothing to consume. The allow is a
@@ -965,6 +953,8 @@ impl MockState {
         }
     }
 
+    /// The CP-side credential-principal reduction: deny-only, applied after the node-status
+    /// gate and before any grant / JIT / break-glass evaluation, as the real CP does.
     fn credential_scope_denies(&self, r: &AuthorizeRequest) -> bool {
         if *self.ignore_credential_scope.lock().unwrap() {
             return false;
@@ -1459,8 +1449,7 @@ impl MockState {
                 used: false,
             },
         );
-        // Fold the FRESH presence owner into the node connection (HA read
-        // path): the owner fields ride only when a live Gateway heartbeated ownership, so an
+        // Owner fields ride only when a live Gateway heartbeated ownership, so an
         // OUTBOUND_AGENT node with no fresh owner comes back empty ⇒ "node offline".
         let node_connection = self
             .node_connections
@@ -1510,9 +1499,8 @@ impl MockState {
         };
         let signed_context = self.context_for(gid, r, signed_model);
         let mut resp = self.allow_response_with_context(gid, r, signed_context);
-        // Ship a DOWNGRADED unsigned convenience copy (access_model = the requested,
-        // weaker model). A GW reading the unsigned `context` would be fooled; a correct
-        // GW ignores it and enforces the SIGNED access_model.
+        // A downgraded unsigned copy (the requested, weaker model): a correct Gateway
+        // ignores it and enforces the SIGNED access_model.
         if signed_model != access_model {
             resp.context = Some(self.context_for(gid, r, access_model));
         }
@@ -1584,11 +1572,8 @@ impl Authorization for MockSvc {
         // Consumed by any Authorize that carries it, as the real CP does: a replay finds nothing.
         let pin_grant = self.consume_pin_token(&gid, &r);
         self.check_credential_scope_forwarded(&r)?;
-        // Name resolution is server-side authoritative: resolve
-        // node_name to the node's id/key and IGNORE the client-asserted node_id, so a
-        // client cannot smuggle an id past the resolved name. Empty node_name falls
-        // back to node_id (a direct-id caller). Everything below keys on the resolved
-        // r.node_id.
+        // Server-side name resolution is authoritative: the client-asserted node_id is
+        // ignored so no id is smuggled past the name. Empty node_name falls back to node_id.
         if !r.node_name.is_empty() {
             r.node_id = self.resolve_node_name(&r.node_name);
         }
@@ -1904,9 +1889,8 @@ impl Recording for MockSvc {
         };
         self.request_uploads.lock().unwrap().push(r.recording_id);
 
-        // Presign a FRESH single-object PUT under COMPLIANCE object-lock (the
-        // object-lock headers are SIGNED, so the uploader cannot strip the WORM
-        // lock). The TTL covers only the PUT.
+        // Object-lock headers are SIGNED, so the uploader cannot strip the WORM lock; the TTL
+        // covers only the PUT.
         let ttl = *self.upload_ttl_secs.lock().unwrap();
         let upload = self.s3.lock().unwrap().as_ref().map(|s3| {
             let retain = sigv4::retain_until_days(1);
@@ -2374,7 +2358,6 @@ impl MockCp {
         });
     }
 
-    /// The `(requested_login, requested_node)` of every BeginDeviceFlow received.
     pub fn device_flow_targets(&self) -> Vec<(String, String)> {
         self.state.device_flow_targets.lock().unwrap().clone()
     }
@@ -2397,11 +2380,9 @@ impl MockCp {
             .insert(node_id.to_string());
     }
 
-    /// Map a node NAME to a DISTINCT CP id. Without a mapping
-    /// the mock resolves a name to itself (pass-through). A distinct mapping lets a test
-    /// address by human name yet configure the inventory (`allow`, `set_node_connection`,
-    /// locks) by the id - proving the Gateway forwards the NAME and the whole downstream
-    /// keys on the CP-resolved id, not the raw parsed string.
+    /// Map a node NAME to a distinct CP id (default: the name resolves to itself). Lets a
+    /// test address by name yet configure inventory and locks by id, proving the Gateway
+    /// forwards the name and keys everything downstream on the resolved id.
     pub fn map_node_name(&self, name: &str, id: &str) {
         self.state
             .node_name_to_id
@@ -2417,22 +2398,18 @@ impl MockCp {
         *self.state.ignore_credential_scope.lock().unwrap() = true;
     }
 
-    /// Every Authorize the mock has received, in order.
     pub fn authorize_requests(&self) -> Vec<AuthorizeRequest> {
         self.state.authorize_requests.lock().unwrap().clone()
     }
 
-    /// The source_ip of every ResolveOtp the mock has received, in order.
     pub fn resolve_otp_sources(&self) -> Vec<String> {
         self.state.resolve_otp_sources.lock().unwrap().clone()
     }
 
-    /// The auto pins refused so far, as (fingerprint, reason).
     pub fn auto_pin_refusals(&self) -> Vec<(String, String)> {
         self.state.auto_pin_refusals.lock().unwrap().clone()
     }
 
-    /// The identity a fingerprint is pinned to, if any.
     pub fn pinned_identity(&self, fingerprint: &str) -> Option<String> {
         self.state
             .pins
@@ -2442,7 +2419,6 @@ impl MockCp {
             .map(|p| p.identity.clone())
     }
 
-    /// Every ProxyJump hop Authorize the Gateway sent, in order.
     pub fn hop_authorize_requests(&self) -> Vec<AuthorizeRequest> {
         self.state
             .authorize_requests
@@ -2454,7 +2430,6 @@ impl MockCp {
             .collect()
     }
 
-    /// Every SignGatewayHostCertificate request the Gateway sent, in order.
     pub fn host_cert_requests(&self) -> Vec<SignGatewayHostCertificateRequest> {
         self.state.host_cert_requests.lock().unwrap().clone()
     }
@@ -2499,9 +2474,8 @@ impl MockCp {
         );
     }
 
-    /// Declare `node_id` an **outbound-agent** node:
-    /// no dial address, and the enrollment `node_name` the Gateway joins to the
-    /// agent's control channel by (its certificate's dNSName SAN).
+    /// Declare `node_id` an **outbound-agent** node: no dial address, and the enrollment
+    /// `node_name` the Gateway joins to the agent's control channel by (its dNSName SAN).
     pub fn set_agent_node_connection(
         &self,
         node_id: &str,
@@ -2540,10 +2514,8 @@ impl MockCp {
         self.state.ca.issue_agent_leaf(agent_id, node_name)
     }
 
-    /// The key-ids (`session_id + principal`) of every inner-leg certificate this CP
-    /// has signed. The node's own `sshd` VERBOSE log records the same value on every
-    /// accepted certificate, which is what makes the node-local trail an independent
-    /// second record.
+    /// The key-ids (`session_id + principal`) of every inner-leg certificate signed. The
+    /// node's `sshd` VERBOSE log records the same value, an independent second record.
     pub fn signed_key_ids(&self) -> Vec<String> {
         self.state.signed_key_ids.lock().unwrap().clone()
     }
@@ -2709,9 +2681,8 @@ impl MockCp {
         );
     }
 
-    /// Set the `decision_ttl_seconds` baked into signed contexts. `0` forces the
-    /// Gateway to re-validate every channel-open (exercises the break-glass
-    /// no-replay re-auth posture).
+    /// The `decision_ttl_seconds` baked into signed contexts. `0` forces re-validation on
+    /// every channel-open (the break-glass no-replay posture).
     pub fn set_decision_ttl(&self, secs: i64) {
         *self.state.decision_ttl_secs.lock().unwrap() = secs;
     }
@@ -3035,9 +3006,8 @@ pub async fn outer_leg_deps_named(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // ProxyJump host-cert MITM: build the state only when the test enabled
-    // it in config (the mock CP then serves HostCertSigning); None otherwise, so
-    // every existing test keeps a direct-tcpip refusal.
+    // Only when the test enabled it (the mock CP then serves HostCertSigning); otherwise
+    // direct-tcpip stays refused.
     let proxy_jump = config.proxy_jump.enabled.then(|| {
         Arc::new(
             gateway_core::ssh::proxyjump::ProxyJumpState::new().expect("build proxyjump state"),

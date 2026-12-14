@@ -303,10 +303,9 @@ async fn renew_ahead_loop_does_not_spin_when_the_renew_trigger_is_already_past()
     .await
     .expect("the loop must renew once promptly (immediate trigger, renew_ahead_fraction=0.0)");
 
-    // The property under test is that it STAYS at one renewal, not just that it
-    // reaches one -- so watch for a real further change rather than trusting a
-    // fixed window to be long enough to reveal a spin without also risking a
-    // flake on a slow box. Timing out here (no further change) is the passing case.
+    // The property is that it STAYS at one renewal, so watch for a real further change rather than
+    // trust a fixed window to reveal a spin without flaking on a slow box. Timing out here (no
+    // further change) is the passing case.
     let spun = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match rx.changed().await {
@@ -327,17 +326,15 @@ async fn renew_ahead_loop_does_not_spin_when_the_renew_trigger_is_already_past()
     assert_eq!(cp.recorded_generation(&gateway_id), Some(1));
 }
 
-/// When the CP issues a certificate that is ALREADY EXPIRED at the Gateway's clock (clock
-/// skew beyond the TTL, or a near-zero CP TTL), a `remaining/2` cap on the post-renewal
-/// floor collapses it to zero and the loop renews at RPC rate. The RPC keeps *succeeding*
-/// (the CP validates against its own clock), so nothing self-limits, and each iteration
-/// churns the generation counter, which is the clone-detection primitive.
-///
-/// This drives the real LOOP (not the helper) with `cert_ttl(0)` - `validity_window()` then
-/// returns not_after = now, i.e. "the certificate the CP issued is already expired at us".
-/// The bound must be retry-bounded, NOT terminal: a terminal exit on a fleet-wide CP
-/// misconfig would be fail-deadly, so the loop keeps running at a few generations over the
-/// window instead of hundreds.
+/// A certificate the CP issues ALREADY EXPIRED at the Gateway's clock (skew beyond the TTL, or a
+/// near-zero CP TTL) collapses a `remaining/2` cap on the post-renewal floor to zero, and the loop
+/// renews at RPC rate. The RPC keeps succeeding (the CP validates against its own clock), so
+/// nothing self-limits, and each iteration churns the generation counter, the clone-detection
+/// primitive.
+/// Drives the real LOOP with `cert_ttl(0)`: `validity_window()` returns not_after = now. The bound
+/// must be retry-bounded, NOT terminal (a terminal exit on a fleet-wide CP misconfig would be
+/// fail-deadly), so the loop keeps running at a few generations over the window instead of
+/// hundreds.
 #[tokio::test]
 async fn renew_ahead_loop_does_not_storm_when_the_cp_issues_an_already_expired_cert() {
     let cp = MockCp::builder()
@@ -390,10 +387,10 @@ async fn renew_ahead_loop_does_not_storm_when_the_cp_issues_an_already_expired_c
 
 /// The CP pins a Gateway to its current or previous certificate. A `CpAuthClient` channel kept
 /// across renewals goes on presenting the enrolment certificate, which the CP stops accepting at
-/// the second renewal (about 32 h at the default TTL); from then on every Authorize is an
-/// in-band `gateway_not_authorized` deny. The first RPC after each renewal must present the
-/// certificate that renewal issued, wired the way the daemon wires it: a credential watch feeding
-/// the channel factory.
+/// the second renewal (about 32 h at the default TTL); from then on every Authorize is an in-band
+/// `gateway_not_authorized` deny. The first RPC after each renewal must present the certificate
+/// that renewal issued, wired as the daemon wires it: a credential watch feeding the channel
+/// factory.
 #[tokio::test]
 async fn first_rpc_after_renewal_presents_the_new_certificate() {
     let cp = MockCp::start().await;

@@ -1,13 +1,10 @@
 name: kind-install
 
-# Installs the four charts on a kind cluster the way an operator does, then runs
-# SSH sessions through them and restarts the Gateway and the Agent. Nightly, on
-# dispatch, and on PRs that touch the charts, the images or this harness. The
-# harness is tests/kind/run.sh; see tests/kind/README.md.
+# Installs the four charts on a kind cluster as an operator would, runs SSH sessions through them
+# and restarts the Gateway and the Agent. Harness: tests/kind/run.sh (see tests/kind/README.md).
 #
-# Dispatched with `release`, it builds nothing: it installs that published
-# release, the four charts pulled from oci://ghcr.io/sessionlayer/charts and
-# the four images from ghcr.io/sessionlayer, both without any credential.
+# Dispatched with `release`, it builds nothing: it installs that published release, charts from
+# oci://ghcr.io/sessionlayer/charts and images from ghcr.io/sessionlayer, without credentials.
 on:
   workflow_dispatch:
     inputs:
@@ -55,9 +52,8 @@ env:
   KIND_NODE_IMAGE: ghcr.io/sessionlayer/mirror:kindest-node-v1.37.0-a1ed56cfb0e7@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 
 jobs:
-  # Each image is built from its own repo's deploy/Dockerfile, in parallel, and
-  # handed to the install job as a tarball. Nothing is pushed anywhere. A
-  # release run builds nothing.
+  # Each image is built from its repo's deploy/Dockerfile and handed to the install job as a
+  # tarball; nothing is pushed.
   image:
     if: ${{ !github.event.inputs.release }}
     runs-on: ubuntu-latest
@@ -85,12 +81,10 @@ jobs:
           repository: ${{ matrix.repository }}
           ref: ${{ matrix.ref }}
 
-      # The ControlPlane build runs mvnw, which makes one download attempt for the
-      # Maven distribution. Restore it from the cache, keyed on the wrapper
-      # properties, or fetch it here with retries, and seed the build with it: as
-      # MAVEN_WRAPPER_DISTS for a CP ref whose scripts/release-build.sh builds the
-      # jar, or through the maven-wrapper-dists build context of a CP
-      # deploy/Dockerfile that still runs Maven. A ref that has neither ignores it.
+      # mvnw tries the Maven distribution download once: restore it from cache or fetch with
+      # retries, and seed the build with it (MAVEN_WRAPPER_DISTS for a ref with
+      # scripts/release-build.sh, else the maven-wrapper-dists build context). A ref with
+      # neither ignores it.
       - name: Cache the Maven distribution
         if: matrix.component == 'controlplane'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -115,13 +109,10 @@ jobs:
           done
           echo "dists=$HOME/.m2/wrapper/dists" >> "$GITHUB_OUTPUT"
 
-      # The Control Plane's release build resolves its plugins and dependencies
-      # into this cached repository (MAVEN_REPOSITORY) instead of an empty one, so
-      # a run fetches from Maven Central only what changed since the last one.
-      # Central answers bursts with 429. A CP ref whose release-build.sh predates
-      # MAVEN_REPOSITORY ignores it. A CP ref that has
-      # .github/ci-maven-settings.xml also resolves through Google's mirror of
-      # Maven Central (MAVEN_SETTINGS, in the build step below).
+      # The CP release build resolves into this cached repository (MAVEN_REPOSITORY), so only
+      # what changed hits Maven Central (which 429s bursts). A ref predating MAVEN_REPOSITORY
+      # ignores it; one with .github/ci-maven-settings.xml also uses Google's mirror
+      # (MAVEN_SETTINGS, in the build step).
       - name: Cache the Control Plane's Maven repository
         if: matrix.component == 'controlplane'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -130,13 +121,10 @@ jobs:
           key: release-build-m2-${{ runner.os }}-${{ hashFiles('pom.xml') }}
           restore-keys: release-build-m2-${{ runner.os }}-
 
-      # A component whose Dockerfile copies from dist/ compiles nothing in the
-      # image build: it copies what the repository's scripts/release-build.sh
-      # builds in its pinned build image, as the release image does. Every such
-      # script takes the same arguments. A ref whose Dockerfile still builds its
-      # own artifact is built as it is. The Control Plane's build is seeded with
-      # the Maven distribution fetched above, so it does not depend on Maven
-      # Central serving it again (the other components' scripts ignore it).
+      # A Dockerfile that copies from dist/ compiles nothing: it takes what the repo's
+      # scripts/release-build.sh builds, as the release image does (same arguments everywhere).
+      # A ref whose Dockerfile builds its own artifact is built as is. The CP build is seeded
+      # with the Maven distribution fetched above; the other scripts ignore it.
       - name: Build what the ${{ matrix.component }} image copies
         env:
           MAVEN_WRAPPER_DISTS: ${{ steps.maven-wrapper.outputs.dists }}
@@ -179,8 +167,7 @@ jobs:
 
   install:
     needs: image
-    # The image job is skipped on a release run; a failed or cancelled build
-    # still stops this job.
+    # The image job is skipped on a release run; a failed or cancelled build still stops this one.
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -190,9 +177,8 @@ jobs:
         with:
           path: Gateway
 
-      # harness_ref swaps in another ref's tests/kind, for a published release
-      # whose charts predate this ref's harness values. Everything else (the
-      # fixtures, this workflow) stays this run's own.
+      # harness_ref swaps in another ref's tests/kind for a release whose charts predate this
+      # ref's harness values; fixtures and this workflow stay this run's.
       - name: Checkout the harness at ${{ github.event.inputs.harness_ref }}
         if: ${{ github.event.inputs.harness_ref }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -279,14 +265,10 @@ jobs:
           set -euo pipefail
           for tar in "$RUNNER_TEMP"/images/*.tar; do docker load -i "$tar"; done
 
-      # A release run gets what an operator holding no credential gets:
-      # DOCKER_CONFIG is an empty directory, HELM_REGISTRY_CONFIG an empty file,
-      # and the registry token comes from ghcr.io's anonymous endpoint. Each
-      # image tag is resolved to a digest once, here. The image is pulled by
-      # the digest of the linux/amd64 manifest that this index names, and tagged
-      # locally, so run.sh loads exactly those bytes into kind, as it loads a
-      # built image. (kind cannot load a multi-platform index of which only one
-      # platform was pulled.)
+      # Anonymous, as an operator with no credential: empty DOCKER_CONFIG and HELM_REGISTRY_CONFIG,
+      # token from ghcr.io's anonymous endpoint. Each tag is resolved to a digest once, here; the
+      # image is pulled by the linux/amd64 manifest digest and tagged locally, so run.sh loads
+      # exactly those bytes (kind cannot load a multi-platform index with one platform pulled).
       - name: Pull the release images anonymously, pinned by digest
         if: ${{ github.event.inputs.release }}
         env:
@@ -334,8 +316,7 @@ jobs:
             echo "| \`$image:$RELEASE\` | \`$digest\` | \`$platform\` | \`$id\` |" >> "$GITHUB_STEP_SUMMARY"
           done
 
-      # A chart's version is the release without its v and its appVersion the
-      # image tag, so the chart's default image is the one pulled above.
+      # Chart version is the release without its v; appVersion is the image tag.
       - name: Pull the release charts anonymously and check their versions
         if: ${{ github.event.inputs.release }}
         env:
@@ -403,9 +384,8 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # A failed nightly run on main opens one tracking issue labelled
-  # nightly-failure, or comments on the one already open, so a red night is seen
-  # the next morning. 1.0 needs seven green nights in a row before rc.1 (EC-7).
+  # A failed nightly on main opens (or comments on) one nightly-failure issue. 1.0 needs seven
+  # green nights in a row before rc.1 (EC-7).
   nightly-failure:
     needs: [image, install]
     if: failure() && github.event_name == 'schedule'

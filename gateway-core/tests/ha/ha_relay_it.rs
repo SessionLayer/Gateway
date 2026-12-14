@@ -124,8 +124,8 @@ async fn start_ingress(cp: &MockCp, coordination: Arc<dyn CoordinationBackend>) 
 }
 
 /// The owner (gw-B): the peer-client signal handler with a stub echo node. `owns_in_cache`
-/// simulates whether gw-B's heartbeat loop currently believes it owns NODE: `true` ⇒ it
-/// serves; `false` (superseded owner) ⇒ it refuses and the ingress fails closed.
+/// simulates whether gw-B's heartbeat loop believes it owns NODE: `true` serves; `false`
+/// (superseded owner) refuses and the ingress fails closed.
 async fn start_owner(
     cp: &MockCp,
     coordination: Arc<dyn CoordinationBackend>,

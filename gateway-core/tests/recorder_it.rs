@@ -95,9 +95,8 @@ fn gen_key(alg: Algorithm) -> KeyMat {
     }
 }
 
-/// A customer P-256 keypair: the DER SPKI public key configured on the CP, and the
-/// secret kept in the test to prove decryptability (the platform holds the public
-/// half and never the secret).
+/// A customer P-256 keypair: the DER SPKI public key configured on the CP, and the secret kept in
+/// the test to prove decryptability (the platform never holds it).
 fn customer_keypair() -> (Vec<u8>, p256::SecretKey) {
     let secret = p256::SecretKey::generate();
     let der = secret.public_key().to_public_key_der().unwrap();
@@ -854,9 +853,9 @@ async fn uploaded(
     );
 }
 
-/// A spool write that fails mid-session no longer costs the whole recording: the writer
-/// restores the spool to the last confirmed frame and seals a TRUNCATED final frame, so
-/// the upload authenticates against FinalizeRecording and covers a prefix.
+/// A spool write that fails mid-session costs only the tail: the writer restores the spool to the
+/// last confirmed frame and seals a TRUNCATED final frame, so the upload authenticates against
+/// FinalizeRecording and covers a prefix.
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
 async fn a_spool_write_failure_uploads_an_authenticated_truncated_prefix() -> anyhow::Result<()> {

@@ -36,23 +36,21 @@ readable_tag() {
   echo "${owner:+$owner-}${name}${tag:+-$tag}"
 }
 
-# The tag that holds one digest for good: the readable tag and the digest's first
-# twelve hex digits. Not sha256-<hex>: crane writes that form itself, as the OCI
-# referrers tag for an image's attestations, on registries without the referrers API.
+# The tag that holds one digest for good: readable tag plus the digest's first twelve hex
+# digits. Not sha256-<hex>, which crane writes itself as the referrers tag for attestations.
 anchor_tag() {
   local hex=${1#*@sha256:}
   echo "$(readable_tag "$1")-${hex:0:12}"
 }
 
-# The upstream repository, without its tag or digest: what a readable tag stands for.
+# The upstream repository without tag or digest: what a readable tag stands for.
 upstream_repository() {
   local ref=${1%@*} last
   last=${ref##*/}
   echo "${ref%/*}/${last%%:*}"
 }
 
-# Retries a command that talks to a registry: a single failed request must not
-# fail the run.
+# Retries a registry command: one failed request must not fail the run.
 retry() {
   local attempt
   for attempt in 1 2 3 4; do
@@ -80,8 +78,7 @@ check() {
     echo "$tag $(upstream_repository "$line")" >>"$claims"
   done < <(entries)
   [ -s "$claims" ] || { echo "::error::$LIST lists no image"; bad=1; }
-  # Two digests of one image may share a readable tag (the later one keeps it; both
-  # keep their sha256-<hex> tag). Two different images may not.
+  # Two digests of one image may share a readable tag (the later keeps it); two images may not.
   tag=$(sort -u "$claims" | awk '{print $1}' | uniq -d | tr '\n' ' ')
   if [ -n "$tag" ]; then
     echo "::error::$LIST: different images would share the readable tag(s): $tag"
@@ -115,8 +112,7 @@ case "${1:-}" in
       if [ "$(crane digest "$MIRROR@$digest" 2>/dev/null || true)" = "$digest" ]; then
         echo "present: $MIRROR@$digest"
       else
-        # crane copies the manifest as it is, so a multi-platform index keeps its
-        # digest and brings every platform's manifest and layers with it.
+        # crane copies the manifest as is: a multi-platform index keeps its digest and brings every platform.
         retry crane copy "$src" "$MIRROR:$anchor" || die "could not copy $src"
       fi
       retry crane tag "$MIRROR@$digest" "$anchor" || die "could not tag $MIRROR:$anchor"

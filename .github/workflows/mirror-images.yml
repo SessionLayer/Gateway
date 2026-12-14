@@ -1,11 +1,9 @@
 name: mirror-images
 
-# The image mirror (W-125): every image a SessionLayer repository pins by digest,
-# copied into the one repository ghcr.io/sessionlayer/mirror at the same digest
-# (one package for the owner to make public), so an upstream
-# deletion (as MinIO's was) or a Docker Hub rate limit cannot break CI. The list is
-# .github/mirror-images.txt. A pull request that changes it checks that every entry
-# is pinned and still resolves upstream; main copies whatever the mirror lacks.
+# The image mirror (W-125): every image a SessionLayer repo pins by digest, copied at the same
+# digest into one repository, ghcr.io/sessionlayer/mirror (one package to make public), so an
+# upstream deletion (as MinIO's was) or rate limit cannot break CI. List: .github/mirror-images.txt.
+# A PR changing it checks each entry is pinned and still resolves; main copies what the mirror lacks.
 on:
   workflow_dispatch:
   push:
@@ -35,7 +33,6 @@ env:
   CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
 
 jobs:
-  # Every entry pinned and well formed, and every upstream digest still there.
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 15

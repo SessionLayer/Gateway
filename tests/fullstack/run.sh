@@ -18,16 +18,10 @@ FS_CP_B_MTLS_PORT="${FS_CP_B_MTLS_PORT:-29443}"
 FS_CP_B_REST_PORT="${FS_CP_B_REST_PORT:-28080}"
 FS_CP_LB_PORT="${FS_CP_LB_PORT:-19444}"
 FS_GW_SSH_PORT="${FS_GW_SSH_PORT:-12201}"
-# PID-suffixed by default: a FIXED shared workdir (the same class of hazard as the
-# /etc/hosts mapping below) means one run's preflight (rm -rf "$WORKDIR") silently
-# deletes a peer's still-in-flight logs, and the loser never errors - it just carries on
-# with no evidence. An explicit SL_FS_WORKDIR override opts back into a fixed
-# path deliberately (e.g. a CI job that only ever runs one at a time and wants a
-# predictable artifact-upload path); nothing here relies on a PRIOR run's WORKDIR
-# surviving - preflight wipes it unconditionally regardless of whether the path is fixed
-# or unique, and KEEP_UP's "surviving state" is the docker volumes/Gateway identity in the
-# CP's database, not this directory. preflight() logs the resolved path so it never has
-# to be guessed at.
+# PID-suffixed: preflight wipes WORKDIR, so a shared fixed path would let one run delete a
+# peer's in-flight logs without any error. SL_FS_WORKDIR opts back into a fixed path (a CI
+# job that runs one at a time). KEEP_UP's surviving state is the docker volumes and the
+# Gateway identity in the CP's database, never this directory.
 WORKDIR="${SL_FS_WORKDIR:-/tmp/sl-fullstack-$$}"
 WAIT_SECS="${WAIT_SECS:-300}"
 GW_NAME="${GW_NAME:-gw-fullstack}"
@@ -39,7 +33,6 @@ if [[ -z "$FS_NODE_NETMODE" ]]; then
   [[ "$TOPOLOGY" == all ]] && FS_NODE_NETMODE=bridge || FS_NODE_NETMODE=loopback
 fi
 DENY_LOGIN="${DENY_LOGIN:-dba}"
-# ── TOPOLOGY=agent ───────────────────────────────────────────────────────────
 # The Gateway's agent-facing transport, which the Agent dials OUT to. Bound on all
 # interfaces (not loopback) so the dial-out reaches the Gateway whichever network
 # the node container is on; the Agent verifies the leaf by the Gateway's NAME,
@@ -77,31 +70,27 @@ KEEP_UP="${KEEP_UP:-}"
 DRAIN_SESSION_ENDED=""
 DRAIN_PROCESS_EXITED=""
 KEYVAULT_HOSTNAME="${KEYVAULT_HOSTNAME:-sl.vault.azure.net}"
-# /etc/hosts is host-level state shared by every run on the box, so "did I
-# add it" (a single process-local boolean) is not enough to decide "may I remove it" -
-# run A adding it and run B correctly declining to re-add it does not mean B is done with
-# it when A finishes first. Reference-counted instead: each run registers a marker file
-# named after its own PID under KEYVAULT_HOSTS_REFS_DIR while it depends on the mapping,
-# and the mapping is removed only when that directory is empty. KEYVAULT_HOSTS_LOCK makes
-# "check/add/register" and "deregister/check/remove" atomic across concurrent processes.
+# /etc/hosts is shared by every run on the box, so a process-local "did I add it" cannot
+# decide who may remove the mapping. It is reference-counted: each run registers a marker
+# named after its PID under KEYVAULT_HOSTS_REFS_DIR, and the mapping goes only when that
+# directory is empty. KEYVAULT_HOSTS_LOCK makes check/add/register and
+# deregister/check/remove atomic across processes.
 KEYVAULT_HOSTS_LOCK="/tmp/sl-fullstack-keyvault-hosts.lock"
 KEYVAULT_HOSTS_REFS_DIR="/tmp/sl-fullstack-keyvault-hosts.refs"
 KEYVAULT_FAULT_MODE_ARMED=""
 KMS_IMAGE="${KMS_IMAGE:-ghcr.io/sessionlayer/mirror:nsmithuk-local-kms-3-360d7377b6f3@sha256:360d7377b6f3687c89a622236791e4fa3f7316366267b437829edbdfa8a5fc60}"
 KMS_CONTAINER="sl-fs-kms"
-# FIXED ports, unlike the Key Vault double's OS-assigned one. The Control Plane's
-# endpoint-override is bound at CP boot, and assert_kms_fail_closed stops and restarts
-# KMS - which is exactly when docker hands a `0` host port a different number.
-# FS_KMS_PORT is the endpoint the Control Plane is given: the request log
-# (kms/request_log_proxy.py) in front of local-kms, which listens on FS_KMS_BACKEND_PORT.
+# FIXED ports: the CP's endpoint-override is bound at boot, and assert_kms_fail_closed
+# restarts KMS, when docker would hand a `0` host port a new number. FS_KMS_PORT is the
+# endpoint the CP is given: the request log (kms/request_log_proxy.py) in front of
+# local-kms, which listens on FS_KMS_BACKEND_PORT.
 FS_KMS_PORT="${FS_KMS_PORT:-14566}"
 FS_KMS_BACKEND_PORT="${FS_KMS_BACKEND_PORT:-14567}"
 KMS_REGION="${KMS_REGION:-us-east-1}"
 KMS_ACCOUNT_ID="${KMS_ACCOUNT_ID:-000000000000}"
-# A Vault dev server backs the user-facing CA for the user-certificate leg: the image the
-# Control Plane's own Vault ITs pin (Vault 2.2.2). FIXED port, like KMS: the Control Plane's
-# sessionlayer.ca.vault.address is bound at boot. Dev mode serves plain HTTP on loopback,
-# which the Control Plane accepts only with allow-insecure-endpoint=true (dev/test only).
+# A Vault dev server backs the user-facing CA for the user-certificate leg (the image the CP's
+# own Vault ITs pin). FIXED port like KMS: sessionlayer.ca.vault.address is bound at boot.
+# Dev mode serves plain HTTP, which the CP accepts only with allow-insecure-endpoint=true.
 VAULT_IMAGE="${VAULT_IMAGE:-ghcr.io/sessionlayer/mirror:hashicorp-vault-2.2.2-dfa48c2fa2b0@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6}"
 VAULT_CONTAINER="sl-fs-vault"
 FS_VAULT_PORT="${FS_VAULT_PORT:-18200}"
@@ -121,10 +110,8 @@ KMS_BASELINE_GETPUBKEY=0
 KMS_PUBKEYS_BEFORE_ADOPTION=0
 KMS_REQUEST_LOG=""
 KMS_PROXY_PID=""
-# preflight does `rm -rf "$WORKDIR"`, so a run pointed at a fixed WORKDIR via
-# SL_FS_WORKDIR can delete a prior run's logs before anyone reads them. The
-# timestamp+PID suffix makes the evidence path unique per run regardless of how
-# SL_FS_EVIDENCE_DIR is overridden, so two runs can never collide.
+# Outside WORKDIR, which preflight wipes. The timestamp+PID suffix keeps the path unique
+# per run however SL_FS_EVIDENCE_DIR is overridden.
 EVIDENCE_DIR="${SL_FS_EVIDENCE_DIR:-/tmp/sl-fullstack-evidence}/$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
 # The Control Plane's default WORM bucket and credentials (sessionlayer.recording.worm.*),
@@ -194,12 +181,9 @@ die()  { printf '\033[31m[fs-e2e] FAIL:\033[0m %s\n' "$*" >&2; exit 1; }
 
 PATH_ORIGINAL="$PATH"
 
-# A failed run is exactly the outcome whose logs matter most, and exactly the one most
-# likely to be produced on a shared box where a second run's preflight (rm -rf
-# "$WORKDIR") can delete this run's WORKDIR before anyone reads it - a run that dies
-# here left no way to recover what it had already proven. Copy the durable evidence out
-# unconditionally, before anything else in cleanup, so it survives regardless of rc,
-# KEEP_UP, or a concurrent run.
+# A failed run's logs matter most, and a second run's preflight can wipe this WORKDIR
+# before anyone reads them. Copy the evidence out first in cleanup, whatever rc, KEEP_UP
+# or concurrent runs.
 preserve_evidence() {
   local rc="$1"
   mkdir -p "$EVIDENCE_DIR" 2>/dev/null || return 0
@@ -212,9 +196,8 @@ preserve_evidence() {
   if [[ -n "${SYSTEMD_INSTALLED:-}" ]]; then
     systemd_journal > "$EVIDENCE_DIR/gateway-systemd.log"
   fi
-  # local-kms's own output lives inside the container, so it has to be pulled out before
-  # teardown removes it. The explicit PATH is not decoration: a die() inside a rest-only
-  # operator step leaves the docker stub on PATH, and this runs before cleanup restores it.
+  # local-kms's output lives in the container, so pull it before teardown. The explicit
+  # PATH is needed: a die() inside a rest-only operator step leaves the docker stub on PATH.
   PATH="$PATH_ORIGINAL" docker logs "$KMS_CONTAINER" > "$EVIDENCE_DIR/local-kms.log" 2>&1 || true
   PATH="$PATH_ORIGINAL" docker logs "$VAULT_CONTAINER" > "$EVIDENCE_DIR/vault.log" 2>&1 || true
   echo "$rc" > "$EVIDENCE_DIR/exit-code.txt"
@@ -225,16 +208,13 @@ PIDS=()
 cleanup() {
   local rc=$?
   preserve_evidence "$rc"
-  # Unconditional, even under KEEP_UP: a die() partway through
-  # assert_keyvault_wrong_key_rejected must not leave the double signing with the wrong
-  # key for whoever inspects or reuses it next. Best-effort - the double may already be
-  # gone (e.g. assert_keyvault_fail_closed stopped it first in the same run).
+  # Even under KEEP_UP: a die() in assert_keyvault_wrong_key_rejected must not leave the
+  # double signing with the wrong key. Best-effort: the double may already be stopped.
   if [[ -n "$KEYVAULT_FAULT_MODE_ARMED" && -n "${KEYVAULT_URL:-}" ]]; then
     curl -sk "$KEYVAULT_URL/_test/fault-mode?mode=none" >/dev/null 2>&1 || true
   fi
   PATH="$PATH_ORIGINAL"   # teardown needs docker; the operator-flow shims must never block it
-  # Also unconditional: a lock the groups leg left behind would refuse sessions to whoever
-  # inspects or reuses this stack next.
+  # Also even under KEEP_UP: a leftover lock would refuse later sessions.
   local lock_id
   for lock_id in "${GROUPS_LOCK_IDS[@]:-}"; do
     [[ -n "$lock_id" ]] && api DELETE "/v1/locks/$lock_id" >/dev/null 2>&1 || true
@@ -255,14 +235,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ── the no-database guard ────────────────────────────────────────────────────
-# The claim under test is that an operator can complete a first install holding an API
-# credential and nothing else, so every operator step runs with the database made
-# unreachable. Shadowing the host `psql` binary is not enough on its own: this harness
-# reaches Postgres as `docker compose exec postgres psql`, which resolves `psql` INSIDE
-# the container and sails straight past a host-PATH stub. So the phases that are pure
-# REST shadow `docker` as well, and `db_fixture` - a shell function, which bypasses PATH
-# entirely - refuses to run at all while any operator phase is open.
+# An operator must be able to complete a first install with an API credential alone, so
+# operator steps run with the database unreachable. Shadowing host `psql` is not enough:
+# the harness runs `docker compose exec postgres psql`, which resolves `psql` inside the
+# container. So pure-REST phases shadow `docker` too, and `db_fixture` (a function, which
+# bypasses PATH) refuses to run while any operator phase is open.
 SHIM_NO_DB=""
 SHIM_NO_DOCKER=""
 OPERATOR_PHASE=""
@@ -320,9 +297,8 @@ api_ok() {
   printf %s "$out" | sed '$d'
 }
 
-# Cold-start provisioning (the CA rows, the operator-settings singleton) can still be
-# running when /v1/healthz goes green, so the readiness gate is the API serving what the
-# install actually needs rather than a row count.
+# Cold-start provisioning (CA rows, operator-settings singleton) can still be running when
+# /v1/healthz goes green, so gate on the API serving what the install needs.
 api_ok_eventually() {
   local deadline=$((SECONDS + 180)) out code
   while :; do
@@ -334,10 +310,9 @@ api_ok_eventually() {
   done
 }
 
-# Request bodies are built by python3, never by splicing shell values into a JSON string:
-# a fingerprint, an OpenSSH key line and a base64 SPKI all carry characters that would
-# break a hand-built body. A `%` prefix marks a value that is raw JSON - a number, a
-# list, a boolean - rather than a string.
+# Bodies are built by python3, not by splicing shell values into JSON: key lines and
+# base64 carry characters that would break it. A `%` prefix marks raw JSON (number, list,
+# boolean) rather than a string.
 json() {
   python3 - "$@" <<'PY'
 import json, sys
@@ -349,9 +324,8 @@ PY
 
 json_list() { python3 -c 'import json,sys;print(json.dumps(sys.argv[1:]))' "$@"; }
 
-# A session id comes from the Gateway and is a random v4 UUID, so the id-keyset cursor
-# the sessions API pages by is stable but NOT chronological - "the last item" is an
-# arbitrary session. Order by when the session started instead.
+# Session ids are random v4 UUIDs, so the id-keyset paging is not chronological: order by
+# start time to find the latest.
 latest_session_id() {
   api_ok GET "/v1/sessions?identity=$CLIENT_IDENTITY" | python3 -c '
 import json, sys
@@ -430,15 +404,10 @@ start_infra() {
   ok "infra healthy"
 }
 
-# Served from KEYVAULT_HOSTNAME so a real vault's WWW-Authenticate challenge can be
-# satisfied (see ensure_keyvault_hostname) - the CN/SAN must name that same host, or
-# the CP's own hostname verification refuses the connection before the challenge is
-# ever reached.
-#
-# A standalone HTTPS double of the Azure Key Vault key/crypto surface, plus a
-# truststore the CP jar can use to validate it. Copy (never replace) the JDK's own
-# cacerts: handing the CP a truststore holding ONLY our double's cert would silently
-# strip every other trust anchor the process needs.
+# TLS material for the Key Vault double, served from KEYVAULT_HOSTNAME: the CN/SAN must
+# name that host, or the CP's hostname verification refuses it before the challenge. The
+# truststore is a copy of the JDK's cacerts plus the double's cert: replacing it would
+# strip every other trust anchor the CP needs.
 build_keyvault_trust_material() {
   local D="$1" java_home cacerts
   keytool -genkeypair -alias keyvault-double -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA \
@@ -459,18 +428,12 @@ build_keyvault_trust_material() {
       >/dev/null 2>&1 || die "keytool could not import the Key Vault double's cert into the CP truststore"
 }
 
-# The real Key Vault SDK challenge policy only attaches a bearer token when the request
-# host is the challenge's `resource` host or a subdomain of it (see keyvault/README.md)
-# - an IP literal can be neither, so the double MUST be served from a real hostname.
-# Idempotent (a developer machine, or this box, may already carry the mapping) and
-# guarded: a failure to add it means this leg cannot run at all, so it dies loudly
-# naming exactly why, rather than silently falling back to an IP.
-#
-# Concurrency-safe: add + register-as-a-user happen inside one flock'd critical section,
-# so a second run either observes the mapping already correctly in place (and just adds
-# its own ref) or genuinely races nobody. The subshell can't call die() itself - `exit N`
-# there only ends the subshell under `set -e`, not the script - so it signals failure via
-# exit code and the outer function calls die() after inspecting it.
+# The Key Vault SDK's challenge policy attaches a bearer token only when the request host
+# is the challenge's `resource` host or a subdomain of it (see keyvault/README.md), which
+# an IP literal never is, so the double must be served from a real hostname. Idempotent,
+# and dies loudly rather than falling back to an IP. Add and register happen in one flock'd
+# section. The subshell cannot call die() (exit would only end the subshell), so it
+# signals through its exit code.
 ensure_keyvault_hostname() {
   mkdir -p "$KEYVAULT_HOSTS_REFS_DIR"
   local rc=0
@@ -504,11 +467,10 @@ release_keyvault_hostname() {
   ) 9>"$KEYVAULT_HOSTS_LOCK" 2>/dev/null || true
 }
 
-# Start the double BEFORE the CP, so the CP's azure.vault-uri and the
-# truststore that must trust it are both ready at CP boot. These CP properties are
-# passed unconditionally, while the active session CA is still 'local' (see start_cp) -
-# proving that merely configuring Key Vault changes nothing until a CA is rotated onto
-# it (adopt_session_ca_onto_keyvault, run later).
+# Start the double BEFORE the CP, so azure.vault-uri and the truststore that trusts it are
+# ready at CP boot. They are passed while the session CA is still 'local' (see start_cp),
+# proving that configuring Key Vault changes nothing until a CA is rotated onto it
+# (adopt_session_ca_onto_keyvault).
 start_keyvault_double() {
   log "starting the Key Vault double (standalone HTTPS double of the Azure Key Vault key/crypto REST surface)"
   ensure_keyvault_hostname
@@ -542,22 +504,20 @@ start_keyvault_double() {
     [[ $SECONDS -lt $ready_deadline ]] || die "the Key Vault double never became reachable at $KEYVAULT_URL / $MSI_ENDPOINT"
     sleep 1
   done
-  # The two readiness probes just above are the ONLY expected lines until rotation -
-  # assert_keyvault_untouched_before_rotation asserts nothing more accumulates before then.
+  # The two probes above are the only expected lines until rotation
+  # (assert_keyvault_untouched_before_rotation).
   KEYVAULT_BASELINE_LINES="$(wc -l < "$KEYVAULT_REQUEST_LOG")"
   ok "Key Vault double up: $KEYVAULT_URL (key=$KEY_ID); managed-identity endpoint: $MSI_ENDPOINT"
 }
 
-# The AWS KMS leg runs against local-kms (nsmithuk/local-kms): real P-256 key generation
-# and real ECDSA_SHA_256 DIGEST signing over the real AWS JSON protocol, so the Control
-# Plane's genuine SDK path is exercised. local-kms does not authenticate requests, so the
-# harness drives it with plain JSON calls; the Control Plane still signs each of its own
-# with SigV4, as the SDK always does.
+# The AWS KMS leg runs against local-kms: real P-256 keys and ECDSA_SHA_256 DIGEST signing
+# over the real AWS JSON protocol, so the CP's genuine SDK path is exercised. local-kms does
+# not authenticate, so the harness sends plain JSON; the CP still SigV4-signs its own calls.
 #
-# Every call - the Control Plane's and the harness's - goes through kms/request_log_proxy.py
-# on FS_KMS_PORT, which logs one `<target> => <status>` line per request to
-# $KMS_REQUEST_LOG. That file is the counter every assertion in this leg is judged against;
-# local-kms's own output cannot be, because it logs nothing for a successful GetPublicKey.
+# Every call goes through kms/request_log_proxy.py on FS_KMS_PORT, which logs one
+# `<target> => <status>` line per request to $KMS_REQUEST_LOG. That file is the counter
+# every assertion here is judged against: local-kms logs nothing for a successful
+# GetPublicKey.
 start_kms() {
   log "starting local-kms on 127.0.0.1:$FS_KMS_PORT (real P-256 key generation, real ECDSA signing, real AWS protocol)"
   mkdir -p "$WORKDIR/kms"
@@ -567,18 +527,16 @@ start_kms() {
   kms_proxy_start
   kms_wait_ready
   kms_create_key
-  # Reading the baseline through kms_await_count also proves the counter mechanism itself
-  # on every run: the harness has just made a GetPublicKey call, so if the request log ever
-  # stops recording it, this dies here naming that, rather than every later assertion
-  # silently counting zero forever.
+  # Reading the baseline through kms_await_count also proves the counter works: if the log
+  # stops recording the GetPublicKey just made, this dies here rather than every later
+  # assertion counting zero forever.
   KMS_BASELINE_GETPUBKEY="$(kms_await_count kms_get_public_key_count 1)" \
     || die "the KMS request log did not record the harness's own GetPublicKey - it is not a usable call counter, so this leg cannot prove what signed anything"
   ok "local-kms up with a P-256 SIGN_VERIFY CA key ($KMS_BASELINE_GETPUBKEY GetPublicKey baseline, all the harness's own)"
 }
 
-# A fresh container has an empty key store. Given a seed file, local-kms imports the keys
-# in it at startup - which is how assert_kms_wrong_key_rejected puts different key material
-# behind a key id that already exists.
+# A fresh container has an empty key store. A seed file is imported at startup, which is how
+# assert_kms_wrong_key_rejected puts different key material behind an existing key id.
 kms_run_container() {
   local seed=()
   [[ -n "${1:-}" ]] && seed=(-v "$1:/init/seed.yaml:ro")
@@ -595,9 +553,8 @@ kms_proxy_start() {
   KMS_PROXY_PID=$!; PIDS+=("$KMS_PROXY_PID")
 }
 
-# KMS down means the Control Plane's endpoint refuses connections outright, so the SDK gets
-# a connection refused rather than a slow timeout: the request log in front goes down with
-# the container. Its file stays, so every count keeps reading true while KMS is down.
+# The request log proxy goes down with KMS, so the SDK gets a connection refused rather
+# than a slow timeout. The log file stays, so counts keep reading true.
 kms_stop() {
   if [[ -n "$KMS_PROXY_PID" ]]; then
     kill "$KMS_PROXY_PID" 2>/dev/null || true
@@ -607,10 +564,8 @@ kms_stop() {
   docker stop "$KMS_CONTAINER" >/dev/null || die "could not stop the local-kms container"
 }
 
-# Bring KMS back after a deliberate stop. `docker start` cannot revive a container that has
-# been removed, and one stopped on purpose is a prime candidate for a prune, so a fresh
-# container is the fallback - one that has lost every key the old one held. Callers create
-# a fresh key either way.
+# Bring KMS back after a deliberate stop. A pruned container cannot be started, so the
+# fallback is a fresh one that has lost every key; callers create a fresh key either way.
 kms_restart() {
   docker start "$KMS_CONTAINER" >/dev/null 2>&1 \
     || { log "the stopped KMS container no longer exists - re-creating it"; kms_run_container; }
@@ -628,8 +583,7 @@ kms_call() {
   [[ "$code" == 200 ]]
 }
 
-# Readiness is a real KMS call answered through the request log, never a sleep: it needs
-# both the proxy listening and local-kms serving behind it.
+# Readiness is a real KMS call through the proxy: it needs both it and local-kms up.
 kms_wait_ready() {
   local deadline=$((SECONDS + WAIT_SECS))
   until kms_call ListKeys '{}' >/dev/null 2>&1; do
@@ -652,11 +606,8 @@ kms_create_key() {
   kms_read_public_key
 }
 
-# Reads KMS_KEY_ARN's public half as KMS reports it, and records the pair. Recorded from
-# here rather than from the caller so that EVERY key this run adopts is kept: a run that
-# recovers from a KMS outage adopts a second one, and which ARN each session was signed
-# under is the whole point of keeping this - the same scraping discipline the Key Vault
-# double's KEY=value banner gets.
+# Reads KMS_KEY_ARN's public half and records the pair, here rather than in the caller so
+# that every key this run adopts is kept (recovery from an outage adopts a second one).
 kms_read_public_key() {
   local public
   public="$(kms_call GetPublicKey "$(json KeyId "$KMS_KEY_ARN")" 2>&1)" \
@@ -677,17 +628,15 @@ kms_restart_with_fresh_key() {
   kms_create_key
 }
 
-# The `=> 200` is not decoration: a refused Sign (a wrong-length digest earns a
-# ValidationException) is logged with the same target and a 4xx, and counting it would
-# read as a signature that never happened.
+# `=> 200` matters: a refused Sign (a wrong-length digest) is logged with the same target
+# and a 4xx, and counting it would read as a signature that never happened.
 kms_request_log() { cat "$KMS_REQUEST_LOG" 2>/dev/null; }
 kms_sign_count()           { kms_request_log | grep -cE ' TrentService\.Sign => 200$' || true; }
 kms_get_public_key_count() { kms_request_log | grep -cE ' TrentService\.GetPublicKey => 200$' || true; }
 
-# The request log is written before each response is relayed, so a call that has returned
-# is already counted. The poll stays as a bound rather than a single read regardless: a
-# false negative here would be indistinguishable from the Control Plane never having
-# reached KMS at all, which is exactly the finding this leg exists to make trustworthy.
+# The log is written before each response is relayed, so a returned call is already
+# counted. The poll is kept as a bound anyway: a false negative would look like the CP
+# never reaching KMS.
 kms_await_count() {
   local deadline=$((SECONDS + 20)) n
   while :; do
@@ -698,26 +647,17 @@ kms_await_count() {
   done
 }
 
-# An endpoint-override redirects every KMS call the Control Plane makes - including the read
-# that establishes the CA's pinned public key, which is why the pinning verification cannot
-# bound a redirect it was itself bootstrapped through, and including the credentials SigV4
-# signs each request with. So it is a trust-root decision, not a local convenience, and it
-# is gated twice: setting one at all needs allow-endpoint-override, and a plaintext one
-# needs allow-insecure-endpoint on top of that.
+# An endpoint-override redirects every KMS call the CP makes, including the read that
+# establishes the CA's pinned key and the credentials SigV4 signs with, so it is a
+# trust-root decision gated twice: allow-endpoint-override to set one, and
+# allow-insecure-endpoint on top for a plaintext one.
 #
-# Both gates are exercised, in the order the Control Plane evaluates them, because they fail
-# for different reasons and one passing says nothing about the other: omitting both must be
-# refused for the override itself, and permitting the override with a plaintext URL must
-# still be refused for the scheme. A single case would leave whichever gate it did not reach
-# unproven while looking like full coverage.
-#
-# Booting the real jar is what makes this a proof: the property binding, the validation and
-# the context failure are all the real ones, where a guard exercised only through a test's
-# own ApplicationContextRunner passes just as happily when the production wiring is absent.
+# Both gates are exercised in the order the CP evaluates them, since one passing says
+# nothing about the other. Booting the real jar makes it a proof: the property binding and
+# context failure are the real ones, which an ApplicationContextRunner test would not show.
 assert_cp_refuses_insecure_kms_endpoint() {
-  # Owned by ControlPlane's AwsKmsProperties, not by anything this repo controls, so both are
-  # known to drift: when one moves, re-read that class and update the string rather than the
-  # shape of this check. Matched on the property each gate names, never on a URL or an ARN.
+  # Owned by ControlPlane's AwsKmsProperties and known to drift: when one moves, re-read that
+  # class and update the string, not the check. Matched on the property each gate names.
   kms_boot_must_fail "no allow-endpoint-override" \
     "sessionlayer.ca.aws.allow-endpoint-override=true (dev/test only)" \
     "cp-endpoint-override-refused.log"
@@ -749,11 +689,8 @@ kms_boot_must_fail() {
       > "$out" 2>&1 || rc=$?
   [[ $rc -ne 0 ]] \
     || die "the Control Plane started and exited cleanly with $what; see $out"
-  # 124 is `timeout` killing a Control Plane that came up anyway - the exact failure this
-  # guard exists to prevent. A bare rc!=0 check would read that kill as a refusal and pass,
-  # which is the failure shape worth naming rather than simplifying away: a check that
-  # cannot tell the outcome it wants from the outcome it fears does not stop passing when
-  # the guard breaks, it just stops meaning anything. Do not collapse these two tests.
+  # 124 is `timeout` killing a CP that came up anyway, the failure this guard exists to
+  # prevent; a bare rc!=0 would read it as a refusal and pass. Do not collapse these tests.
   [[ $rc -ne 124 ]] \
     || die "the Control Plane neither refused $what nor exited - it was still running when the timeout killed it; see $out"
   grep -q "$expect" "$out" \
@@ -789,11 +726,9 @@ JAVA
   ok "escape hatch armed for '$BOOTSTRAP_USER' from deployment configuration (127.0.0.1 only)"
 }
 
-# The Control Plane's Vault credential is a token whose policy grants exactly what the
-# vault backend documents - read on a mount's CA key, roles and issuers, update on its sign
-# endpoints - so the run also proves that policy is enough. The Control Plane re-reads the
-# token file on every call. The root token stays with the harness, which plays the operator
-# (mounts, CA keys, roles, users) and, for the leg itself, the user.
+# The CP's Vault token carries exactly the policy the vault backend documents, so the run
+# also proves it is enough. The CP re-reads the token file on every call. The root token
+# stays with the harness, which plays the operator and, for the leg itself, the user.
 VAULT_CP_POLICY='path "+/config/ca" { capabilities = ["read"] }
 path "+/roles/+" { capabilities = ["read"] }
 path "+/issuer/+" { capabilities = ["read"] }
@@ -839,11 +774,10 @@ vault_call() {
 
 vault_admin() { vault_call "$VAULT_ROOT_TOKEN" "$@" || die "Vault refused the operator's $1 $2"; }
 
-# What the operator sets up for users to sign their own keys: an SSH engine with its own EC
-# P-256 CA key, and a role that derives the key id from the signing token's display name -
-# never from the request (allow_user_key_ids=false) - and lets a user ask only for the node
-# login as a principal. HashiCorp Vault holds one key per mount; on a server with issuers
-# (OpenBao) the role would also pin issuer_ref to the issuer's id.
+# An SSH engine with its own EC P-256 CA key, and a role that derives the key id from the
+# signing token's display name, never the request (allow_user_key_ids=false), and lets a
+# user ask only for the node login as principal. Vault holds one key per mount; on a server
+# with issuers (OpenBao) the role would also pin issuer_ref.
 vault_user_ca_mount() {
   local mount="$1"
   vault_admin POST "sys/mounts/$mount" '{"type":"ssh"}' >/dev/null
@@ -873,16 +807,14 @@ cp_key_service_flags() {
     "--sessionlayer.ca.aws.allow-insecure-endpoint=true"
 }
 
-# Starts one Control Plane process against the shared database. Every replica gets the same
-# configuration; only the ports and the log differ. The log is appended to, so a restart
-# that reuses a log file keeps what the earlier process wrote.
+# Starts one CP process against the shared database. Replicas share a configuration; only
+# ports and log differ. The log is appended to, so a restart keeps the earlier output.
 launch_cp() {
   local mtls_port="$1" rest_port="$2" log_file="$3"
   local ca_flags=() jvm_flags=() join_flags=()
   mapfile -t ca_flags < <(cp_key_service_flags)
   mapfile -t join_flags < <(cp_agent_join_flags)
-  # The operator CA is a multi-line PEM, so it is one argument of its own rather than a
-  # line of the list above.
+  # A multi-line PEM, so an argument of its own.
   [[ -n "$AGENT_OPERATOR_CA_PEM" ]] \
     && join_flags+=("--sessionlayer.agent-join.mtls.operator-ca-pem=$AGENT_OPERATOR_CA_PEM")
   [[ -n "${KEYVAULT_TRUSTSTORE:-}" ]] && jvm_flags=(
@@ -913,7 +845,6 @@ launch_cp() {
   LAUNCHED_CP_PID=$!; PIDS+=("$LAUNCHED_CP_PID")
 }
 
-# Waits for a Control Plane launched by launch_cp to answer /v1/healthz.
 await_cp_healthy() {
   local rest="$1" pid="$2" log_file="$3"
   local deadline=$((SECONDS + WAIT_SECS))
@@ -924,11 +855,10 @@ await_cp_healthy() {
   done
 }
 
-# The agent topology's Control Plane accepts all three join methods and issues agent
-# identities with a 90s TTL (10s backdate), so the renew-ahead loop - which fires at 2/3 of
-# the certificate's window - renews every minute or so while the run is in progress. The
-# OIDC issuer is the minimal IdP prepare_agent_join_material serves; the operator CA is
-# passed by launch_cp. The core topology gets none of this.
+# The agent topology's CP accepts all three join methods and issues agent identities with a
+# 90s TTL (10s backdate), so the renew-ahead loop (at 2/3 of the window) renews about every
+# minute during the run. The OIDC issuer is the minimal IdP prepare_agent_join_material
+# serves; the operator CA is passed by launch_cp. The core topology gets none of this.
 cp_agent_join_flags() {
   [[ "$TOPOLOGY" == agent ]] || return 0
   printf '%s\n' \
@@ -944,23 +874,17 @@ cp_agent_join_flags() {
 
 start_cp() {
   log "starting the real Control Plane jar (mTLS :$FS_CP_MTLS_PORT, REST :$FS_CP_REST_PORT)"
-  # azure.enabled/vault-uri are set unconditionally, from boot, while every CA is
-  # still 'local' - the first session below (still local) is the proof that configuring
-  # Key Vault support changes nothing until a CA is actually rotated onto it.
+  # azure.enabled/vault-uri are set from boot while every CA is still 'local': the first
+  # session is the proof that configuring Key Vault changes nothing until a CA is rotated
+  # onto it.
   #
-  # credential=managed-identity + IDENTITY_ENDPOINT/IDENTITY_HEADER: the vault's own
-  # WWW-Authenticate challenge means the CP's credential must actually obtain a token, and
-  # this is the shape that needs no real Entra tenant - msal4j's App Service managed-
-  # identity source is a plain, unauthenticated-to-us GET, never the tenant/authority-
-  # validated OAuth2 path the other credential kinds would need. It is also the credential
-  # documented as the production recommendation (no secret to leak or rotate), not a
-  # test-only shortcut.
+  # credential=managed-identity + IDENTITY_ENDPOINT/IDENTITY_HEADER: the vault's challenge
+  # means the CP must really obtain a token, and this needs no Entra tenant (msal4j's App
+  # Service identity source is a plain GET). It is also the production-recommended credential.
   #
-  # aws.* is set unconditionally from boot for the same reason azure.* is, and there is no
-  # credential property to set: the SDK's default chain resolves the AWS_* variables below,
-  # which is the one place a credential belongs. allow-insecure-endpoint is the deliberate
-  # opt-in a plaintext local KMS endpoint requires - assert_cp_refuses_insecure_kms_endpoint
-  # has already proven, against this same jar, that omitting it refuses the boot.
+  # aws.* is set from boot for the same reason; the SDK's default chain resolves the AWS_*
+  # variables below. allow-insecure-endpoint is the opt-in a plaintext local KMS needs;
+  # assert_cp_refuses_insecure_kms_endpoint has proven omitting it refuses the boot.
   arm_bootstrap_escape_hatch
   launch_cp "$FS_CP_MTLS_PORT" "$FS_CP_REST_PORT" "$WORKDIR/cp.log"
   CP_PID="$LAUNCHED_CP_PID"
@@ -972,17 +896,15 @@ printed_bootstrap_credential() {
   sed -n 's/.*FIRST-ADMIN BOOTSTRAP CREDENTIAL (shown once): \([A-Za-z0-9_-]*\).*/\1/p' "$WORKDIR/cp.log" | head -1
 }
 
-# Something has to be first, and this is it. Deployment configuration arms the Basic
-# escape hatch; the Control Plane prints a one-time bootstrap credential to its log on a
-# first boot; the operator reads it out of the log and claims it, naming the escape-hatch
-# username as the subject, which binds platform-admin to that name. Reading a log the
-# operator already owns is not a database credential, and the claim endpoint itself needs
-# no credential at all - which is why this call does not carry one.
+# Deployment configuration arms the Basic escape hatch; the CP prints a one-time bootstrap
+# credential on first boot; the operator claims it, naming the escape-hatch username as
+# subject, which binds platform-admin to that name. Reading the log is not a database
+# credential, and the claim endpoint needs no credential, so this call carries none.
 claim_first_admin() {
   operator_step "bootstrap the first admin" rest-only
   local deadline=$((SECONDS + 180)) credential="" resp code
-  # The printed credential is also the readiness signal for the operator-settings
-  # singleton: the bootstrap runner creates the row before it arms anything.
+  # The printed credential also signals the operator-settings singleton exists: the
+  # bootstrap runner creates the row before it arms anything.
   until credential="$(printed_bootstrap_credential)"; [[ -n "$credential" ]]; do
     kill -0 "$CP_PID" 2>/dev/null || die "the Control Plane exited before printing a bootstrap credential"
     [[ $SECONDS -lt $deadline ]] || die "no first-admin bootstrap credential was printed - is this database really fresh?"
@@ -1017,9 +939,9 @@ for role in json.load(sys.stdin).get("items") or []:
         print(role["id"])
         break' platform-admin)"
   [[ -n "$role_id" ]] || die "the bootstrap claim created no platform-admin role: $roles"
-  # A service account's principal is sa:<name>, never its bare name, so no account can be
-  # named into a person's bindings. The bare-name binding serves a Control Plane built
-  # before that namespace existed and names no principal on one built after it.
+  # A service account's principal is sa:<name>, so no account can be named into a person's
+  # bindings. The bare-name binding serves a CP built before that namespace and names no
+  # principal on a newer one.
   api_ok POST /v1/role-bindings "$(json roleId "$role_id" subjectKind user subject "sa:$ADMIN_ID")" >/dev/null
   api_ok POST /v1/role-bindings "$(json roleId "$role_id" subjectKind user subject "$ADMIN_ID")" >/dev/null
 
@@ -1028,11 +950,10 @@ for role in json.load(sys.stdin).get("items") or []:
   ok "machine identity '$ADMIN_ID' created over REST, bound to platform-admin, and now in use"
 }
 
-# Mint a machine bearer from the public client-credentials endpoint. Request and response
-# are OAuth2 snake_case; the Control Plane self-signs and self-verifies with a key
-# regenerated per boot, so this has to be re-run after any Control Plane restart.
-# RFC 6749 §4.4.2: a form-encoded client-credentials request, the client authenticating with
-# HTTP Basic (client_secret_basic, §2.3.1). The token endpoint refuses a JSON body.
+# Mint a machine bearer from the client-credentials endpoint. The CP signs with a key
+# regenerated per boot, so re-run this after any CP restart. RFC 6749 §4.4.2: a
+# form-encoded request, the client authenticating with HTTP Basic (§2.3.1); a JSON body is
+# refused.
 mint_admin_token() {
   local resp
   resp="$(curl -s "$CP_REST/v1/oauth2/token" -u "$ADMIN_ID:$ADMIN_SECRET" \
@@ -1043,10 +964,9 @@ mint_admin_token() {
   ok "admin machine bearer minted (client-credentials)"
 }
 
-# The two pieces of public trust material an install has to distribute: the internal mTLS
-# anchor the Gateway pins, and the SESSION CA public key the node lists in
-# TrustedUserCAKeys. The inner-leg user certificate is signed by the session CA, so that
-# is the key a node must trust - not the mTLS anchor.
+# The public trust material an install distributes: the mTLS anchor the Gateway pins, and
+# the SESSION CA key the node lists in TrustedUserCAKeys (the inner-leg certificate is
+# signed by it, not by the mTLS anchor).
 export_trust_material() {
   operator_step "export the trust anchor and the session CA public key" rest-only
   local D="$WORKDIR" anchor ca served computed line_fingerprint code
@@ -1062,8 +982,7 @@ export_trust_material() {
   ca="$(api_ok_eventually /v1/cas/session/public-key)"
   SESSION_CA_LINE="$(json_get "$ca" opensshPublicKey)"
   printf '%s\n' "$SESSION_CA_LINE" > "$D/session_ca.line"
-  # The key type carries the curve (`ecdsa-sha2-nistp256`), so the alternation cannot
-  # anchor a space straight after the family name.
+  # The key type carries the curve (`ecdsa-sha2-nistp256`), hence `[a-z0-9]+`.
   grep -qE '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9]+) [A-Za-z0-9+/]+=*( |$)' "$D/session_ca.line" \
     || die "the exported session CA is not an OpenSSH public-key line: $SESSION_CA_LINE"
   ! grep -qi 'PRIVATE' <<<"$ca" || die "the CA public-key response contained private key material"
@@ -1071,19 +990,17 @@ export_trust_material() {
   [[ "$line_fingerprint" == "$(json_get "$ca" fingerprint)" ]] \
     || die "the served fingerprint does not match the served key: $line_fingerprint vs $(json_get "$ca" fingerprint)"
 
-  # The internal mTLS CA is not a member of this collection - it has its own trust-anchor
-  # sibling - and admitting it here would put a second, unreviewed export path on it.
+  # The mTLS CA has its own trust-anchor endpoint; exporting it here would add a second,
+  # unreviewed path.
   code="$(api GET /v1/cas/mtls/public-key | tail -1)"
   [[ "$code" != 2?? ]] || die "the SSH CA export admitted the internal mTLS CA (HTTP $code)"
 
   ok "trust anchor + session CA public key exported over REST (session CA $line_fingerprint)"
 }
 
-# The step that used to force an operator to hold a database credential. With strict
-# recording on - the shipped default - a Control Plane with no customer key refuses every
-# session, so a first install could not be completed without it. The private half is
-# generated here and never leaves; the Control Plane is given the public SPKI only, which
-# is what makes the decrypt at the end of this run a proof rather than a claim.
+# With strict recording on (the default) a CP with no customer key refuses every session.
+# The private half is generated here and never leaves; the CP gets the public SPKI only,
+# which makes the decrypt at the end of the run a proof.
 provision_recording_key() {
   operator_step "provision the customer recording key and ratchet the WORM default" rest-only
   local D="$WORKDIR" pub fingerprint settings provisioned readback updated
@@ -1093,8 +1010,8 @@ provision_recording_key() {
   fingerprint="$(sha256sum "$D/customer_pub.der" | cut -d' ' -f1)"
 
   settings="$(api_ok GET /v1/operator-settings)"
-  # A first provisioning carries neither the fingerprint echo nor the acknowledgement
-  # flag: both are refused when there is no key being replaced.
+  # A first provisioning carries no fingerprint echo or acknowledgement flag: both are
+  # refused when no key is being replaced.
   provisioned="$(api_ok PUT /v1/operator-settings/recording-customer-key \
     "$(json publicKey "$pub" sealAlgorithm ecies_p256 version "%$(json_get "$settings" version)")")"
   [[ "$(json_get "$provisioned" fingerprintSha256)" == "$fingerprint" ]] \
@@ -1105,10 +1022,9 @@ provision_recording_key() {
   [[ "$(json_get "$readback" publicKey)" == "$pub" ]] || die "the key read back is not the key provisioned"
   ! grep -qi 'PRIVATE' <<<"$readback" || die "the recording-key response carried private key material"
 
-  # COMPLIANCE object-lock is the strengthening direction of the ratchet, and it is what
-  # makes the finalized object immutable even to the store's root credential. A genuine
-  # read-modify-write of the whole resource: omitting a field would CLEAR it, and omitting
-  # one a deployment property pins would be refused rather than silently reverted later.
+  # COMPLIANCE object-lock strengthens the ratchet and makes the object immutable even to
+  # the store's root credential. Read-modify-write of the whole resource: omitting a field
+  # would clear it, and omitting one a deployment property pins would be refused.
   settings="$(api_ok GET /v1/operator-settings)"
   updated="$(api_ok PUT /v1/operator-settings "$(printf %s "$settings" | python3 -c '
 import json, sys
@@ -1147,11 +1063,9 @@ print(json.dumps({"name": "fullstack-allow",
   ok "grant + pin created over REST ($CLIENT_IDENTITY -> $NODE_LOGIN, $fingerprint)"
 }
 
-# A Gateway name has to be free before it can be enrolled under. On a genuinely fresh
-# install nothing holds it and this is a no-op; a re-run against a surviving volume
-# (KEEP_UP) finds the previous run's identity, and without freeing it the enrolment below
-# would be a no-op rather than a test. `force` because the identity being freed is a
-# Gateway this harness is about to replace.
+# The Gateway name must be free to enrol under. On a fresh install this is a no-op; a
+# KEEP_UP re-run finds the previous identity, and without freeing it the enrolment would
+# not be a test. `force` because the identity is one this harness is replacing.
 free_gateway_name() {
   operator_step "confirm the Gateway name is free" rest-only
   local existing
@@ -1181,10 +1095,9 @@ issue_gateway_enrollment_token() {
   ok "Gateway enrolment token minted over REST (single-use, $GW_NAME)"
 }
 
-# Generate the node's host key, start the node container with it + the session-CA
-# TrustedUserCAKeys line the export step obtained over REST, and pin that exact host key
-# in inventory (no TOFU). Still an operator step - installing a node is one - so the
-# database stays out of reach; the docker stub lifts because a node is a container here.
+# Generate the node's host key, start the node with it and the session-CA line from the
+# export step, and pin that host key (no TOFU). Still an operator step, so the database
+# stays out of reach; the docker stub lifts because the node is a container.
 start_node() {
   operator_step "install the node and configure its TrustedUserCAKeys"
   local D="$WORKDIR"
@@ -1195,20 +1108,14 @@ start_node() {
   NODE_HOSTKEY_LINE="$(awk '{print $1" "$2}' "$D/node_host_key.pub")"
   NODE_HOSTKEY_FP="$(ssh-keygen -lf "$D/node_host_key.pub" | awk '{print $2}')"
 
-  # Node network mode (FS_NODE_NETMODE), and why it matters:
-  #   loopback (default): node on --network host, so the Gateway (a host process, plain
-  #     TcpStream::connect) reaches its sshd on 127.0.0.1:<port> and the registered dial address
-  #     is 127.0.0.1:<port>. Simple single-host connectivity - no docker port-map / SNAT in the
-  #     byte path.
-  #   bridge: node on a docker port-map, so its sshd sees the inner connection from the docker
-  #     SNAT (172.17.0.1) - a DISTINCT IP from the client's 127.0.0.1. This is BOTH the multi-host
-  #     proof AND the regression guard for it: the CP OMITS source-address on the inner-leg
-  #     session cert (unit guard SessionSigningIT.mintedInnerCertOmitsSourceAddress), so a node
-  #     reached over a distinct IP accepts the cert - the inner key, which never leaves the
-  #     Gateway, is what actually binds the cert. A client-IP source-address pin would match 127.0.0.1
-  #     in loopback (a false-pass) but FAIL here - exactly the MockCp-style blind spot this harness
-  #     exists to remove. (Pre-fix, bridge was the finding's repro: the node rejected the cert with
-  #     "not from a permitted source address".)
+  # Node network mode (FS_NODE_NETMODE):
+  #   loopback (default): node on --network host, so the Gateway reaches its sshd on
+  #     127.0.0.1:<port> with no docker port-map / SNAT in the byte path.
+  #   bridge: node on a docker port-map, so its sshd sees the inner connection from the
+  #     docker SNAT (172.17.0.1), a distinct IP from the client's 127.0.0.1. This is the
+  #     multi-host regression guard: the CP omits source-address on the inner-leg cert
+  #     (SessionSigningIT.mintedInnerCertOmitsSourceAddress), so the inner key alone binds
+  #     it. A client-IP source-address pin would pass on loopback but fail here.
   docker rm -f "$NODE_CONTAINER" >/dev/null 2>&1 || true
   # create -> cp the host key in as root (0600) -> start, so the entrypoint's
   # ssh-keygen -A keeps our pre-placed ed25519 key (it only fills MISSING keys).
@@ -1254,11 +1161,10 @@ print(json.dumps({"name": os.environ["NODE_NAME"], "address": "127.0.0.1:" + os.
   ok "node registered via REST (id=$NODE_ID, agentless, active)"
 }
 
-# Tier-0 hardening profile for the real-binary run.
-# FS_HARDENING: off (the default, and the unhardened baseline) | log | seccomp | full.
-# The Gateway runs here as an unprivileged user on a high port, so the privilege
-# drop is naturally a no-op; seccomp + Landlock are the live-exercised layers,
-# proving the enforced profile does NOT break the real SSH data path.
+# Tier-0 hardening profile. FS_HARDENING: off (default, the unhardened baseline) | log |
+# seccomp | full. The Gateway runs unprivileged on a high port, so the privilege drop is a
+# no-op; seccomp and Landlock are the live layers, proving the profile does not break the
+# SSH data path.
 gw_hardening_json() {
   case "${FS_HARDENING:-off}" in
     off)     printf '{}' ;;
@@ -1269,16 +1175,15 @@ gw_hardening_json() {
   esac
 }
 
-# The Gateway dials the CP by ADDRESS and verifies it by NAME. The CP's mTLS certificate
-# carries only dNSName SANs (sessionlayer.mtls.server.hostnames: localhost, controlplane), so
-# every RPC on this run - enrolment, renewal, and each SSH session's auth and authorize -
-# passes only if bootstrap.server_name is honoured on every CP channel, not just enrolment.
+# The Gateway dials the CP by ADDRESS and verifies it by NAME. The CP certificate carries
+# only dNSName SANs (localhost, controlplane), so every RPC (enrolment, renewal, session
+# auth and authorize) passes only if bootstrap.server_name is honoured on every channel.
 FS_GW_CP_MTLS_ENDPOINT="https://127.0.0.1:${FS_CP_MTLS_PORT}"
 FS_GW_CP_SERVER_NAME="controlplane"
 
-# Under a hardened profile use a SMALL ciphertext-spool threshold so a large
-# session spills to disk - exercising that the spool lands in the Landlock-allowed
-# data-dir, not /tmp. Default is the 8 MiB production value.
+# Hardened profiles use a small spool threshold so a large session spills to disk,
+# exercising that the spool lands in the Landlock-allowed data-dir, not /tmp. Default is
+# the 8 MiB production value.
 gw_spool_threshold() {
   case "${FS_HARDENING:-off}" in
     full | seccomp) printf '65536' ;;
@@ -1306,8 +1211,8 @@ launch_gateway() {
   RUST_LOG="${GW_RUST_LOG:-info}" "$GATEWAY_BIN" --config "$WORKDIR/gateway.json" > "$WORKDIR/gateway.log" 2>&1 &
   GW_PID=$!; PIDS+=("$GW_PID")
   local deadline=$((SECONDS + 180))
-  # Wait for the accept loop to be up - which is AFTER hardening is
-  # applied (bind→apply→serve), so this proves a session runs under the profile.
+  # The accept loop comes up after hardening is applied (bind, apply, serve), so this proves
+  # sessions run under the profile.
   until grep -q "outer SSH leg listening" "$WORKDIR/gateway.log" 2>/dev/null; do
     kill -0 "$GW_PID" 2>/dev/null || { tail -40 "$WORKDIR/gateway.log" >&2; die "Gateway exited during startup (enrollment?)"; }
     [[ $SECONDS -lt $deadline ]] || { tail -40 "$WORKDIR/gateway.log" >&2; die "Gateway outer leg never started"; }
@@ -1327,9 +1232,8 @@ ssh_attempt() {
 run_session() {
   operator_step "run a real SSH session through the Gateway"
   log "ssh $NODE_LOGIN%$NODE_NAME@gw (:$FS_GW_SSH_PORT) - real CP Authorize -> real node"
-  # --entrypoint sh: the ssh-client image's ENTRYPOINT is `sleep infinity`, so a bare
-  # `docker run image sh -c ...` would exec `sleep sh -c ...`. Copy the key to a
-  # root-owned 0600 path inside the container to sidestep host-uid perm quirks.
+  # --entrypoint sh: the image's ENTRYPOINT is `sleep infinity`. The key is copied to a
+  # root-owned 0600 path to sidestep host-uid permission quirks.
   AGENT_SIDE_LOG=""
   [[ "$TOPOLOGY" == agent ]] && AGENT_SIDE_LOG="$(agent_log | tail -25)"
   SESSION_OUT="$(docker run --rm --network host \
@@ -1348,17 +1252,14 @@ run_session() {
   ok "command ran on the REAL node via the REAL CP Authorize decision; output returned"
 }
 
-# The operator's own route to the bytes, and the crown-jewel proof: list the recording
-# over the API, ask for an export URL, download it, and open it with the private key that
-# never left this machine. The Control Plane can do none of the last part - it only ever
-# held the public half - so a successful decrypt demonstrates that property instead of
-# asserting it. Without the decrypt, an empty or header-only finalize would satisfy every
-# other check here.
+# The operator's route to the bytes: list the recording, get an export URL, download it and
+# open it with the private key that never left this machine. The CP held only the public
+# half, so a successful decrypt demonstrates that; without it an empty or header-only
+# finalize would satisfy every other check.
 export_and_decrypt_recording() {
   operator_step "export the recording and decrypt it offline" rest-only
   local D="$WORKDIR" deadline=$((SECONDS + 120)) recording="" signed url method magic size decrypted rechain
-  # The Gateway finalizes off the connection teardown, so the status is eventually
-  # consistent with the session having ended.
+  # The Gateway finalizes off the connection teardown, so poll.
   while [[ $SECONDS -lt $deadline ]]; do
     recording="$(api_ok GET "/v1/recordings?identity=$CLIENT_IDENTITY" | python3 -c '
 import json, sys
@@ -1396,9 +1297,8 @@ for item in json.load(sys.stdin).get("items") or []:
 
   openssl pkcs8 -topk8 -nocrypt -in "$D/customer_key.pem" -outform DER -out "$D/customer_key.pkcs8.der" 2>/dev/null \
     || die "could not convert the customer key to PKCS8 DER"
-  # The Control Plane record as the REST API serves it. It carries no content digest
-  # to anchor to yet, so this read proves the structure (a COMPLETE object, the FINAL
-  # frame included); assert_recording_store_integrity repeats it anchored.
+  # The REST record carries no content digest to anchor to, so this proves structure only
+  # (COMPLETE, FINAL frame included); assert_recording_store_integrity repeats it anchored.
   printf '%s' "$recording" > "$D/record-rest.json"
   decrypted="$("$DECRYPT_BIN" --record "$D/record-rest.json" --allow-unanchored --payload \
       "$D/customer_key.pkcs8.der" "$D/obj.bin" 2>"$D/decrypt.err")" \
@@ -1413,11 +1313,9 @@ for item in json.load(sys.stdin).get("items") or []:
   ok "recording exported over REST and opened with the offline private key: session bytes present, hash-chain recomputes"
 }
 
-# Not an operator step: a white-box cross-check that the platform's own record of the
-# object matches the bytes an operator can download, and that the store really applied the
-# lock. `content_digest` has no API projection - it is internal tamper-evidence rather
-# than something an operator acts on - and the object lock is a property of the store, not
-# of the Control Plane's metadata, so neither can be read over REST by design.
+# Not an operator step: a white-box check that the platform's record matches the
+# downloadable bytes and that the store applied the lock. `content_digest` has no API
+# projection and the object lock belongs to the store, so neither is readable over REST.
 assert_recording_store_integrity() {
   log "cross-checking the exported object against the Control Plane's own record of it"
   local object_key digest computed
@@ -1427,8 +1325,8 @@ assert_recording_store_integrity() {
   computed="sha256:$(sha256sum "$WORKDIR/obj.bin" | cut -d' ' -f1)"
   [[ "$computed" == "$digest" ]] || die "the exported object's sha256 $computed is not the recorded content_digest $digest"
 
-  # The reader's own verdict, anchored to the Control Plane's record: digest, length,
-  # status, hash-chain head and the recording ID inside the encrypted payload.
+  # The reader's verdict anchored to the CP record: digest, length, status, hash-chain head
+  # and the recording ID inside the encrypted payload.
   python3 - "$WORKDIR/record-rest.json" "$digest" > "$WORKDIR/record-anchored.json" <<'PY' \
     || die "could not build the anchored recording record"
 import json, sys
@@ -1460,9 +1358,8 @@ PY
   ok "the exported object matches the recorded content digest, reads COMPLETE and ANCHORED, and is COMPLIANCE object-locked"
 }
 
-# GetObjectRetention on one object, as a SigV4-signed request built with the Python
-# standard library, so the check needs no S3 client image or host tooling. Prints the
-# response body; fails on anything but 200.
+# GetObjectRetention on one object, SigV4-signed with the Python standard library so no S3
+# client is needed. Prints the response body; fails on anything but 200.
 s3_object_retention() {
   S3_ENDPOINT="$S3_ENDPOINT" S3_BUCKET="$WORM_BUCKET" S3_KEY="$1" \
   S3_ACCESS_KEY="$S3_ACCESS_KEY" S3_SECRET_KEY="$S3_SECRET_KEY" python3 - <<'PY'
@@ -1496,11 +1393,10 @@ except urllib.error.HTTPError as e:
 PY
 }
 
-# ── The connect/authorize audit event carries + is searchable by all 5 dimensions ──
-# The substantive proof is SEARCHABILITY (an auditor finds the event by each
-# dimension) + the single-correlationId correlated chain. The AuditEventResource response
-# projects source_ip + correlation_id (top-level) and access_model (in `detail`); capabilities
-# and node_labels are searchable but not projected (the schema omits them - by design).
+# The connect/authorize audit event must be searchable by all 5 dimensions, and one
+# correlationId must tie the chain together. The response projects source_ip and
+# correlation_id (top-level) and access_model (in `detail`); capabilities and node_labels
+# are searchable but not projected, by design.
 assert_audit_dimensions() {
   log "asserting the connect/authorize audit event is searchable by all 5 dimensions + the correlated chain"
   mint_admin_token
@@ -1541,19 +1437,14 @@ print(",".join(acts))')" || die "correlated-path chain incomplete for correlatio
   ok "correlated path: correlationId=$sid returns the chain [$chain]"
 }
 
-# ── The per-channel re-Authorize past decision_ttl, against a REAL CP ──
-# A one-shot `ssh <cmd>` opens its only channel immediately, so it can never cross the
-# TTL boundary; only a multiplexed master can, and the per-repo suites drive a MockCp
-# with no ssh_session table, which is the shape that cannot exhibit a re-Authorize
-# failure at all. So this is the only place the composition is exercised.
+# The per-channel re-Authorize past decision_ttl, against a REAL CP. A one-shot `ssh <cmd>`
+# opens its only channel at once and never crosses the TTL; only a multiplexed master can,
+# and the per-repo suites use a MockCp with no ssh_session table, which cannot show a
+# re-Authorize failure. So this is the only place it is exercised.
 #
-# Succeeding is not the proof: a re-validate that never ran also succeeds. The assertion
-# that matters is a SECOND authz.decision at the Control Plane for the SAME session id.
-#
-# The wait is a knob of its own rather than `ttl + 5` so the two can be varied against
-# each other: raising the cap above the wait, without touching anything else, must make
-# this assertion FAIL with exactly one decision. An assertion that cannot be made to fail
-# would be indistinguishable from one that never runs.
+# Success is not the proof (a re-validate that never ran also succeeds): a SECOND
+# authz.decision for the SAME session id is. The wait is its own knob so the cap can be
+# raised above it and the assertion made to FAIL with exactly one decision.
 assert_channel_revalidate() {
   local ttl="$GW_MAX_DECISION_TTL_SECS" sock="/root/cm.sock" target="$NODE_LOGIN%$NODE_NAME@127.0.0.1"
   local wait_secs="${FS_REVALIDATE_WAIT_SECS:-$((GW_MAX_DECISION_TTL_SECS + 5))}"
@@ -1561,10 +1452,7 @@ assert_channel_revalidate() {
   opts="$opts -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30"
   log "per-channel re-Authorize: a multiplexed channel opened ${wait_secs}s into a connection, past a ${ttl}s decision_ttl cap, must re-Authorize at the real CP"
   mint_admin_token
-  # Identify the multiplexed connection's session by set difference rather than by
-  # ordering: session ids are the Gateway's random v4 UUIDs, so no sort over them means
-  # "most recent", and asserting against the wrong session would read as a re-validate
-  # that never ran.
+  # Find the session by set difference: random v4 UUIDs have no "most recent".
   local before after out rc=0
   before="$(session_ids)"
   out="$(docker run --rm --network host -v "$WORKDIR/client_key:/mnt/client_key:ro" --entrypoint sh \
@@ -1604,31 +1492,21 @@ assert_deny_closed() {
   ok "deny-path: the ungranted login was refused by the real CP (rc=$rc, generic denial, no command ran)"
 }
 
-# The `bearer=true` filter is NOT decorative - do not drop it as a simplification. The
-# SDK's challenge policy always tries once unauthenticated first (bearer=false, refused
-# with a 401) before replaying the same operation with a token, so counting every line
-# matching /sign would silently double (or more) the count of every real signing
-# operation. The trailing [^ ]* tolerates the real SDK's ?api-version=... query string,
-# which a plain curl probe against the double does not send but the Control Plane's SDK
-# client does - an earlier version of this pattern required a literal trailing space and
-# would have silently read 0 forever against a real client.
+# Keep the `bearer=true` filter: the SDK's challenge policy first tries unauthenticated
+# (bearer=false, a 401) and then replays with a token, so counting every /sign line would
+# double the real signings. The trailing [^ ]* tolerates the SDK's ?api-version=... query.
 keyvault_sign_count() {
   grep -cE '^POST .*/sign[^ ]* bearer=true' "$KEYVAULT_REQUEST_LOG" || true
 }
 
-# Whether a certificate was actually issued for a given session id - the ONLY reliable
-# signal for that, found the hard way: a recording is created, uploaded and finalized for
-# a session regardless of whether its inner-leg certificate was ever obtained, because
-# recording is gated on the outer-leg connection, not on cert issuance. "no new recording
-# appeared" therefore proves nothing about whether a certificate was issued, and an
-# earlier version of both fault-closed scenarios below asserted exactly that.
+# Whether a certificate was issued for a session id. A recording is created and finalized
+# whether or not the inner-leg certificate was obtained (recording is gated on the outer
+# leg), so "no new recording" proves nothing about issuance.
 #
-# Checks for the ABSENCE of a session.sign SUCCESS event, deliberately not the absence of
-# any session.sign event at all: today a rejected sign (an unmapped exception in
-# SessionCertificateService) leaves no audit event whatsoever, success or denied - a
-# real Control Plane gap, reported and being fixed separately. Once that lands, a denied
-# event will appear where today there is none, and this check must keep passing rather
-# than start failing on what would then be a correct fix.
+# Checks for the absence of a session.sign SUCCESS event, not of any session.sign event:
+# today a rejected sign (an unmapped exception in SessionCertificateService) leaves no
+# audit event at all, a known CP gap. Once fixed a denied event will appear, and this check
+# must keep passing.
 certificate_issued_for_session() {
   api_ok GET "/v1/audit-events?correlationId=$1&action=session.sign" \
     | python3 -c 'import json,sys
@@ -1646,12 +1524,9 @@ new = [s for s in os.environ["AFTER"].split() if s not in before]
 print(new[0] if new else "")'
 }
 
-# "Configuring Key Vault changes nothing until a CA is rotated onto it" is worth
-# more than a log a human happens to read afterward: an eager future change (e.g.
-# resolving the CA's public key at startup for some new health probe) would move this
-# count and nothing else in the suite would notice. Asserted, not merely observed - the
-# whole first install + first session + audit search + channel re-Authorize + deny-path
-# all run between start_keyvault_double and here, so this covers all of it.
+# Configuring Key Vault must change nothing until a CA is rotated onto it. Asserted, since
+# an eager change (e.g. resolving the CA key at startup) would move this count unnoticed;
+# everything between start_keyvault_double and here is covered.
 assert_keyvault_untouched_before_rotation() {
   local current
   current="$(wc -l < "$KEYVAULT_REQUEST_LOG")"
@@ -1660,15 +1535,14 @@ assert_keyvault_untouched_before_rotation() {
   ok "the Control Plane made zero vault requests while configured for Key Vault but not yet rotated onto it ($KEYVAULT_BASELINE_LINES baseline line(s), all the harness's own readiness probes)"
 }
 
-# ── rotate the session CA onto Key Vault, over the API, no database credential ──
-# A Key Vault CA's private key never leaves the vault, so adoption is necessarily a
-# ROTATION onto a new key (POST /v1/cas is refused once a kind has an active CA), with
-# the trust-distribution consequences that follow (redistribute_trust_for_keyvault_ca).
-# ── Staged CA rotation. POST /v1/cas/{id}/rotate stores the new key as `incoming`: trusted
-# and exported, but nothing signs with it. The operator distributes trust in it, then
-# POST /v1/cas/{id}/promote makes it `active` and the old key `outgoing`, and
-# POST /v1/cas/{id}/drain retires the outgoing key once nothing it signed can still be valid.
-# A kind holds at most one incoming CA.
+# Rotating the session CA onto Key Vault, over the API. A vault key never leaves the vault,
+# so adoption is a ROTATION onto a new key (POST /v1/cas is refused once a kind has an
+# active CA), with trust distribution to follow (redistribute_trust_for_keyvault_ca).
+#
+# Staged rotation: POST /v1/cas/{id}/rotate stores the new key as `incoming` (trusted and
+# exported, nothing signs with it); the operator distributes trust, then .../promote makes
+# it `active` and the old key `outgoing`, and .../drain retires the outgoing key once
+# nothing it signed can still be valid. A kind holds at most one incoming CA.
 
 # Field $3 of kind $1's key in rotation state $2, from the CP's public-key export (its
 # `trusted` list); nothing if the kind trusts no key in that state.
@@ -1733,13 +1607,10 @@ for ca in json.load(sys.stdin).get("items") or []:
   ok "session CA rotated onto Key Vault over REST, as the incoming CA (backend=$backend keyReference=$ref, fingerprint $fp); the vault's request log recorded the read"
 }
 
-# The documented rotation procedure (the overlap window): the node already trusts the
-# OLD local session CA (export_trust_material/start_node); the Key-Vault-backed CA is a
-# SEPARATE trusted line, appended without removing the old one, so both verify during the
-# overlap - this IS the operational step a real rotation runbook performs, so the harness
-# following it is the point. TrustedUserCAKeys is re-read on every authentication attempt
-# regardless, so the SIGHUP below is not what makes this take effect; it is sent anyway
-# because it is what an operator's runbook does after editing the file.
+# The documented overlap window: the node already trusts the OLD local session CA; the
+# Key-Vault-backed CA is appended as a separate line so both verify. TrustedUserCAKeys is
+# re-read on every authentication, so the SIGHUP is not what takes effect; it is sent
+# because an operator's runbook does.
 redistribute_trust_for_keyvault_ca() {
   operator_step "redistribute trust for the Key-Vault-backed session CA"
   [[ -n "${KEYVAULT_SESSION_CA_LINE:-}" ]] \
@@ -1762,12 +1633,9 @@ promote_keyvault_session_ca() {
   ok "the Key-Vault-backed session CA is active; the local CA is outgoing"
 }
 
-# The proof that sessions really do work when the CA lives in Key Vault: this session
-# runs on a CA whose ACTIVE backend is now azure_keyvault, so unlike the very first
-# session above (still local when it ran) the inner-leg certificate can only have been
-# minted by a REAL sign against the vault double - the sign count increasing is the
-# load-bearing assertion, because success alone is also what a stale local signer would
-# look like.
+# Sessions work with the CA in Key Vault: the active backend is now azure_keyvault, so the
+# inner-leg certificate can only come from a real sign against the double. The sign count
+# increasing is the assertion; success alone is also what a stale local signer looks like.
 assert_keyvault_backed_session() {
   local before after
   before="$(keyvault_sign_count)"
@@ -1780,15 +1648,10 @@ assert_keyvault_backed_session() {
   ok "Key-Vault-backed session ran; the vault double's sign count increased ($before -> $after)"
 }
 
-# This is a permanent scenario, run every time rather than exercised manually, so it
-# proves the signature check "at the real network/JVM boundary, not only in a CP unit test" on every
-# execution. The runtime fault-mode toggle exists exactly so this can run on every
-# execution without restarting the double or changing its port (see keyvault/README.md).
-#
-# The restore-and-succeed step at the end is not optional: without it, "the session
-# failed" cannot be told apart from "the fault-mode toggle simply broke the double" -
-# proving the guard fired requires also proving the double is still capable of a normal
-# session immediately afterward.
+# Permanent scenario: proves the signature check at the real network/JVM boundary on every
+# run. The runtime fault-mode toggle avoids restarting the double or changing its port (see
+# keyvault/README.md). The final restore-and-succeed step is required: without it a failed
+# session cannot be told from a toggle that simply broke the double.
 assert_keyvault_wrong_key_rejected() {
   log "wrong-key vault: flipping the vault double to sign with a different key; a NEW session must be refused and no certificate issued"
   curl -sk "$KEYVAULT_URL/_test/fault-mode?mode=wrong_key" >/dev/null \
@@ -1802,17 +1665,11 @@ assert_keyvault_wrong_key_rejected() {
   [[ $rc -ne 0 ]] || die "a session SUCCEEDED while the vault was signing with the WRONG key: $out"
   grep -q WRONGKEY_SHOULD_NOT_RUN <<<"$out" && die "the command RAN while the vault was signing with the wrong key: $out"
 
-  # LOAD-BEARING here, unlike the analogous string in assert_keyvault_fail_closed: there
-  # the vault is stopped, so the sign-count-unchanged check independently proves it was
-  # never reached, and the log line is only corroborating. Here the session genuinely
-  # fails AND the vault genuinely gets called (it signs, just with the wrong key), so
-  # nothing else in this scenario tells apart "the signature check caught it" from "the
-  # session failed for some unrelated reason" - this grep is that discriminator. The
-  # string is owned by ControlPlane's
-  # io.sessionlayer.controlplane.ca.backend.azure.AzureKeyVaultSigner (its verify-failure
-  # reason) - it is known to drift (a citation suffix has already been
-  # removed from it upstream once), so if this grep ever starts failing, re-read
-  # that class fresh before assuming the guard broke.
+  # Load-bearing, unlike in assert_keyvault_fail_closed (where the vault is stopped and the
+  # unchanged sign count proves it was never reached): here the vault is called and signs
+  # with the wrong key, so only this grep tells the signature check apart from an unrelated
+  # failure. The string is owned by ControlPlane's AzureKeyVaultSigner (its verify-failure
+  # reason) and known to drift: if it stops matching, re-read that class first.
   grep -q "returned signature does not verify against the pinned public key" "$WORKDIR/cp.log" \
     || die "cp.log shows no signature-verification failure - the session failed, but this scenario cannot tell whether the signature check caught it or something unrelated did"
 
@@ -1830,46 +1687,34 @@ assert_keyvault_wrong_key_rejected() {
   ok "wrong-key vault: the wrong-key session was refused (no certificate issued for session $sid), and a normal session succeeded immediately after restoring the double"
 }
 
-# The credential-acquisition chain (App Service managed identity - see the credential=
-# comment in start_cp and keyvault/README.md): the very first request to the vault must
-# carry no Authorization at all, because the challenge has to fire before any token
-# exists to attach; and the managed-identity token endpoint must be hit EXACTLY once
-# across everything above (one adoption read + one session sign, each of which is
-# itself two vault requests) - the credential is meant to cache and reuse the token, and
-# a regression there would mean a token round trip per certificate, not merely an
-# inefficiency but a rate-limit risk against a real vault.
+# The credential chain (App Service managed identity, see start_cp and keyvault/README.md):
+# the first vault request must carry no Authorization (the challenge fires before any token
+# exists), and the token endpoint must be hit exactly once across everything above, since
+# the credential should cache the token. A regression means a token round trip per
+# certificate, a rate-limit risk against a real vault.
 assert_keyvault_credential_flow() {
   local first_sdk_line msi_hits
-  # NOT head -1: the harness's own readiness-probe curls in start_keyvault_double land
-  # earlier in the log and are also (trivially) bearer=false, which would make this pass
-  # for the wrong reason regardless of the Control Plane's actual behavior. Filtering to
-  # the SDK's own user-agent isolates the first request that genuinely came from it.
+  # Not head -1: the harness's readiness probes land earlier and are also bearer=false.
+  # Filter to the SDK's user-agent.
   first_sdk_line="$(grep 'User-agent=\[azsdk-' "$KEYVAULT_REQUEST_LOG" | head -1)"
   [[ -n "$first_sdk_line" ]] || die "no request from the Control Plane's SDK ever reached the vault"
   [[ "$first_sdk_line" == *"bearer=false"* ]] \
     || die "the Control Plane's first request to the vault was not unauthenticated: $first_sdk_line"
-  # Same reasoning: the readiness probe also hits /msi/token (bare, no query string), so a
-  # pattern that does not require one silently over-counts by exactly one. Only the SDK's
-  # own call carries ?api-version=...&resource=....
+  # Same reason: the readiness probe hits bare /msi/token; only the SDK's call carries
+  # ?api-version=...&resource=....
   msi_hits="$(grep -cE '^GET /msi/token\?' "$KEYVAULT_REQUEST_LOG" || true)"
   [[ "$msi_hits" -eq 1 ]] \
     || die "the managed-identity token endpoint was hit $msi_hits time(s); expected exactly 1 (the credential should cache and reuse the token, not re-fetch it per operation)"
   ok "credential flow: the Control Plane's first vault request carried no Authorization, and the managed-identity token was fetched exactly once and reused for every operation since"
 }
 
-# ── The single most important behavioral requirement of the Key Vault CA backend: an
-# unreachable vault must NEVER fall back to local signing. Stop the double (the CP stays
-# up) and attempt a session. A bare rc!=0 also holds for an unrelated failure (e.g. an
-# ungranted login or the wrong node), so that is not what this scenario turns on - the
-# two assertions below it are, because each is checked against a party other than the
-# SSH client itself: the vault's own counter (it cannot have been reached without moving)
-# and whether a certificate was actually issued for the new session (see
-# certificate_issued_for_session - NOT "did a recording appear", which is created
-# regardless of inner-leg outcome and was this scenario's own bug the first time a real
-# jar exercised it). Fault-inject by pointing NODE_LOGIN/NODE_NAME at a login that was
-# never going to work: rc!=0 still holds, but both of those load-bearing checks then
-# correctly find nothing wrong, exposing that a bare rc!=0 check would have passed for
-# the wrong reason.
+# The key Key Vault requirement: an unreachable vault must NEVER fall back to local
+# signing. Stop the double (the CP stays up) and attempt a session. A bare rc!=0 also holds
+# for an unrelated failure (ungranted login, wrong node), so the verdict rests on two
+# checks against parties other than the SSH client: the vault's sign counter and whether a
+# certificate was issued for the new session (certificate_issued_for_session, not "did a
+# recording appear"). Pointing NODE_LOGIN/NODE_NAME at a login that cannot work keeps rc!=0
+# but makes both checks find nothing wrong, showing a bare rc!=0 check passes wrongly.
 assert_keyvault_fail_closed() {
   log "fail-closed: stopping the Key Vault double; a NEW session on the Key-Vault-backed CA must fail closed, never fall back to local"
   local before_signs before_sessions out rc=0
@@ -1897,31 +1742,18 @@ assert_keyvault_fail_closed() {
   [[ "$(certificate_issued_for_session "$sid")" == no ]] \
     || die "a certificate WAS issued for session $sid even though the Key Vault double was stopped"
 
-  # Corroborating only: names the failure as Key-Vault-specific rather than merely
-  # confirming the two checks above. Not what the scenario turns on - this string is owned
-  # by ControlPlane's io.sessionlayer.controlplane.ca.backend.azure.AzureKeyVaultSigner
-  # .KeyVaultSigningException message text, not a contract this repo controls, so its
-  # absence still fails loudly here, but a change to it should not need touching this
-  # scenario's verdict - update the string, not the check's shape, when it moves.
+  # Corroborating only: names the failure as Key-Vault-specific. The string is
+  # AzureKeyVaultSigner.KeyVaultSigningException's message, owned by ControlPlane; when it
+  # moves, update the string, not the check.
   grep -q "Key Vault signing failed for key" "$WORKDIR/cp.log" \
     || die "cp.log shows no Key-Vault-specific signing failure (corroborating check) - the session failed, but not visibly for the Key Vault reason"
   ok "fail-closed: with the Key Vault double down, the new session failed closed (rc=$rc); sign count unchanged ($before_signs); no certificate issued for session $sid; the Control Plane never fell back to local"
 }
 
-# ── the AWS KMS leg ──────────────────────────────────────────────────────────
-# The same claim the Key Vault leg makes, for the other key service: the Control Plane has
-# been booted with sessionlayer.ca.aws.* set since start_cp, and everything above - the
-# whole first install, several real sessions, the audit searches, and an entire rotation
-# onto a DIFFERENT key service - has run without it making one KMS call. Asserted rather
-# than read off a log afterwards, because an eager future change (resolving a CA's public
-# key at startup for some new health probe, say) would move these counts and nothing else
-# in the suite would notice.
-# The redirect's only runtime trace. Once the process is up an endpoint override is
-# otherwise invisible - no field on the CA, nothing in the certificates it signs - so an
-# operator inspecting a running Control Plane has no other way to learn that its KMS calls,
-# and the credentials signing them, are going somewhere the region did not choose. A startup
-# line nobody ever checks is indistinguishable from one that was never emitted, which is why
-# this is asserted rather than left for a human to notice.
+# The redirect's only runtime trace: once up, an endpoint override shows nowhere (no CA
+# field, nothing in the certificates), so this startup warning is the only way an operator
+# learns KMS calls and their credentials go somewhere the region did not choose. Asserted,
+# since a line nobody checks may as well not exist.
 assert_kms_endpoint_override_is_logged() {
   grep -q "AWS KMS calls are redirected to $KMS_ENDPOINT by sessionlayer.ca.aws.endpoint-override" "$WORKDIR/cp.log" \
     || die "the Control Plane logged no warning that its KMS endpoint is overridden - the redirect would leave no runtime trace at all; see $WORKDIR/cp.log"
@@ -1941,28 +1773,21 @@ assert_kms_untouched_before_rotation() {
   ok "the Control Plane made zero KMS calls while configured for KMS but not yet rotated onto it (0 signatures; $KMS_BASELINE_GETPUBKEY GetPublicKey, all the harness's own)"
 }
 
-# Adoption is a ROTATION for the same reason it is on Key Vault: a KMS-held private key
-# cannot be imported, so the CA moves onto a new key rather than migrating its old one,
-# with the trust-distribution consequences that follow (redistribute_trust_for_kms_ca).
-#
-# The CA rotated here is already on Key Vault, so this is a key-service-to-key-service
-# rotation rather than local -> KMS, and that is the stronger claim: no part of the path
-# can be satisfied by a database-held private key that was simply left in place, because
-# there has not been one since the Key Vault rotation above.
+# Adoption is a ROTATION, as on Key Vault: a KMS-held key cannot be imported, so the CA moves
+# onto a new key (trust distribution: redistribute_trust_for_kms_ca). The CA is already on
+# Key Vault, so this is key-service to key-service, the stronger claim: no part of the path
+# can be satisfied by a database-held private key left in place.
 adopt_session_ca_onto_kms() {
-  # Read before the operator phase opens - docker is deliberately unavailable inside one,
-  # and this is a harness assertion rather than anything an operator does.
+  # Read before the operator phase opens: docker is unavailable inside one.
   KMS_PUBKEYS_BEFORE_ADOPTION="$(kms_get_public_key_count)"
   operator_step "rotate the session CA onto AWS KMS" rest-only
   local D="$WORKDIR/kms" session_ca_id rotated backend state ref pubkey fp outgoing drain code
   mint_admin_token
 
-  # The kind's outgoing CA - the local key, outgoing since the Key Vault promotion - is
-  # retired before the session CA rotates again. A normal drain waits until certificates
-  # the key signed can no longer be valid: 5 minutes for the session CA, counted from its
-  # demotion. The run gets here sooner than that, so the drain the Control Plane refuses
-  # (409) is followed by a forced one rather than five idle minutes; no live session holds
-  # a certificate from that key by now.
+  # Retire the outgoing local CA before rotating again. A normal drain waits until its
+  # certificates can no longer be valid (5 minutes for the session CA from demotion), which
+  # this run has not reached, so the CP's refusal (409) is followed by a forced drain; no
+  # live session holds a certificate from that key.
   outgoing="$(ca_id_in_state session outgoing)"
   [[ -n "$outgoing" ]] || die "no outgoing session CA after the Key Vault promotion: $(api_ok GET /v1/cas)"
   drain="$(api POST "/v1/cas/$outgoing/drain")"; code="$(tail -1 <<<"$drain")"
@@ -2020,20 +1845,11 @@ promote_kms_session_ca() {
   ok "the KMS-backed session CA is active; the Key-Vault-backed CA is outgoing"
 }
 
-# The headline claim of this leg: a real SSH session, through the real Gateway, to the real
-# node, whose inner-leg certificate was signed by a CA key held in KMS.
-#
-# Success alone is not the proof - a Control Plane that quietly kept signing with a key it
-# already held would look identical from the client's side - so the load-bearing assertions
-# are two counters read from the request log of the KMS endpoint itself: the adoption
-# GetPublicKey (the single read this seam performs) and a successful Sign across the session.
-#
-# There is a second, weaker argument available here - the Key Vault double is already
-# stopped by the time this runs, so a session that succeeds cannot be vault-signed - and it
-# is deliberately NOT what this turns on. That argument is a property of the order the
-# scenarios happen to run in, which the next person to add a scenario is free to change
-# without ever reading this comment. The counters are a property of what KMS was actually
-# asked to do, so they keep meaning the same thing in any order.
+# The headline claim: a real session whose inner-leg certificate was signed by a KMS key.
+# Success alone is not the proof (a CP quietly signing with a key it already held looks the
+# same), so the assertions are two counters from the KMS request log: the adoption
+# GetPublicKey and a successful Sign across the session. The Key Vault double being
+# stopped by now is deliberately not relied on: it depends on scenario order.
 assert_kms_backed_session() {
   local before after pubkeys
   pubkeys="$(kms_await_count kms_get_public_key_count $((KMS_PUBKEYS_BEFORE_ADOPTION + 1)))" \
@@ -2045,31 +1861,23 @@ assert_kms_backed_session() {
   ok "KMS-backed session ran on the real node; KMS's sign count increased ($before -> $after) and its adoption read is recorded ($KMS_PUBKEYS_BEFORE_ADOPTION -> $pubkeys)"
 }
 
-# The guard the whole backend rests on: every signature KMS returns is verified locally
-# against the pinned public key before it is trusted, which is what turns "the KMS key is
-# pinned" from a documented intent into an enforced one. A permanent scenario, run every
-# time, so it is proven at the real network and JVM boundary rather than by a unit test
-# over a mocked client - the Azure backend's equivalent is permanent for the same reason,
-# and the two guards protect the same property.
+# The guard the backend rests on: every KMS signature is verified locally against the
+# pinned public key, which makes "the key is pinned" enforced. Permanent, so it is proven
+# at the real network/JVM boundary (as for Azure).
 #
-# The fault is injected by re-creating local-kms with a seed file that imports a freshly
-# generated keypair under the pinned key id: the pinned ARN now names a DIFFERENT keypair,
-# so the reference the CA is anchored to resolves, and answers, and signs - with the wrong
-# key. Against real KMS this is the shape an alias repoint
-# produces, which is why the key-reference grammar refuses aliases outright; here it is the
-# nearest faithful reproduction, because KMS asymmetric key material never rotates in place.
+# The fault: re-create local-kms with a seed importing a fresh keypair under the pinned key
+# id, so the pinned ARN names a DIFFERENT keypair and resolves, answers and signs with the
+# wrong key. Real KMS shows this on an alias repoint (which the key-reference grammar
+# refuses); KMS key material never rotates in place, so this is the nearest reproduction.
 #
-# Note what is deliberately NOT the discriminator. The session fails, but so does an
-# ungranted login. KMS is reached and does sign, so an unchanged sign count would prove
-# nothing either - the count going UP is what separates this from the unreachable case
-# below. What identifies the pinned-key check as the thing that refused is the cp.log grep,
-# and here that grep is load-bearing rather than corroborating.
+# The failed session does not discriminate (an ungranted login fails too), and the sign
+# count only separates this from the unreachable case below by going UP. What identifies
+# the pinned-key check is the cp.log grep, load-bearing here.
 assert_kms_wrong_key_rejected() {
   log "flipping the pinned KMS ARN onto different key material; a NEW session must be refused and no certificate issued"
   local pinned_arn="$KMS_KEY_ARN" pinned_spki="$KMS_PUBKEY_SPKI_B64" key_id="${KMS_KEY_ARN##*/}"
 
-  # A new container starts with an empty key store, so the seed is the only key it holds.
-  # The request log in front of it is untouched by the swap.
+  # The new container's only key is the seed; the request log in front is untouched.
   local seed="$WORKDIR/kms/impostor-seed.yaml"
   openssl ecparam -name prime256v1 -genkey -noout -out "$WORKDIR/kms/impostor.pem" 2>/dev/null \
     || die "could not generate the impostor P-256 key"
@@ -2088,8 +1896,7 @@ assert_kms_wrong_key_rejected() {
   [[ "$KMS_PUBKEY_SPKI_B64" != "$pinned_spki" ]] \
     || die "the re-created key carries the SAME public key as the pinned one - no fault was injected and this scenario would prove nothing"
 
-  # Read after the swap, so the count below can only move for a Sign made against the
-  # impostor.
+  # Read after the swap, so the count can only move for a Sign against the impostor.
   local before_signs after_signs before_sessions out rc=0
   before_signs="$(kms_sign_count)"
   mint_admin_token
@@ -2102,14 +1909,11 @@ assert_kms_wrong_key_rejected() {
   after_signs="$(kms_await_count kms_sign_count $((before_signs + 1)))" \
     || die "KMS was never asked to sign ($before_signs -> $after_signs) - the session failed before reaching it, so this run says nothing about the pinned-key check"
 
-  # LOAD-BEARING, unlike the same-shaped grep in assert_kms_fail_closed: there the container
-  # is stopped and the flat sign count independently proves KMS was never reached, so the log
-  # line only corroborates. Here the session genuinely fails AND KMS genuinely signs, so
-  # nothing else tells "the pinned-key check caught it" apart from "the session failed for an
-  # unrelated reason". The string is owned by ControlPlane's AwsKmsSigner and is known to
-  # drift; the message around it carries an account-redacted ARN
-  # (arn:aws:kms:<region>:***:key/<id>), so match the reason and never a full ARN. If this
-  # ever starts failing, re-read that class fresh before assuming the guard broke.
+  # Load-bearing, unlike in assert_kms_fail_closed (stopped KMS, flat sign count): KMS is
+  # reached and signs, so only this grep tells the pinned-key check from an unrelated
+  # failure. The string is owned by ControlPlane's AwsKmsSigner and known to drift; match
+  # the reason, never the account-redacted ARN around it. If it stops matching, re-read
+  # that class first.
   grep -q "returned signature does not verify against the pinned public key" "$WORKDIR/cp.log" \
     || die "cp.log shows no pinned-key verification failure - the session failed, but this scenario cannot tell whether the guard caught it or something unrelated did"
 
@@ -2130,14 +1934,11 @@ assert_kms_wrong_key_rejected() {
   ok "a normal session succeeded immediately after restoring KMS to a correctly-pinned key"
 }
 
-# The most important behavioural requirement of the KMS backend: an unreachable KMS must
-# NEVER fall back to local signing. KMS is stopped outright (kms_stop), so the SDK gets a
-# connection refused rather than a slow timeout. A bare rc!=0 is not what this scenario
-# turns on - an ungranted login or a wrong node name produces one too - the two checks
-# below are, and each is judged against a party other than the ssh client: KMS's request
-# log, whose sign count cannot move while KMS is down, and whether a certificate was
-# actually issued for the session the attempt created (see certificate_issued_for_session;
-# NOT "did a recording appear", which happens regardless of the inner leg's outcome).
+# An unreachable KMS must NEVER fall back to local signing. KMS is stopped (kms_stop), so
+# the SDK gets a connection refused, not a slow timeout. A bare rc!=0 also holds for an
+# ungranted login or wrong node, so the verdict rests on two checks against parties other
+# than the ssh client: the KMS request log's sign count, and whether a certificate was
+# issued for the new session (certificate_issued_for_session).
 assert_kms_fail_closed() {
   log "stopping KMS; a NEW session on the KMS-backed CA must fail closed, never fall back to local"
   local before_signs before_sessions out rc=0
@@ -2146,9 +1947,8 @@ assert_kms_fail_closed() {
   before_sessions="$(session_ids)"
 
   kms_stop
-  # The request log is a file on the host, so it outlives the stopped (or pruned)
-  # container. It must already hold this run's earlier calls, or the flat count below
-  # would be reading nothing rather than reading no new signature.
+  # The log is a host file and outlives the container; it must already hold earlier calls,
+  # or the flat count below reads nothing rather than no new signature.
   [[ -s "$KMS_REQUEST_LOG" ]] || die "the KMS request log is empty - the counter below would have nothing to read"
 
   out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo KMSDOWN_SHOULD_NOT_RUN')" || rc=$?
@@ -2174,14 +1974,10 @@ assert_kms_fail_closed() {
   restore_kms_and_run_a_session
 }
 
-# Without this, "the session failed" cannot be told apart from "the harness broke", which
-# is the same reason the Key Vault leg restores its double and runs a session immediately
-# after faulting it.
-#
-# Recovery here is a second adoption onto a fresh key, which is what the loss of a real KMS
-# key would force an operator to perform - and what a pruned container, re-created with an
-# empty key store, forces here. Every assertion is the same function the first adoption
-# used, so a recovery that only half worked fails identically.
+# Without this, a failed session cannot be told from a broken harness (as in the Key Vault
+# leg). Recovery is a second adoption onto a fresh key, as losing a real KMS key would force
+# an operator to do, and as a pruned container with an empty key store forces here. It reuses
+# the first adoption's assertions, so a half recovery fails identically.
 restore_kms_and_run_a_session() {
   log "restarting KMS and re-adopting: this leg has to end able to run a normal session, or the failure above proves nothing"
   kms_restart_with_fresh_key
@@ -2193,14 +1989,13 @@ restore_kms_and_run_a_session() {
   ok "KMS recovered: a fresh key was adopted over REST and a normal session ran on it"
 }
 
-# ── Two Control Plane replicas on one database (W-63, Q-6). A lock or quarantine an operator
-# creates on one replica has to reach a Gateway whose lock feed is served by the other: a
-# replica pushes its own writes at once, and every stream also gets a database resync at least
-# every 10 s, which is what carries a write made elsewhere. Replica B starts with the same
-# configuration as A, and the Gateway is re-pointed at a load balancer (cp-lb/failover_proxy.py)
-# that sends every connection to B while B is up. The operator's REST calls go to A. The load
-# balancer's log shows which replica each Gateway connection reached, so "the Gateway streams
-# from B" is checked, not assumed.
+# Two CP replicas on one database (W-63, Q-6). A lock or quarantine created on one replica
+# must reach a Gateway whose lock feed the other serves: a replica pushes its own writes at
+# once, and every stream gets a database resync at least every 10 s, which carries writes
+# made elsewhere. Replica B has A's configuration and the Gateway is re-pointed at a load
+# balancer (cp-lb/failover_proxy.py) sending every connection to B while it is up; REST
+# calls go to A. The balancer's log shows which replica each connection reached, so
+# "streams from B" is checked, not assumed.
 start_cp_replica_behind_lb() {
   log "replicas: starting Control Plane replica B on the same database (mTLS :$FS_CP_B_MTLS_PORT, REST :$FS_CP_B_REST_PORT)"
   launch_cp "$FS_CP_B_MTLS_PORT" "$FS_CP_B_REST_PORT" "$WORKDIR/cp-b.log"
@@ -2320,14 +2115,13 @@ assert_quarantine_across_replicas() {
   ok "replicas: the quarantine on replica A ended the live session through replica B in ${HA_QUARANTINE_TEARDOWN_SECS}s, refused a new one, and its release on A let sessions through again"
 }
 
-# ── NFR-1 / W-66: losing one Control Plane replica drops no session and blocks no new one.
-# Replica B, which the Gateway's lock feed and RPCs reach, is killed outright with a session
-# live. The session must keep running; a new session must establish within 10s, through the
-# load balancer's fallback to A; and a lock created on A, the survivor, must still tear down
-# the session that started while the Gateway was streaming from B. This also leaves a single
-# replica for the cases after it: the CP-down case kills A and expects nothing left to answer.
-# What the Gateway's lock feed and teardown paths logged, and what replica A holds, for a
-# failure of the leg below.
+# NFR-1 / W-66: losing one CP replica drops no session and blocks no new one. Replica B,
+# which the Gateway reaches, is killed with a session live. The session must keep running; a
+# new one must establish within 10s via the balancer's fallback to A; and a lock on A must
+# still tear down the session that started while streaming from B. This leaves one replica
+# for later cases: the CP-down case kills A and expects nothing left to answer.
+# Diagnostics for a failure of the leg below: the Gateway's lock feed and teardown logs, and
+# replica A's locks.
 replica_kill_diagnostics() {
   printf -- '--- gateway.log (lock feed and teardowns) ---\n'
   grep -E 'lock_snapshot|lock_added|lock_removed|lock_feed|torn|terminat|grant_expired|idle_timeout|session_deadline|policy_denied' \
@@ -2388,13 +2182,12 @@ print(json.dumps({"target": {"nodeIds": [sys.argv[1]]}, "reason": "fullstack: lo
   ok "replicas: with replica B killed, the live session kept running ($before_ticks -> $after_ticks ticks), a new session established in ${HA_KILL_NEW_SESSION_SECS}s through replica A, and a lock on A ended the session in ${HA_KILL_LOCK_TEARDOWN_SECS}s"
 }
 
-# ── FR-AUTH-1 / FR-AUTH-5 (W-73): the one-time-passcode rung of the outer-leg ladder,
-# through the real Control Plane. An operator issues an OTP over REST; a stock OpenSSH client
-# that offers no key answers the Gateway's keyboard-interactive prompt with it, through
-# SSH_ASKPASS as a user typing it would, and the session runs. The same passcode is refused the
-# second time: it is single-use. A passcode that does not resolve falls through to the device
-# flow, which waits for a browser approval that never comes here, so the attempt is bounded by
-# `timeout` ($3 seconds) and the refusal is read from the Gateway's own record instead.
+# FR-AUTH-1 / FR-AUTH-5 (W-73): the one-time-passcode rung of the outer-leg ladder, through
+# the real CP. An operator issues an OTP over REST; a key-less OpenSSH client answers the
+# keyboard-interactive prompt with it via SSH_ASKPASS, and the session runs. The passcode is
+# single-use. One that does not resolve falls through to the device flow, which waits for a
+# browser approval that never comes, so the attempt is bounded by `timeout` ($3 seconds) and
+# the refusal is read from the Gateway's log.
 otp_attempt() {
   docker run --rm --network host -e SL_OTP="$1" --entrypoint sh "$CLIENT_IMAGE" -c "
     printf '#!/bin/sh\necho \"\$SL_OTP\"\n' > /askpass.sh && chmod 755 /askpass.sh && \
@@ -2463,18 +2256,16 @@ usercert_resolutions() {
     | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("items") or []))'
 }
 
-# ── FR-AUTH-1/FR-AUTH-5: the user-certificate rung, with the user-facing CA backed by Vault.
-# The operator mounts an SSH engine with its own CA key and a role users sign their own keys
-# on (vault_user_ca_mount), and moves the user-facing CA onto it over REST; the CP must then
-# serve the mount's key as the user CA. A user logs in to Vault with userpass and signs a
-# fresh key that was never pinned. Vault writes the key id (userpass-<name>); the CP maps it
-# to the identity through sessionlayer.ca.vault.user-cert.key-id-pattern.
+# FR-AUTH-1/FR-AUTH-5: the user-certificate rung, with the user-facing CA backed by Vault.
+# The operator mounts an SSH engine and a role (vault_user_ca_mount) and moves the user CA
+# onto it over REST. A user logs in to Vault with userpass and signs a never-pinned key;
+# Vault writes the key id (userpass-<name>) and the CP maps it to the identity through
+# sessionlayer.ca.vault.user-cert.key-id-pattern.
 #
-# The same certificate is refused before the adoption and accepted after it, so the adoption
-# is what made it trusted. With it, the Gateway must record the UserCert method for the
-# mapped identity and the CP its usercert.resolve. A certificate for the same key from a
-# second mount on the same Vault is still refused: trust is the adopted mount's key, not the
-# Vault server.
+# The same certificate is refused before the adoption and accepted after, so the adoption
+# made it trusted; the Gateway must record the UserCert method and the CP its
+# usercert.resolve. A certificate from a second mount on the same Vault is still refused:
+# trust is the adopted mount's key, not the Vault server.
 assert_vault_user_cert_login() {
   log "user certificate: a user signs their own key in Vault, which backs the user-facing CA, and logs in with it"
   local D="$WORKDIR/vault" password user_token listing user_ca_id rotated served vault_line outgoing
@@ -2564,12 +2355,11 @@ for ca in json.load(sys.stdin).get("items") or []:
   ok "user certificate: refused before the user-facing CA moved onto Vault; after it, a key the user signed in Vault logged in as $CLIENT_IDENTITY (key id userpass-$CLIENT_IDENTITY) with no pin; a certificate from another mount on the same Vault was refused"
 }
 
-# ── FR-AUTH-5: FIDO2 user certificates. The user signs a security-key public key of each
-# type in Vault - an ecdsa-sk and an ed25519-sk key on the software authenticator, touch
-# required as a FIDO2 key is by default - and logs in with the certificate alone. The client
-# must produce a FIDO assertion for the certificate's key, which the Gateway verifies; the
-# CP resolves the certificate through the Vault-backed user CA (assert_vault_user_cert_login
-# moved it there) to the identity it maps from the key id.
+# FR-AUTH-5: FIDO2 user certificates. The user signs an ecdsa-sk and an ed25519-sk key
+# (software authenticator, touch required) in Vault and logs in with the certificate alone.
+# The client must produce a FIDO assertion for the certificate's key, which the Gateway
+# verifies; the CP resolves the certificate through the Vault-backed user CA
+# (assert_vault_user_cert_login moved it there) to the identity mapped from the key id.
 assert_sk_user_cert_login() {
   log "FIDO2 user certificate: security keys the user signed in Vault log in through the Vault-backed user CA"
   local D="$WORKDIR/fido2" type key listing marker before after resolved_before out rc
@@ -2597,9 +2387,8 @@ assert_sk_user_cert_login() {
       || die "the CP recorded no successful usercert.resolve for the $type certificate"
   done
 
-  # Without a touch: a key enrolled with no-touch-required signs without the user-presence
-  # flag. Its certificate grants no no-touch-required extension, and the Gateway refuses such
-  # a signature on every security-key path, as sshd does by default, before asking the CP.
+  # A no-touch-required key signs without the user-presence flag; the Gateway refuses that
+  # on every security-key path, as sshd does by default, before asking the CP.
   key="$D/user-ecdsa-sk-no-touch"
   enrol_security_key ecdsa-sk "$key" -O no-touch-required
   vault_sign_user_key "$VAULT_USER_TOKEN" "$VAULT_USER_MOUNT" "$key.pub" "$key-cert.pub"
@@ -2616,12 +2405,11 @@ assert_sk_user_cert_login() {
   ok "FIDO2 user certificate: an ecdsa-sk and an ed25519-sk key, each signed by the user in Vault, logged in as $CLIENT_IDENTITY with the certificate and a FIDO assertion; a no-touch key's certificate was refused by the Gateway for missing user presence"
 }
 
-# ── The IdP-groups leg: SSH authorization by the Control Plane's own group snapshot ──
-# Group membership for SSH comes from what the configured IdP asserted at the last sign-in
-# of that identity the Control Plane saw - the sign-in that approves a device-flow login, or
-# an IdP bearer on the REST API, as the Dashboard sends - and never from the Gateway. This
-# leg points the Control Plane at an OpenID Provider double (idp/oidc_double.py) whose
-# users' groups it fixes, and takes each path to a decision on the real data path:
+# The IdP-groups leg: SSH authorization by the CP's own group snapshot. Membership comes
+# from what the IdP asserted at that identity's last sign-in the CP saw (a device-flow
+# approval, or an IdP bearer on the REST API as the Dashboard sends), never from the
+# Gateway. The CP is pointed at an OpenID Provider double (idp/oidc_double.py) with fixed
+# groups, and each path is taken to a decision on the real data path:
 #
 #   1. a device-flow sign-in captures alice's groups, and a group allow lets her in
 #   2. the same for mallory, whose second group a group deny refuses
@@ -2633,16 +2421,14 @@ assert_sk_user_cert_login() {
 #   6. a snapshot going stale ends a live shell under an existing group lock, with no new
 #      lock, and refuses new logins until a fresh sign-in
 #
-# What each user's membership was is asserted three ways: from GET /v1/group-snapshots,
-# from the groups.snapshot.capture audit event (where it came from, and when the IdP
-# asserted it) and from the authz.decision audit event (group_membership and the
-# unknown-membership flags). Every teardown is asserted from the end reason GET
-# /v1/sessions records.
+# Membership is asserted three ways: GET /v1/group-snapshots, the groups.snapshot.capture
+# audit event (source and IdP assertion time) and the authz.decision audit event
+# (group_membership and the unknown-membership flags). Every teardown is asserted from the
+# end reason GET /v1/sessions records.
 #
-# The Control Plane is restarted with OIDC enabled for this leg rather than from boot: the
-# legs before it then run against exactly the Control Plane they always have, and
-# end_groups_leg restarts it once more without any of it for the legs after. Step 6 needs
-# its own restart regardless, for a snapshot TTL short enough to expire inside a run.
+# The CP is restarted with OIDC for this leg, not from boot, so earlier legs run against the
+# CP they always have; end_groups_leg restarts it without OIDC for later legs. Step 6 needs
+# its own restart for a snapshot TTL short enough to expire inside a run.
 
 groups_identity() { printf '%s@%s' "$1" "$IDP_DOMAIN"; }
 
@@ -2665,10 +2451,10 @@ groups_cp_flags() {
   if [[ -n "${1:-}" ]]; then CP_EXTRA_FLAGS+=("--sessionlayer.groups.snapshot-ttl=$1"); fi
 }
 
-# Restarts the Control Plane on its own ports with CP_EXTRA_FLAGS, logging to $1, and waits
-# until the Gateway's lock feed has resynced from the new process: before that, a lock
-# created over REST could not reach a live session yet. The count is taken once the old
-# process has exited, so only the new one can raise it.
+# Restarts the CP on its own ports with CP_EXTRA_FLAGS, logging to $1, and waits for the
+# Gateway's lock feed to resync from the new process (until then a lock created over REST
+# cannot reach a live session). The count is taken after the old process exits, so only the
+# new one can raise it.
 restart_cp() {
   local log_file="$1" deadline synced
   kill "$CP_PID" 2>/dev/null || true
@@ -2693,8 +2479,8 @@ restart_cp() {
   mint_admin_token
 }
 
-# What the Gateway's lock feed did, the locks in force, and what the Control Plane recorded
-# about the leg's users, for a failure in the IdP-groups leg.
+# Diagnostics for a failure in this leg: lock feed activity, locks in force, and the CP's
+# audit record for the leg's users.
 groups_diagnostics() {
   local user
   printf -- '--- gateway.log (lock feed, teardowns, device flow) ---\n'
@@ -2737,10 +2523,10 @@ start_idp_double() {
   done
 }
 
-# Rules on the node's label for login $NODE_LOGIN: the group allow, and an allow by name
-# for bob and dave. The group deny step 2 needs exists only during step 2: under the default
-# stale policy a deny naming a group applies to every identity whose membership is unknown,
-# so for as long as it exists it would also refuse dave (step 5), who has never signed in.
+# Rules on the node's label for login $NODE_LOGIN: the group allow, and an allow by name for
+# bob and dave. The step 2 group deny exists only during step 2: under the default stale
+# policy a group deny applies to every identity with unknown membership, so it would also
+# refuse dave (step 5), who has never signed in.
 create_groups_rule() {
   local name="$1" effect="$2" selector="$3" created
   created="$(api_ok POST /v1/rules "$(NAME="$name" EFFECT="$effect" SELECTOR="$selector" LOGIN="$NODE_LOGIN" python3 -c '
@@ -2789,9 +2575,8 @@ start_groups_leg() {
   groups_cp_flags ""
   GROUPS_CP_LOG="$WORKDIR/cp-groups.log"
   restart_cp "$GROUPS_CP_LOG"
-  # The verification page answers 404 while OIDC is off, and its CSP lets the code form
-  # submit towards the IdP's origin only once the Control Plane has read the IdP's
-  # discovery document: a 200 naming the double's origin is "enabled, and reading the double".
+  # The page answers 404 while OIDC is off, and its CSP names the IdP's origin only once
+  # the CP has read the discovery document: a 200 naming the double means enabled and reading.
   headers="$(curl -s -D - -o /dev/null "$CP_REST/v1/auth/verify")"
   grep -q '^HTTP/[0-9.]* 200' <<<"$headers" && grep -qi "form-action 'self' $IDP_ISSUER" <<<"$headers" \
     || die "the Control Plane's device-flow verification page is not enabled against the OIDC double:\n$headers\n$(groups_diagnostics)"
@@ -2949,10 +2734,9 @@ print(("ok " if ok else "mismatch ") + json.dumps(s, sort_keys=True))')"
     || die "GET /v1/group-snapshots?identity=$identity is not source=$2 state=${3:-} groups=[${4:-}]: $verdict\n$(groups_diagnostics)"
 }
 
-# Presents a fresh ID token for $1 from the double as a bearer on a REST call. The caller
-# holds no RBAC role, so the call itself is expected to be refused; the capture happens
-# while the token is authenticated, before any refusal. A 401 would mean the token was
-# never accepted.
+# Presents a fresh ID token for $1 as a bearer on a REST call. The caller has no RBAC role,
+# so the call is expected to be refused (403); the capture happens once the token is
+# authenticated. A 401 would mean it was never accepted.
 present_idp_bearer() {
   local user="$1" token code
   token="$(curl -sf "$IDP_ISSUER/mint?user=$user")" || die "the OIDC double minted no token for $user"
@@ -2962,9 +2746,8 @@ present_idp_bearer() {
     || die "an IdP bearer for $user got HTTP $code from GET /v1/locks, expected 403 (authenticated, no role): $(cat "$WORKDIR/groups/bearer-$user.out")\n$(groups_diagnostics)"
 }
 
-# A keyboard-interactive login: an empty one-time passcode starts the device flow, and
-# OpenSSH prints the Gateway's verification URL and code as it prints any
-# keyboard-interactive instruction, so no terminal is needed to read them. Runs $1 on the
+# A keyboard-interactive login: an empty passcode starts the device flow, and OpenSSH prints
+# the verification URL and code as an instruction, so no terminal is needed. Runs $1 on the
 # node; output to $2. Sets DEVICE_PID.
 device_flow_ssh() {
   local cmd="$1" out="$2" name="$3"
@@ -2991,9 +2774,8 @@ await_device_code() {
     || die "the device-flow login names '$uri' to open, not the Control Plane's $CP_REST/v1/auth/verify: $(cat "$out")"
 }
 
-# The browser half of a device-flow login, as curl with one cookie jar: enter the code on
-# the Control Plane's verification page, follow its redirect to the double, which signs in
-# $1 (named by login_hint, as a user would type it), follow the double back to the
+# The browser half of a device-flow login, as curl with one cookie jar: enter the code, follow
+# the redirect to the double (which signs in $1 by login_hint), follow it back to the
 # callback, and approve on the confirmation page that names who is signed in.
 browser_approve() {
   local user="$1" code="$2" D="$WORKDIR/groups/browser-$1" jar resp authorize callback login token
@@ -3069,17 +2851,15 @@ sk_device_flow_ssh() {
   DEVICE_PID=$!
 }
 
-# ── FR-AUTH-10 with a FIDO2 key: alice offers an ecdsa-sk key nobody pinned, then signs in
-# through the device flow. The key's FIDO assertion verified before the flow started, so the
-# Control Plane pins that proven key on the ALLOW. Her next connection authenticates with the
-# security key alone: no prompt, no browser. Once the pin is revoked, the key alone is
-# refused again and a login offering it falls back to the device flow (never approved here;
-# its client is stopped once the code shows).
+# FR-AUTH-10 with a FIDO2 key: alice offers an ecdsa-sk key nobody pinned, then signs in
+# through the device flow. Its FIDO assertion verified before the flow, so the CP pins that
+# proven key on the ALLOW and her next connection authenticates by the key alone. Once the
+# pin is revoked the key alone is refused and a login offering it falls back to the device
+# flow (never approved here; its client is stopped once the code shows).
 #
-# Run for a touch-only key, the usual FIDO2 setup, and for one enrolled with
-# verify-required. Neither is a break-glass credential: a touch-only key stays an auto-pin
-# candidate even though break-glass is enabled, and the Control Plane is what refuses to pin
-# a key registered for break-glass.
+# Run for a touch-only key and a verify-required one. Neither is a break-glass credential: a
+# touch-only key stays an auto-pin candidate even with break-glass enabled, and it is the CP
+# that refuses to pin a key registered for break-glass.
 sk_auto_pin_after_device_flow() {
   local variant="$1" D="$WORKDIR/groups" alice key fp rc out pins pin_id origin before after enrol=()
   alice="$(groups_identity alice)"
@@ -3186,8 +2966,8 @@ assert_groups_bearer_capture() {
     || die "carol's pin login was refused after her IdP bearer was captured: $out\n$(groups_diagnostics)"
   await_decision "$carol" "$since" success fresh
 
-  # bob signs in the same way here: steps 4 and 5 need him known to be outside the locked
-  # groups, which a missing membership is not.
+  # Steps 4 and 5 need bob known to be outside the locked groups, which missing membership
+  # is not.
   present_idp_bearer bob
   await_snapshot_capture "$bob" "$since" rest_bearer dev
   ok "groups 3/6: carol was refused with membership missing and no snapshot; an IdP bearer captured [sre] (source rest_bearer) and the same pin login then ran on fresh membership"
@@ -3205,8 +2985,8 @@ assert_groups_lock_precision() {
   groups_await_end "$alice_pid" "$since" $((GROUPS_RESYNC_SECS + GROUPS_TEARDOWN_MARGIN_SECS)) "lock on group sre"
   GROUPS_LOCK_TEARDOWN_SECS=$GROUPS_ENDED_AFTER
   await_session_end_reason "$alice" locked
-  # The precision check outlasts a resync after the lock: the add and every resync carry
-  # the lock re-expanded to its members, so a wrong expansion has had both chances.
+  # Outlast a resync after the lock: the add and every resync carry the lock re-expanded to
+  # its members, so a wrong expansion has had both chances.
   while [[ $((SECONDS - since)) -le $((GROUPS_RESYNC_SECS + 3)) ]]; do sleep 1; done
   kill -0 "$bob_pid" 2>/dev/null || die "bob's shell ended under the lock on sre, a group he is not in: $(cat "$D/lock-bob.out")\n$(groups_diagnostics)"
   await_session_end_reason "$bob" live
@@ -3270,8 +3050,8 @@ assert_groups_stale_snapshot() {
   [[ $(( $(date +%s) + 2 )) -lt $stale_at ]] \
     || die "erin's snapshot was within 2s of going stale before her survival under the lock was established; the steps before it took too long to tell the two apart"
 
-  # Up to just before the TTL runs out she must still be live: whatever ends her after it
-  # is the snapshot going stale, since nothing else changes.
+  # She must stay live until just before the TTL runs out; anything ending her after is the
+  # snapshot going stale, since nothing else changes.
   while [[ $(date +%s) -lt $((stale_at - 1)) ]]; do sleep 1; done
   kill -0 "$erin_pid" 2>/dev/null || die "erin's shell ended before her snapshot went stale: $(cat "$D/stale-erin.out")\n$(groups_diagnostics)"
   while [[ $(date +%s) -lt $stale_at ]]; do sleep 0.2; done
@@ -3302,8 +3082,6 @@ assert_groups_stale_snapshot() {
   ok "groups 6/6: erin survived the lock on contractors while fresh; ${GROUPS_STALE_TEARDOWN_SECS}s after her snapshot's TTL ran out it ended her shell (endReason=locked, no new lock); a new login was refused on stale membership and allowed after a fresh bearer"
 }
 
-# Restarts the Control Plane exactly as every other leg runs it, removes the leg's rules,
-# stops the double, and proves the run's own identity still logs in.
 # Enrols a security key of type $1 on the software authenticator and writes it to $2 and
 # $2.pub, owned by this user. Further arguments go to ssh-keygen (-O options).
 enrol_security_key() {
@@ -3337,7 +3115,6 @@ for line in sys.stdin:
 print(int(total))'
 }
 
-# The alert a break-glass authentication raises.
 breakglass_alerts() { security_alerts breakglass_authenticated; }
 
 # Denied breakglass.resolve audit events for the operator with detail.reason $1, signature
@@ -3429,13 +3206,12 @@ print(items[0].get("status", "") if items else "")')" && [[ "$status" == finaliz
   done
 }
 
-# ── FR-ACC-6: break-glass, with the IdP down. The IdP-groups leg's OIDC double stops while
-# the Control Plane is still configured for it, so no one can sign in through the browser.
-# Break-glass resolves over the Gateway's mTLS plane to the Control Plane and needs no IdP.
+# FR-ACC-6: break-glass, with the IdP down. The groups leg's OIDC double stops while the CP
+# is still configured for it, so no browser sign-in is possible; break-glass resolves over
+# the Gateway's mTLS plane and needs no IdP.
 #
-# The operator registers three security keys over REST, all on the software authenticator: an
-# ecdsa-sk and an ed25519-sk key enrolled with verify-required, and an ecdsa-sk key with a
-# touch only. Then:
+# The operator registers three software-authenticator keys over REST: ecdsa-sk and
+# ed25519-sk enrolled with verify-required, and an ecdsa-sk with touch only. Then:
 # - the touch-only key is refused before the Control Plane is asked - no alert, no audit, no
 #   activation - because a break-glass signature must assert user verification;
 # - each verify-required key opens a session as the operator, whom no rule grants anything:
@@ -3469,10 +3245,10 @@ assert_break_glass() {
   done
   [[ -n "$touch_only_cred" ]] || die "registering the touch-only break-glass key returned no credential id"
 
-  # A registered break-glass key signing without user verification is what a stolen
-  # authenticator looks like. The Gateway refuses it and reports its flags; the Control
-  # Plane mints no token and records no activation, but audits the refusal against the
-  # credential and pages (breakglass_unverified, not breakglass_authenticated).
+  # A registered break-glass key signing without user verification looks like a stolen
+  # authenticator. The Gateway refuses it and reports the flags; the CP mints no token and
+  # records no activation, but audits the refusal against the credential and pages
+  # (breakglass_unverified, not breakglass_authenticated).
   alerts="$(breakglass_alerts)"; auth="$(breakglass_authentications fido2)"; pending="$(breakglass_activations pending)"
   unverified="$(security_alerts breakglass_unverified)"
   denials="$(breakglass_resolve_denials user_verification_missing 0x01 "$touch_only_cred")"
@@ -3560,6 +3336,8 @@ sys.exit(0 if any((e.get("detail") or {}).get("reason") == "LOCKED"
   ok "break-glass: with the IdP down, a touch-only key was refused unasked; verify-required ecdsa-sk and ed25519-sk keys each opened a time-boxed session with a finalized recording, one alert, one audit and one activation; a lock refused it but left its alert and activation; an offline code worked once; all 4 activations were reviewed"
 }
 
+# Restarts the CP as every other leg runs it, removes the leg's rules, stops the double,
+# and proves the run's own identity still logs in.
 end_groups_leg() {
   local id
   mint_admin_token
@@ -3572,14 +3350,12 @@ end_groups_leg() {
   ok "groups: the Control Plane is back on the configuration every other leg runs against, and $CLIENT_IDENTITY logs in"
 }
 
-# ── FR-AUTH-10 / FR-AUTH-11 (W-41): auto-pin, through the real Control Plane. A user with a
-# fresh key nobody pinned logs in with an OTP: the client signs with the key first (it resolves
-# no pin), then answers the passcode prompt, and the Control Plane pins that proven key on the
-# ALLOW. The next connection authenticates by the key alone, with no prompt. A Lock on the
-# identity denies the pinned key like any other credential and leaves the pin in place; the
-# operator then revokes the pin, and once the lock is gone the key no longer gets in without a
-# fresh login. That fresh login pins the key again as a NEW pin: a login never brings a revoked
-# pin back, so the revoked id stays off the list of live pins.
+# FR-AUTH-10 / FR-AUTH-11 (W-41): auto-pin, through the real CP. A user with a fresh
+# unpinned key logs in with an OTP: the client signs with the key first (no pin resolves),
+# then answers the passcode prompt, and the CP pins that proven key on the ALLOW. The next
+# connection authenticates by the key alone. A Lock on the identity denies the pinned key
+# but leaves the pin; once the operator revokes the pin and the lock is gone, the key needs a
+# fresh login. That login pins the key as a NEW pin: a revoked pin never comes back.
 autopin_attempt() {
   # $1 = key file, $2 = OTP ('' = publickey only, no prompt), $3 = command
   local methods="publickey" batch="-o BatchMode=yes"
@@ -3671,13 +3447,12 @@ print(json.dumps({"target": {"identities": [sys.argv[1]]}, "reason": "fullstack:
   ok "auto-pin: an OTP login pinned the proven key ($fp) and the reconnect was silent; a lock denied the pinned key and kept the pin; after the revoke the key needed a fresh login, which pinned it again as a new pin ($new_id, not the revoked $pin_id)"
 }
 
-# ── FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
-# SIGTERM the Gateway while a session is still running. With the shipped drain settings
-# (pre-drain grace 5s, deadline 30s) the session must end at the deadline, not before it
-# and not long after; the process must exit within the worst-case drain (80s with the
-# default upload timeout); and the drained session's recording must be finalized and open
-# with the customer key. The Gateway is then restarted on its persisted identity, since
-# the CP-down case after this still needs one.
+# FR-HA-7: a planned shutdown drains to a bounded deadline, proven on the real process.
+# SIGTERM the Gateway with a session running. With the shipped drain settings (pre-drain
+# grace 5s, deadline 30s) the session must end at the deadline, neither before nor long
+# after; the process must exit within the worst-case drain (80s with the default upload
+# timeout); and the session's recording must be finalized and open with the customer key.
+# The Gateway is then restarted on its persisted identity for the CP-down case.
 assert_sigterm_drain() {
   log "drain: SIGTERM the Gateway with a live session; it must end by the deadline and finalize its recording"
   local D="$WORKDIR" marker="DRAINED_$$" before recording="" ssh_pid sent deadline signed url decrypted
@@ -3821,11 +3596,11 @@ items = json.load(sys.stdin).get("items") or []
 print(sum(1 for e in items if (e.get("detail") or {}).get("principals") == os.environ["PRINCIPAL"]))'
 }
 
-# ── FR-ADDR-1 ProxyJump (experimental, off by default): `ssh -J gw deploy@web-01`. The Gateway
-# terminates the inner hop itself and presents a host certificate that the Control Plane's
-# host CA signs for the node. A client that trusts only that CA (an @cert-authority line,
-# StrictHostKeyChecking yes) verifies the hop with no trust-on-first-use; one that trusts any
-# other CA refuses it. The Gateway runs with ssh.proxy_jump.enabled only for this leg.
+# FR-ADDR-1 ProxyJump (experimental, off by default): `ssh -J gw deploy@web-01`. The Gateway
+# terminates the inner hop and presents a host certificate the CP's host CA signs for the
+# node. A client trusting only that CA (an @cert-authority line, StrictHostKeyChecking yes)
+# verifies the hop with no TOFU; one trusting another CA refuses it. ssh.proxy_jump.enabled
+# is on only for this leg.
 assert_proxy_jump() {
   log "ProxyJump: ssh -J through the Gateway, the inner hop verified against the host CA alone"
   local host_ca other_ca signed allowed denied lock_id deny_id deadline before after out rc marker="PROXYJUMP_OK_$$"
@@ -3904,18 +3679,17 @@ print(json.dumps({"name": "fullstack-proxyjump-deny",
   ok "ProxyJump: ssh -J ran a session through the Gateway's inner hop after an allowed hop decision; its host certificate, signed by the host CA for $NODE_NAME, was verified with no TOFU; an unregistered name, a locked identity and a deny rule were each refused at the hop decision with no certificate; a client trusting another CA refused the hop"
 }
 
-# ── With the real CP DOWN, a new session must fail CLOSED - never fail-open. LAST case
-# (it kills the CP). The full-stack proves this in a way MockCp cannot: a real dead decision plane.
-# ── the shipped systemd unit, with the privilege drop ────────────────────────
-# release#240: under the shipped unit with hardening.run_as_user set, a 1.0.0 Gateway
-# refused every session. It created what it keeps in its data directory as root, before
-# the drop, and the unit gives root no CAP_DAC_OVERRIDE, so neither the dropped process
-# nor a restarted root could use it. This leg runs a second Gateway the way a bare-metal
-# install does: the shipped unit file, unchanged but for this run's paths, started as
-# root under the unit's capability bounding set, binding a privileged port, and dropping
-# to a system user with the hardened profile. It has to record a session, start again on
-# the state it left, and renew its identity into the data directory after the drop.
-# Needs systemd and passwordless sudo; everything it installs is removed on exit.
+# With the real CP DOWN a new session must fail CLOSED, never fail-open. This is the LAST
+# case (it kills the CP) and proves what MockCp cannot: a really dead decision plane.
+#
+# release#240: under the shipped unit with hardening.run_as_user set, a 1.0.0 Gateway refused
+# every session: it created its data directory contents as root before the drop, and the
+# unit gives root no CAP_DAC_OVERRIDE, so neither the dropped process nor a restarted root
+# could use them. This leg runs a second Gateway as a bare-metal install does: the shipped
+# unit file (only paths changed), started as root under its capability bounding set,
+# binding a privileged port and dropping to a system user with the hardened profile. It
+# must record a session, restart on its state, and renew its identity after the drop.
+# Needs systemd and passwordless sudo; everything installed is removed on exit.
 SYSTEMD_UNIT="sl-fullstack-gateway-$$"
 SYSTEMD_USER="${FS_SYSTEMD_USER:-sl-fs-gateway}"
 SYSTEMD_USER_CREATED=""
@@ -3948,18 +3722,17 @@ install_systemd_gateway() {
     SYSTEMD_USER_CREATED=1
   fi
   SYSTEMD_INSTALLED=1
-  # ProtectHome=yes hides /home, where CI checks the repository out, so the binary, its
-  # config and the Control Plane's CA go under /run, root's, as /etc/sessionlayer is.
+  # ProtectHome=yes hides /home, where CI checks out, so the binary, config and CP CA go
+  # under /run, root's, as /etc/sessionlayer is.
   sudo install -d -m 0755 "$SYSTEMD_DIR"
   sudo install -m 0755 "$GATEWAY_BIN" "$SYSTEMD_DIR/sessionlayer-gateway"
   sudo install -m 0644 "$D/ca.pem" "$SYSTEMD_DIR/cp-mtls-ca.pem"
-  # installation/gateway.md's own step: `sudo install -d -m 0700 /var/lib/sessionlayer-gateway`.
+  # As in installation/gateway.md.
   sudo install -d -m 0700 "$SYSTEMD_DATA_DIR"
 
-  # The hardened profile of installation/gateway.md, this run's paths in place of
-  # /etc/sessionlayer and /var/lib/sessionlayer-gateway. The spool threshold is the small
-  # one, so a session spills ciphertext into the spool as run_as_user. A renew-ahead
-  # fraction of 0 renews at once, and then about once a minute, all after the drop.
+  # The hardened profile of installation/gateway.md with this run's paths. The small spool
+  # threshold makes a session spill ciphertext as run_as_user. A renew-ahead fraction of 0
+  # renews at once, then about every minute, all after the drop.
   CP_MTLS_ENDPOINT="$FS_GW_CP_MTLS_ENDPOINT" \
   CP_SERVER_NAME="$FS_GW_CP_SERVER_NAME" \
   GW_DATA_DIR="$SYSTEMD_DATA_DIR" \
@@ -3995,8 +3768,8 @@ PY
   # Root's and 0600, like a gateway.json that carries its enrolment token.
   sudo install -m 0600 "$D/gateway-systemd.json" "$SYSTEMD_DIR/gateway.json"
 
-  # The shipped unit file as it is. The drop-in names this run's binary, config and data
-  # directory, and turns the restart on failure off, so a failed start fails the leg.
+  # The shipped unit unchanged; the drop-in sets this run's paths and Restart=no, so a failed
+  # start fails the leg.
   sudo install -m 0644 "$GW_REPO/deploy/systemd/sessionlayer-gateway.service" \
     "/run/systemd/system/$SYSTEMD_UNIT.service"
   sudo install -d -m 0755 "/run/systemd/system/$SYSTEMD_UNIT.service.d"
@@ -4057,8 +3830,8 @@ assert_systemd_data_dir_private() {
   done
 }
 
-# A session through the systemd Gateway, its recording finalized and read with the
-# customer key. The output is over the spool threshold, so it spills to disk first.
+# A session through the systemd Gateway whose recording is finalized and read with the
+# customer key. The output exceeds the spool threshold, so it spills first.
 assert_systemd_session_records() {
   local marker="$1" D="$WORKDIR" before out recording="" deadline signed url decrypted
   mint_admin_token
@@ -4231,11 +4004,10 @@ $(printf '\033[32m========================================================\033[0
 EOF
 }
 
-# Under a hardened profile the recorder spills ciphertext to disk once a
-# session exceeds the (deliberately small) spool threshold. That spool MUST land in
-# a Landlock-allowed path (the data-dir), not /tmp - a /tmp spool would EACCES and,
-# in strict mode, tear the session down mid-flight. Force a spill with a large-output
-# session and assert it still succeeds; every non-hardened run skips this.
+# Under a hardened profile the recorder spills ciphertext to disk past the small spool
+# threshold. The spool must land in a Landlock-allowed path (the data-dir), not /tmp, which
+# would EACCES and, in strict mode, tear the session down. Forces a spill with a
+# large-output session; non-hardened runs skip it.
 assert_spill() {
   case "${FS_HARDENING:-off}" in
     full | seccomp) : ;;
@@ -4252,21 +4024,18 @@ assert_spill() {
 }
 
 
-# ── TOPOLOGY=agent: the outbound-agent leg ───────────────────────────────────
+# TOPOLOGY=agent: what the core topology cannot prove, a node the Gateway NEVER dials. The
+# Agent dials OUT and splices each dial-back to the sshd in its own container, and the CP's
+# view of the node's usability comes from a presence claim, not from anything probeable.
 #
-# What this topology proves that the core one structurally cannot: a node the Gateway
-# NEVER dials. The Agent dials OUT to the Gateway and splices each dial-back to the sshd
-# in its own container, and the Control Plane's view of whether that node is usable comes
-# from a presence claim rather than from anything anyone can reach out and probe.
-#
-# The health arc it walks is the whole point, and every value in it is asserted:
+# The health arc is asserted at every value:
 #   unhealthy - the Agent joined a name nobody registered, so the CP auto-created the node
-#               with NO host anchor. It holds a live control channel and is still unusable,
-#               because the Gateway never TOFUs. Presence alone must NOT read as healthy.
-#   healthy - after the anchor is repaired over REST, with owningGateway naming this
+#               with NO host anchor: live control channel, still unusable because the
+#               Gateway never TOFUs. Presence alone must NOT read as healthy.
+#   healthy   - after the anchor is repaired over REST, with owningGateway naming this
 #               Gateway.
-#   unknown - a second node, anchored at registration, that no Agent ever joins.
-# A run that returned a constant would fail two of those three.
+#   unknown   - a second node, anchored at registration, that no Agent ever joins.
+# A run returning a constant would fail two of the three.
 
 build_agent_node_image() {
   if [[ -z "${FS_FORCE_BUILD:-}" ]] && docker image inspect "$AGENT_NODE_IMAGE" >/dev/null 2>&1; then
@@ -4279,8 +4048,8 @@ build_agent_node_image() {
     || die "agent-node image build failed"
 }
 
-# A join token scoped to a node name the CP has never seen. Minting does not require the
-# node to exist - which is exactly how a node comes to exist with no anchor.
+# A join token scoped to a node name the CP has never seen. Minting does not require the node
+# to exist, which is how a node comes to exist with no anchor.
 issue_agent_join_token() {
   operator_step "issue the agent join token" rest-only
   local minted listed
@@ -4304,12 +4073,11 @@ print(json.dumps({"name": os.environ["NODE"], "connectorKind": "agent",
   ok "registered $UNJOINED_NODE (agent, anchored, unclaimed)"
 }
 
-# The advertise URL is an ADDRESS, not the Gateway's name, for the same reason the Agent's
-# own endpoints are: it is handed to the Agent in a dial-back instruction, and the Agent
-# resolves it AFTER Landlock has taken /etc/resolv.conf and /etc/hosts away from it. A named
-# advertise URL produces a dial-back the agent simply refuses, which surfaces at the Gateway
-# as an opaque "agent refused the dial-back". The verified identity is unaffected - the Agent
-# checks the certificate against its configured --gateway-server-name.
+# The advertise URL is an ADDRESS, as the Agent's own endpoints are: the dial-back
+# instruction carries it and the Agent resolves it after Landlock has removed /etc/resolv.conf
+# and /etc/hosts, so a name is refused (an opaque "agent refused the dial-back" at the
+# Gateway). Identity is unaffected: the Agent checks the certificate against its configured
+# --gateway-server-name.
 launch_gateway_agent() {
   operator_step "start the Gateway with its agent transport, which enrols itself" rest-only
   log "rendering + launching the real Gateway (outbound-agent transport on :$FS_GW_AGENT_PORT)"
@@ -4338,25 +4106,20 @@ launch_gateway_agent() {
   ok "Gateway enrolled; outer SSH leg :$FS_GW_SSH_PORT, agent transport :$FS_GW_AGENT_PORT"
 }
 
-# The node container runs the REAL Agent binary, non-root, enrolling with the real CP over
-# a real join token, then dialling out to the Gateway. Two constraints shape how it is
-# started, and both were found by running it rather than by reading:
+# The node container runs the REAL Agent binary, non-root, enrolling with a real join token
+# and dialling out to the Gateway. Two constraints shape the start:
 #
-# 1. HOST networking, with the node's sshd on a port THIS HARNESS allocated. The Agent
-#    dials out, so it needs to reach the CP and the Gateway, which are host processes; a
-#    bridge container cannot necessarily reach them (on the box this was developed on, the
-#    docker bridge cannot reach the host at all). Host networking removes that dependency -
-#    but `--splice-addr 127.0.0.1:22` in a shared namespace would be the HOST's sshd, and on
-#    a box that runs one that is a green run which proved nothing. Allocating the port here
-#    and passing it as the splice address removes the ambiguity: the only thing listening on
-#    FS_AGENT_NODE_PORT is the sshd this harness just started in this container.
-# 2. Both endpoints are dialled by IP with the verified name supplied SEPARATELY, which is
-#    not a shortcut around DNS but the only shape that works. The Agent applies Tier-0
-#    hardening BEFORE it joins, and its Landlock read set is its CA file plus its join
-#    material and nothing else, so /etc/resolv.conf, /etc/hosts and /etc/nsswitch.conf are
-#    all unreadable by the time it dials; a hostname endpoint fails as an opaque "transport
-#    error". TLS identity is unweakened - --cp-server-name / --gateway-server-name are what
-#    the certificate is verified against, and they still have to match the CP-stamped SANs.
+# 1. HOST networking, with the node's sshd on a port THIS HARNESS allocated. The Agent must
+#    reach the CP and Gateway (host processes) and a docker bridge may not reach the host at
+#    all. But `--splice-addr 127.0.0.1:22` in a shared namespace would be the HOST's sshd,
+#    a green run proving nothing; passing our own port makes the only listener on
+#    FS_AGENT_NODE_PORT the sshd just started in this container.
+# 2. Endpoints are dialled by IP with the verified name supplied SEPARATELY, the only shape
+#    that works: the Agent applies Tier-0 hardening before joining and its Landlock read set
+#    is its CA file and join material only, so /etc/resolv.conf, /etc/hosts and
+#    /etc/nsswitch.conf are unreadable when it dials (a hostname fails as an opaque
+#    "transport error"). TLS identity is unweakened: --cp-server-name and
+#    --gateway-server-name must still match the CP-stamped SANs.
 start_agent_node() {
   log "generating the node host key (the anchor is deliberately NOT registered yet)"
   local D="$WORKDIR"
@@ -4396,13 +4159,12 @@ start_agent_node() {
 agent_log() { container_agent_log "$AGENT_NODE_CONTAINER"; }
 
 node_view() {
-  # NODES_BODY is kept for the failure path. A helper that answers "" for BOTH "the API
-  # refused me" and "the node is not there yet" turns a broken query into a polling timeout
-  # that blames the node - which is exactly how the first version of this wasted a run.
+  # NODES_BODY is kept for the failure path: answering "" for both "the API refused me" and
+  # "the node is not there yet" would turn a broken query into a polling timeout that blames
+  # the node.
   NODES_BODY="$(api_ok GET /v1/nodes)"
-  # NodeList's array is `nodes`, NOT the `items` every other list response in this API
-  # uses. Reading `items` here yields "no such node" in EVERY state, which is a check that
-  # can only ever fail - and, polled, one that blames the node for the parser's mistake.
+  # NodeList's array is `nodes`, not the `items` every other list response uses; reading
+  # `items` would report "no such node" in every state.
   printf %s "$NODES_BODY" | NAME="$1" python3 -c '
 import json, os, sys
 want = os.environ["NAME"]
@@ -4437,8 +4199,8 @@ assert_agent_node_is_unhealthy_without_an_anchor() {
   AGENT_NODE_ID="$NODE_ID"
   local anchors count
   anchors="$(api_ok GET "/v1/nodes/$AGENT_NODE_ID/host-anchors")"
-  # `anchors` is the array; a count taken from a key that does not exist is zero for the
-  # wrong reason and would let this assertion pass against any response at all.
+  # `anchors` is the array; counting a missing key would give zero for the wrong reason and
+  # pass against any response.
   count="$(python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -4479,9 +4241,8 @@ assert_unjoined_agent_node_is_unknown() {
   ok "$UNJOINED_NODE reports health=unknown (anchored, never claimed)"
 }
 
-# The reduced agent scenario. Deliberately NOT the core run's full chain: Key Vault, KMS
-# and CP-down are proven there against the same binaries, and re-proving them here would
-# spend the budget this leg needs. What is here is what only this topology can show.
+# The reduced agent scenario: Key Vault, KMS and CP-down are proven by the core run against
+# the same binaries, so only what this topology alone can show is here.
 main_agent() {
   NODE_NAME="${AGENT_NODE_NAME:-agent-01}"
   preflight
@@ -4522,16 +4283,14 @@ main_agent() {
   report_agent
 }
 
-# ── Agent join methods and identity lifecycle (W-91) ─────────────────────────────────
-# The workload IdP and the operator PKI the OIDC and mTLS joins are verified against, made
-# before the Control Plane boots because it reads both from its configuration.
+# Agent join methods and identity lifecycle (W-91). The workload IdP and operator PKI the
+# OIDC and mTLS joins verify against, made before the CP boots because it reads both from
+# its configuration.
 #
-# The IdP is the minimum the Control Plane's verifier needs and nothing more: an RS256 key,
-# its JWKS served on 127.0.0.1, and a token minted per node with openssl. The verifier
-# checks the signature against that JWKS, the issuer, the audience, exp/nbf and that `sub`
-# names the node joining, which is the same set of checks a Kubernetes ServiceAccount or a
-# CI workload token goes through. The operator PKI is a P-256 CA and a leaf whose CN and SAN
-# are the node name, which the Agent proves possession of by signing its CSR.
+# The IdP is minimal: an RS256 key, its JWKS on 127.0.0.1 and a per-node token minted with
+# openssl. The verifier checks signature, issuer, audience, exp/nbf and that `sub` names the
+# joining node, as for a Kubernetes ServiceAccount or CI workload token. The operator PKI is
+# a P-256 CA and a leaf whose CN and SAN are the node name, proven by signing the Agent's CSR.
 prepare_agent_join_material() {
   log "agent join: making the workload IdP and the operator PKI"
   local J="$WORKDIR/join" n
@@ -4619,9 +4378,8 @@ start_joined_node() {
   docker start "$container" >/dev/null
 }
 
-# The Agent styles its log fields with ANSI escapes even into a file, so `generation=3` is
-# not literal text until they are stripped.
-# Fields are written with their Debug formatting, so a string field reads `join_method="oidc"`.
+# The Agent styles log fields with ANSI escapes even into a file, so they are stripped to
+# match `generation=3`. Fields use Debug formatting: a string reads `join_method="oidc"`.
 container_agent_log() {
   { docker exec "$1" cat /agent/agent.log 2>/dev/null || true; } | sed 's/\x1b\[[0-9;]*m//g'
 }
@@ -4629,10 +4387,10 @@ container_agent_log() {
 # The agent's exit status, once it has exited; empty while it runs.
 container_agent_exit() { docker exec "$1" cat /agent/agent.exit 2>/dev/null || true; }
 
-# SIGHUP is the Agent's "renew now". Delivered to the agent binary itself, not to the su
-# that started it. Matched by its command name (`sessionlayer-agent`, which the kernel cuts
-# to 15 characters): the hardened Agent is not dumpable, so its /proc exe link is closed to
-# a container root without CAP_SYS_PTRACE, while comm stays readable.
+# SIGHUP is the Agent's "renew now", delivered to the binary itself, not the su that started
+# it. Matched by command name (`sessionlayer-agent`, cut to 15 characters by the kernel): the
+# hardened Agent is not dumpable, so its /proc exe link is closed to a container root without
+# CAP_SYS_PTRACE, while comm stays readable.
 signal_agent_renew() {
   local signalled
   signalled="$(docker exec "$1" sh -c '
@@ -4740,15 +4498,9 @@ assert_restart_then_renew() {
   ok "agent identity: after a restart the Agent loaded generation $before, renewed it to $AGENT_RESTART_GENERATION, and the node carries sessions"
 }
 
-# A copy of the token-joined node's data dir runs elsewhere and renews first. When the real
-# Agent then renews from the generation it holds, the Control Plane sees a generation
-# mismatch: it locks the node and the identity, and the real Agent exits 3 - terminal, as
-# its exit-code contract says, rather than crash-looping. The clone renews first and the
-# real Agent second because that order is the one where the real Agent is refused; the
-# whole sequence runs right after a scheduled renewal so the TTL loop cannot interleave.
-# authz.decision events the CP recorded as denied by a lock for one node ($1); with $2, only
-# those naming that lock in lock_id. A lock is checked inside Authorize, before any dial to
-# the node, so the decision names the lock whether or not the node is reachable.
+# authz.decision events the CP recorded as denied by a lock for node $1; with $2, only those
+# naming that lock in lock_id. A lock is checked inside Authorize before any dial, so the
+# decision names the lock whether or not the node is reachable.
 locked_denials_for_node() {
   api_ok GET "/v1/audit-events?action=authz.decision&outcome=denied&nodeId=$1" | LOCK_ID="${2:-}" python3 -c '
 import json, os, sys
@@ -4759,6 +4511,12 @@ print(sum(1 for e in items
           and (not want or (e.get("detail") or {}).get("lock_id") == want)))'
 }
 
+# A copy of the token-joined node's data dir runs elsewhere and renews first. When the real
+# Agent then renews from the generation it holds, the CP sees a generation mismatch, locks
+# the node and identity, and the real Agent exits 3 (terminal per its exit-code contract,
+# not a crash loop). The clone goes first because that is the order in which the real Agent
+# is refused; the sequence runs right after a scheduled renewal so the TTL loop cannot
+# interleave.
 assert_clone_locks_node() {
   log "agent identity: a cloned data dir must lock the node in the CP and make the real Agent exit 3"
   local D="$WORKDIR" generation locks clone_lock out locked_before locked_after
@@ -4804,8 +4562,8 @@ for lock in json.load(sys.stdin).get("locks") or []:
 sys.exit(1)' <<<"$locks")" || die "no clone lock on node $AGENT_NODE_ID in the CP: $locks"
   out="$(ssh_attempt "$NODE_LOGIN" "$NODE_NAME" 'echo SHOULD_NOT_RUN')" && die "a session to the locked node succeeded: $out"
   ! grep -q SHOULD_NOT_RUN <<<"$out" || die "a command ran on the locked node: $out"
-  # The real Agent has exited, so the node is offline too: the refusal alone does not show
-  # the lock caused it. The Control Plane's decision record does, and names the lock.
+  # The real Agent has exited, so the node is offline too and the refusal alone does not show
+  # the lock caused it; the CP's decision record names the lock.
   deadline=$((SECONDS + 15))
   until locked_after="$(locked_denials_for_node "$AGENT_NODE_ID" "$clone_lock")" && [[ "$locked_after" -gt 0 ]]; do
     [[ $SECONDS -lt $deadline ]] \

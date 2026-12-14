@@ -9,7 +9,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GW_REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# ── inputs ────────────────────────────────────────────────────────────────────
 CP_CHART="${CP_CHART:-}"
 GATEWAY_CHART="${GATEWAY_CHART:-$GW_REPO/deploy/helm/sessionlayer-gateway}"
 AGENT_CHART="${AGENT_CHART:-}"
@@ -27,12 +26,11 @@ IDP_PORT="${SL_KIND_IDP_PORT:-18190}"
 WORKDIR="${SL_KIND_WORKDIR:-/tmp/sl-kind-$$}"
 EVIDENCE_DIR="${SL_KIND_EVIDENCE_DIR:-$WORKDIR/evidence}"
 
-# ── fixed names ───────────────────────────────────────────────────────────────
 NS=sessionlayer
 CTX="kind-$CLUSTER"
 NODE_NAME="$CLUSTER-control-plane"
-# Release names equal to the chart names, so each chart's fullname is its plain name
-# and the Gateway's default advertise URL is the endpoint values/agent.yaml names.
+# Release names equal chart names, so each fullname is the plain name and the Gateway's default
+# advertise URL is the endpoint values/agent.yaml names.
 CP_RELEASE=sessionlayer-controlplane
 GW_RELEASE=sessionlayer-gateway
 AGENT_RELEASE=sessionlayer-agent
@@ -53,8 +51,8 @@ CP_REST="http://127.0.0.1:$FS_CP_REST_PORT"
 PIDS=()
 API_AUTH=()
 SESSIONS_RUN=0
-# The chart's readiness probe reports unready after periodSeconds x failureThreshold
-# (2 x 2s), inside the 5s pre-drain grace; the extra second is the kubelet reporting.
+# The readiness probe reports unready after periodSeconds x failureThreshold (2 x 2s), inside the
+# 5s pre-drain grace; the extra second is the kubelet reporting.
 DRAIN_UNREADY_BUDGET_MS="${DRAIN_UNREADY_BUDGET_MS:-6000}"
 GW_UNREADY_MS=""
 GW_RESTARTS_AFTER_DELETE=""
@@ -65,8 +63,7 @@ die()  { printf '[kind-install] FAIL: %b\n' "$*" >&2; exit 1; }
 
 k() { kubectl --context "$CTX" -n "$NS" "$@"; }
 
-# Everything the next person needs to see why a run failed, collected on every exit:
-# a passing run's logs are the evidence that it passed.
+# Collected on every exit: a failed run's logs explain it, a passing run's are its evidence.
 collect_evidence() {
   mkdir -p "$EVIDENCE_DIR"
   kubectl config get-contexts "$CTX" >/dev/null 2>&1 || return 0
@@ -86,9 +83,9 @@ collect_evidence() {
   log "evidence in $EVIDENCE_DIR"
 }
 
-# With KEEP_UP, what follow-on tooling (the release's red-team harness) needs to attach to
-# the cluster this run leaves up: names, addresses and the admin client credential. Mode
-# 0600, in the workdir the next run wipes. The port-forwards die with this run.
+# With KEEP_UP: what follow-on tooling (the release's red-team harness) needs to attach to
+# the cluster left up: names, addresses and the admin credential. Mode 0600, in the workdir the
+# next run wipes. The port-forwards die with this run.
 write_state() {
   local var
   ( umask 077
@@ -119,7 +116,6 @@ cleanup() {
   exit $rc
 }
 
-# ── REST helpers (the same shapes as tests/fullstack/run.sh) ──────────────────
 use_basic_credential()   { API_AUTH=(-u "$BOOTSTRAP_USER:$BOOTSTRAP_PASSWORD"); }
 use_machine_credential() { API_AUTH=(-H "Authorization: Bearer $ADMIN_TOKEN"); }
 
@@ -185,7 +181,6 @@ port_forward() {
 
 pod_of() { k get pods -l "app.kubernetes.io/name=$1" -o jsonpath='{.items[0].metadata.name}'; }
 
-# ── preflight and cluster ─────────────────────────────────────────────────────
 preflight() {
   local tool
   for tool in kind kubectl helm docker openssl ssh ssh-keygen curl python3 java ${IDP:+keytool}; do
@@ -229,7 +224,6 @@ load_images() {
 image_repo() { printf %s "${1%:*}"; }
 image_tag()  { printf %s "${1##*:}"; }
 
-# ── per-run secrets and PKI ───────────────────────────────────────────────────
 # One private CA per run (worm-ca.pem): it issues the WORM store's certificate and, with
 # SL_KIND_IDP, the TLS front's.
 make_material() {
@@ -299,7 +293,6 @@ JAVA
   [[ "$BOOTSTRAP_PASSWORD_HASH" == \$2* ]] || die "not a bcrypt hash: $BOOTSTRAP_PASSWORD_HASH"
 }
 
-# ── dependencies: Postgres and the HTTPS WORM store ───────────────────────────
 install_postgres() {
   log "installing Postgres"
   k create secret generic sl-postgres --from-literal=password="$PG_OWNER_PASSWORD" >/dev/null
@@ -329,18 +322,15 @@ print(json.dumps({"identities": [{"name": "sessionlayer",
   ok "SeaweedFS ready (https://seaweedfs.$NS.svc, pod $WORM_POD_IP)"
 }
 
-# ── the Control Plane chart ───────────────────────────────────────────────────
-# SL_KIND_IDP: an OpenID Provider double (tests/fullstack/idp/oidc_double.py) on the
-# runner's loopback. The chart takes only https:// for the issuer and the redirect URI, so
-# tls_front.py serves both with a certificate from the run's CA:
-#   - the issuer on the kind network's gateway address, which the Control Plane pod
-#     (through one extraEgress rule) and the runner both reach, in front of the double;
-#   - the redirect URI's origin, CP_WEB, on loopback, in front of the REST port-forward.
-#     The Control Plane derives the sign-in pages' origin from the redirect URI, so a
-#     browser signs in there.
-# The Control Plane trusts the run's CA through its JVM trust store (install_controlplane).
-# Off by default: the nightly install runs without an IdP. With KEEP_UP the double and the
-# front outlive this run (their pids are in the state file); otherwise cleanup stops them.
+# SL_KIND_IDP: an OpenID Provider double (tests/fullstack/idp/oidc_double.py) on the runner's
+# loopback. The chart takes only https:// for the issuer and redirect URI, so tls_front.py
+# serves both with a certificate from the run's CA:
+#   - the issuer on the kind network's gateway address, reached by the Control Plane pod
+#     (one extraEgress rule) and the runner, in front of the double;
+#   - the redirect URI's origin, CP_WEB, on loopback, in front of the REST port-forward. The
+#     Control Plane derives the sign-in pages' origin from it, so a browser signs in there.
+# Off by default (the nightly runs without an IdP). With KEEP_UP the double and front outlive
+# the run (pids in the state file); otherwise cleanup stops them.
 start_idp() {
   local D="$WORKDIR/pki" inner=$((IDP_PORT + 1)) deadline
   IDP_HOST="$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' \
@@ -369,11 +359,10 @@ start_idp() {
   ok "IdP double serving $IDP_ISSUER over TLS, certificate from the run's CA"
 }
 
-# The chart has no CA setting for the IdP: the Control Plane reads it with the JVM's
-# default trust. So a PKCS12 trust store holding the run's CA becomes that default, through
-# java.toolOptions, mounted from a ConfigMap through extraVolumes. Nothing else in this
-# install uses the default trust; the WORM store's client trusts recording.worm.tls.caBundle
-# alone. The store's password guards nothing secret, only a public certificate.
+# The chart has no CA setting for the IdP; the Control Plane reads it with the JVM's default
+# trust. So a PKCS12 store holding the run's CA becomes the default via java.toolOptions, mounted
+# from a ConfigMap through extraVolumes. Nothing else uses the default trust (the WORM client
+# trusts recording.worm.tls.caBundle alone). The store password guards only a public certificate.
 idp_trust_values() {
   local D="$WORKDIR/pki" password tool_options
   password="$(openssl rand -hex 16)"
@@ -579,7 +568,6 @@ issue_enrollment_credentials() {
   ok "single-use Gateway enrollment token ($GW_NAME) and agent join token ($NODE_NAME) minted"
 }
 
-# ── the Gateway chart ─────────────────────────────────────────────────────────
 install_gateway() {
   log "installing the Gateway chart"
   # The client reaches the NodePort from the runner over the kind network, and the
@@ -606,7 +594,6 @@ EOF
   ok "Gateway enrolled as '$GW_NAME' and ready; SSH on $NODE_IP:$GW_NODE_PORT"
 }
 
-# ── the node: its sshd, then the Agent chart ──────────────────────────────────
 start_node_sshd() {
   local D="$WORKDIR"
   rm -f "$D/node_host_key" "$D/node_host_key.pub"
@@ -625,7 +612,7 @@ start_node_sshd() {
 
 install_agent() {
   log "installing the Agent chart"
-  # The step the chart's NOTES give for persistence.type: Directory.
+  # Per the chart's NOTES for persistence.type: Directory.
   docker exec "$NODE_NAME" install -d -o 65532 -g 65532 -m 0700 /var/lib/sessionlayer-agent
   k create secret generic sl-agent-join --from-literal=token="$AGENT_JOIN_TOKEN" >/dev/null
   cat > "$WORKDIR/agent-run.yaml" <<EOF
@@ -680,7 +667,6 @@ anchor_and_await_healthy_node() {
   await_agent_on_gateway
 }
 
-# ── the Dashboard chart ───────────────────────────────────────────────────────
 install_dashboard() {
   log "installing the Dashboard chart"
   cat > "$WORKDIR/dashboard-run.yaml" <<EOF
@@ -706,11 +692,9 @@ EOF
   ok "Dashboard serves its bundle, /config.js and a CSP naming the configured endpoints"
 }
 
-# The charts' policies are only worth having installed if something enforces them.
-# From a pod no policy selects, the Control Plane's REST port (open to every peer)
-# must answer and its gRPC port (Gateways, Agents and node ranges only) must not:
-# a dropped connect times out, where an unenforced policy would let the TLS
-# handshake start.
+# Proves the CNI enforces the policies. From a pod no policy selects, the Control Plane's REST
+# port (open to every peer) must answer and its gRPC port (Gateways, Agents, node ranges only)
+# must not: a dropped connect times out, where an unenforced policy lets the TLS handshake start.
 assert_network_policy_enforced() {
   local pod rc=0
   pod="$(pod_of seaweedfs)"
@@ -722,7 +706,6 @@ assert_network_policy_enforced() {
   ok "NetworkPolicy enforced: the Control Plane's gRPC port drops a pod its policy does not name"
 }
 
-# ── sessions and recordings ───────────────────────────────────────────────────
 # A session reaches the node only over the Agent's control channel to the Gateway pod
 # serving it, so that channel has to be registered on the CURRENT pod. After a
 # restart the Control Plane can still read the node as healthy from the previous
@@ -801,9 +784,8 @@ import json, sys
 print(" ".join(sorted(g["id"] for g in json.load(sys.stdin).get("items") or [])))'
 }
 
-# A replacement pod has only the identity on its volume to go on: the Gateway's
-# enrollment token and the Agent's join token are both spent, so a pod that lost the
-# identity cannot come back. Each must load its identity, not enrol again.
+# The enrollment and join tokens are spent, so a replacement pod has only the identity on its
+# volume: each must load it, not enrol again.
 assert_identity_loaded() {
   local what="$1" target="$2" loaded="$3" enrolled="$4" logs deadline=$((SECONDS + 60))
   until logs="$(k logs "$target" 2>&1)"; grep -qF "$loaded" <<<"$logs"; do
@@ -837,9 +819,8 @@ restart_both_pods() {
   local deleted_at unready_ms
   deleted_at="$(date +%s%3N)"
   k delete pod "$gw_old" "$agent_old" --wait=false >/dev/null
-  # The drain flips /readyz at once; the kubelet has to report the pod unready inside
-  # the 5s pre-drain grace, or the load balancer keeps sending it connections after it
-  # has stopped accepting them.
+  # The drain flips /readyz at once; the kubelet must report unready inside the 5s pre-drain
+  # grace, or the load balancer keeps sending connections to a pod that stopped accepting.
   unready_ms="$(await_unready "$gw_old" "$deleted_at")" \
     || die "the draining Gateway pod never reported unready"
   (( unready_ms <= DRAIN_UNREADY_BUDGET_MS )) \
@@ -874,10 +855,8 @@ restart_both_pods() {
   ok "both pods replaced ($gw_new, $agent_new); both loaded their persisted identities; node healthy again"
 }
 
-# A pod delete is not a rollout, so it does not exercise the Deployment strategy. A
-# rollout does: the identity store takes an exclusive lock on the data dir, so a surge
-# pod beside the old one could never start and a rolling update would never finish.
-# Recreate removes the old pod first.
+# A pod delete does not exercise the Deployment strategy; a rollout does. The identity store's
+# exclusive data-dir lock means a surge pod could never start, so Recreate removes the old pod first.
 rollout_gateway() {
   local before after
   before="$(pod_of sessionlayer-gateway)"
@@ -894,9 +873,8 @@ rollout_gateway() {
   ok "Gateway rolled to $after under Recreate and loaded its identity"
 }
 
-# The kubelet probes from the node's address, which the SSH allowlist leaves out.
-# Probes on the SSH port were refused and logged as blocked_source every time;
-# every SSH client this run starts is allowlisted, so none may appear.
+# The kubelet probes from an address the SSH allowlist leaves out, so SSH-port probes would log
+# blocked_source every time. Every client this run starts is allowlisted, so none may appear.
 assert_no_blocked_probes() {
   local logs
   logs="$(k logs "deploy/$GW_RELEASE" 2>&1)"

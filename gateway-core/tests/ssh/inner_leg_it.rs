@@ -355,11 +355,11 @@ async fn start_two_key_node(
     Ok((node, port))
 }
 
-/// release#241: a node registered by its ECDSA host key that also holds an Ed25519
-/// key. russh's default list offers Ed25519 first, so the node presented its Ed25519
-/// key and every session aborted with `host_verification_failed`. The inner leg now
-/// offers the anchored key type first. An anchor the node does not hold is still
-/// refused, and a host-CA anchor brings its certified key type forward the same way.
+/// A node registered by its ECDSA host key that also holds an Ed25519 key. russh's default list
+/// offers Ed25519 first, so the node presented it and every session aborted with
+/// `host_verification_failed`. The inner leg now offers the anchored key type first; an anchor
+/// the node does not hold is still refused, and a host-CA anchor brings its certified key type
+/// forward the same way.
 #[tokio::test]
 async fn a_node_anchored_by_its_ecdsa_key_carries_a_session_beside_an_ed25519_key(
 ) -> anyhow::Result<()> {
@@ -614,11 +614,10 @@ async fn addressing_wildcard_dns_suffix_is_stripped() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The CP resolves the human name (`web-01`) to a DISTINCT id and everything downstream
-/// (dial + inner cert) keys on that resolved id. If the raw parsed string leaked past
-/// resolution, `SignContext.node_id` would be "web-01" while the session token is bound
-/// to the resolved id, so `SignSessionCertificate` rejects (ctx.node_id != token.node_id)
-/// and the session fails closed.
+/// The CP resolves the human name (`web-01`) to a DISTINCT id and everything downstream (dial,
+/// inner cert) keys on it. Had the raw name leaked, `SignContext.node_id` would be "web-01" while
+/// the session token is bound to the resolved id, so `SignSessionCertificate` rejects
+/// (ctx.node_id != token.node_id) and the session fails closed.
 #[tokio::test]
 async fn addressing_by_name_resolves_to_a_distinct_cp_id() -> anyhow::Result<()> {
     const NODE_UUID: &str = "11111111-1111-4111-8111-111111111111";
@@ -680,10 +679,9 @@ fn cert_authority_line(cp: &MockCp) -> String {
     format!("@cert-authority * {ca}")
 }
 
-/// A client ssh_config: the `jump` host is the Gateway (its own host key is not the
-/// no-TOFU boundary → no host-key check); the `web-01` host is reached via ProxyJump
-/// and verified STRICTLY against `known_hosts` (the `@cert-authority` line). This
-/// separation is what proves the *node* is cert-verified with no TOFU.
+/// A client ssh_config: the `jump` host is the Gateway (its own host key is not the no-TOFU
+/// boundary, so no check); `web-01` is reached via ProxyJump and verified STRICTLY against
+/// `known_hosts` (the `@cert-authority` line), proving the *node* is cert-verified with no TOFU.
 fn proxyjump_ssh_config(gw_port: u16, known_hosts: &str) -> String {
     proxyjump_ssh_config_for(gw_port, "web-01", known_hosts)
 }
