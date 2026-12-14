@@ -427,7 +427,6 @@ fn tunnel_marker_close(
     .expect("tunnel marker serializes")
 }
 
-/// Counts one occurrence of an operator alert on its own counter.
 fn count_alert(
     cell: &'static std::sync::OnceLock<opentelemetry::metrics::Counter<u64>>,
     name: &'static str,
@@ -952,7 +951,6 @@ impl RecorderFactoryImpl {
         self
     }
 
-    /// The spool capacity shared by every recording this factory begins.
     pub fn spool_pool(&self) -> &Arc<SpoolPool> {
         &self.pool
     }

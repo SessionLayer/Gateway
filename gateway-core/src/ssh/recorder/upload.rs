@@ -37,7 +37,6 @@ impl UploadSource {
         }
     }
 
-    /// Bytes already in memory, uploaded as they are.
     pub fn in_memory(bytes: Bytes) -> Self {
         let digest = Sha256::digest(&bytes).into();
         Self {

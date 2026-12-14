@@ -756,7 +756,6 @@ impl SpoolBody {
         self.len() == 0
     }
 
-    /// The body as one buffer.
     pub fn to_vec(&self) -> io::Result<Vec<u8>> {
         match self {
             SpoolBody::Mem(b) => Ok(b.to_vec()),

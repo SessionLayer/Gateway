@@ -248,7 +248,6 @@ mod tests {
 
     #[test]
     fn interpret_rejects_out_of_range_selection() {
-        // Above, below (the retired 1.0), and another major.
         for (major, minor) in [(2, 0), (1, 0), (1, 2)] {
             let hello = ServerHello {
                 server: Some(ComponentInfo::default()),

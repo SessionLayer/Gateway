@@ -294,7 +294,6 @@ impl<S: Sink, G: Grants> Writer<S, G> {
         &mut self.sink
     }
 
-    /// Plaintext buffered but not yet sealed.
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
