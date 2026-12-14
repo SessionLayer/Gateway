@@ -159,13 +159,10 @@ pub fn generate_keypair_and_csr(gateway_name: &str) -> Result<KeypairCsr, Identi
     })
 }
 
-/// Owns the credential data-dir and the process-wide single-writer lock.
-///
-/// The advisory lock is held for the lifetime of the process: the underlying
-/// `RwLock<File>` is intentionally leaked to obtain a `'static` write guard (one
-/// tiny allocation per process, released when the process exits and the fd
-/// closes). This guarantees a second Gateway process cannot open the same
-/// data-dir and race the generation counter.
+/// Owns the credential data-dir and the process-wide single-writer lock. The advisory lock lives
+/// for the process: the `RwLock<File>` is deliberately leaked to get a `'static` write guard (one
+/// small allocation, released when the fd closes on exit), so a second Gateway cannot open the
+/// same data-dir and race the generation counter.
 pub struct IdentityStore {
     data_dir: PathBuf,
     _lock: fd_lock::RwLockWriteGuard<'static, std::fs::File>,
@@ -205,12 +202,11 @@ impl IdentityStore {
         })
     }
 
-    /// [`open`](Self::open), waiting up to `wait` for another process that holds
-    /// the data dir to let go of it, with a backoff between attempts. A pod that
-    /// replaces a deleted or evicted one starts while that pod still drains, and
-    /// the draining pod holds the lock until it exits; failing at once would turn
-    /// every such replacement into a crash and a restart. A holder that outlasts
-    /// `wait` is still refused with [`IdentityError::AlreadyLocked`].
+    /// Like [`open`](Self::open), but waits up to `wait` (with backoff) for another process
+    /// holding the data dir. A pod replacing a deleted or evicted one starts while that pod still
+    /// drains and holds the lock until it exits; failing at once would turn every such replacement
+    /// into a crash and restart. A holder that outlasts `wait` is refused with
+    /// [`IdentityError::AlreadyLocked`].
     pub async fn open_waiting(
         data_dir: impl AsRef<Path>,
         wait: Duration,
@@ -279,10 +275,8 @@ impl IdentityStore {
     }
 
     fn persist_issued(&self, issued: IssuedCredential) -> Result<Credential, IdentityError> {
-        // Persist-AFTER-validate: reject a bad CP-supplied validity window BEFORE
-        // it can reach disk. Otherwise a hostile/corrupt epoch would be written,
-        // and every subsequent restart `load()` would fail - a permanent
-        // crash-loop brick. Validating here keeps the bad value off disk.
+        // Validate before persisting: a hostile or corrupt epoch written to disk would make every
+        // later `load()` fail, a permanent crash-loop.
         validated_window(
             issued.not_before_epoch_seconds,
             issued.not_after_epoch_seconds,
@@ -493,26 +487,18 @@ pub fn validated_window(nb: i64, na: i64) -> Result<(SystemTime, SystemTime), Id
     Ok((not_before, not_after))
 }
 
-/// Minimum spacing between two *consecutive* successful renewals.
-///
-/// After a renewal the loop re-derives its schedule from the NEW certificate. If that
-/// certificate is already past its renew trigger - a short TTL with a clock-skew
-/// backdate, or a CP clock ahead of ours - [`compute_renew_delay`] returns
-/// `ZERO` and the loop would renew back-to-back, hammering the CP and burning
-/// generations. Flooring the *post-renewal* wait bounds that.
+/// Minimum spacing between consecutive successful renewals. The schedule is re-derived from the
+/// NEW certificate; if that is already past its renew trigger (short TTL with a clock-skew
+/// backdate, or a CP clock ahead of ours) [`compute_renew_delay`] returns zero and the loop would
+/// renew back-to-back, hammering the CP and burning generations.
 const RENEW_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Apply the post-renewal floor. When there is a real remaining window the floor is capped
-/// at half of it (so the loop still renews before the certificate expires); when the window
-/// is **already gone** (`remaining == 0`) the cap would collapse the floor to zero, so
-/// the **full [`RENEW_MIN_INTERVAL`]** applies instead.
-///
-/// **Retry-bounded, NOT terminal.**
-/// The likeliest cause of an already-expired *issued* certificate is the **CP's** clock or
-/// TTL config, common to the whole fleet - a terminal exit here would make every Gateway and
-/// Agent stop simultaneously on one central misconfig (fail-deadly). So the loop keeps
-/// renewing, bounded to ≈1/min, and logs the condition loudly instead; the generation
-/// counter (a clone-detection signal) stays usable rather than being churned or frozen.
+/// Post-renewal floor. With a real remaining window it is capped at half of it (so renewal still
+/// precedes expiry); with none (`remaining == 0`) the cap would collapse to zero, so the full
+/// [`RENEW_MIN_INTERVAL`] applies. Retry-bounded, not terminal: an already-expired issued
+/// certificate most likely means the CP's clock or TTL config, common to the fleet, and a terminal
+/// exit would stop every Gateway and Agent at once (fail-deadly). So it keeps renewing at about
+/// 1/min and logs loudly; the generation counter (a clone-detection signal) stays usable.
 fn floor_after_renew(base: Duration, remaining: Duration) -> Duration {
     let floor = if remaining.is_zero() {
         RENEW_MIN_INTERVAL

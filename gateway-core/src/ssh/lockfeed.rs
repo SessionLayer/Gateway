@@ -131,11 +131,10 @@ impl LockFeedClientTask {
             }
             Event::Added(lock) => {
                 let id = crate::ssh::handler::sanitize(&lock.lock_id);
-                // Add to the deny-set FIRST, then scan the registry: this closes the
-                // teardown TOCTOU - a session that registers concurrently is caught
-                // by the scan, and a session whose per-channel lock-check races the
-                // add sees it in the set (pairs with the handler's post-register
-                // re-check).
+                // Add to the deny-set first, then scan the registry, closing the teardown TOCTOU:
+                // a session registering concurrently is caught by the scan, and one whose per-
+                // channel lock check races the add sees the set (pairs with the handler's post-
+                // register re-check).
                 self.lock_set.add(lock.clone());
                 let torn = self.registry.apply_added_lock(&lock);
                 tracing::info!(lock_id = %id, torn_down = torn, outcome = "lock_added", "lock pushed; matching live sessions torn down");

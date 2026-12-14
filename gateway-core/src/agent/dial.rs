@@ -59,11 +59,10 @@ impl NodeConnector for AgentDial {
                 }
             };
 
-            // Deny wins, and deny fails CLOSED. An unhealthy lock feed
-            // cannot confirm the ABSENCE of a lock, so an empty deny-set is NOT evidence the
-            // agent is unlocked - refuse rather than mint a single-use dial-back capability
-            // for a peer we cannot vouch for. The session path reaches the
-            // same conclusion from the same signal (handler.rs local_recheck).
+            // Deny wins, and deny fails closed: an unhealthy lock feed cannot confirm the absence
+            // of a lock, so an empty deny-set is not evidence the agent is unlocked. Refuse rather
+            // than mint a single-use dial-back capability for a peer we cannot vouch for (the
+            // session path does the same: handler.rs local_recheck).
             if !self.lock_set.healthy() {
                 let m = metrics::node_unreachable(UnreachableReason::LockFeedUnhealthy);
                 tracing::warn!(

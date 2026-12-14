@@ -181,13 +181,10 @@ impl ReverseDispatcher {
             }
         };
 
-        // Timed out waiting on the client's confirmation/failure: `on_late` runs
-        // later, in the background, if the call eventually resolves. Do NOT close
-        // over `return`-ing from here early -- the tunnel slot stays reserved
-        // until the entry is actually reclaimed (closed, refused, or the
-        // connection tears down and the receiver sees the sender drop), so a
-        // stalling/hostile peer can't outrun the reservation and rack up
-        // unbounded leaked entries -- the same cap that bounds live tunnels now
+        // Timed out waiting for the client's confirmation: `on_late` runs in the background if the
+        // call later resolves. Do not return early without it: the tunnel slot stays reserved
+        // until the entry is reclaimed (closed, refused, or the connection tears down), so a
+        // stalling or hostile peer cannot leak unbounded entries; the cap that bounds live tunnels
         // also bounds pending-late ones.
         let active_on_late = self.active_tunnels.clone();
         let outer = match race_with_reclaim(self.op_timeout, open_task, move |result| {
@@ -246,20 +243,12 @@ enum RaceOutcome<T> {
     TimedOut,
 }
 
-/// Race a spawned `task` against `timeout` without abandoning it on elapse.
-///
-/// A bare `tokio::time::timeout(dur, future).await` drops `future` the instant
-/// it elapses. For `handle_open`'s outer channel-open call that is
-/// catastrophic: the vendored server has already allocated a `ChannelId`
-/// and wired it into its own session-scoped channel table before this could
-/// ever resolve, so dropping the future here abandons the only receiver that
-/// would ever learn that id -- a real, permanently leaked resource, not a
-/// harmless cancellation.
-///
-/// Passing a `JoinHandle` instead of the raw future avoids that: the
-/// underlying task keeps running even after `timeout` walks away from
-/// `&mut task`. On elapse this spawns a reclaimer that keeps polling it and
-/// hands a late `Ok` to `on_late` instead of discarding it.
+/// Race a spawned `task` against `timeout` without abandoning it on elapse. A bare
+/// `tokio::time::timeout` drops the future when it elapses, which is a permanent leak for
+/// `handle_open`'s outer channel-open: the vendored server has already allocated a `ChannelId` in
+/// its channel table, and the dropped future was the only receiver that would learn it. Passing a
+/// `JoinHandle` keeps the task running; on elapse a reclaimer keeps polling it and hands a late
+/// `Ok` to `on_late`.
 async fn race_with_reclaim<T: Send + 'static>(
     timeout: Duration,
     mut task: tokio::task::JoinHandle<T>,

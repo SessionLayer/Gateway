@@ -104,21 +104,15 @@ impl HostVerifier {
         })
     }
 
-    /// The host-key algorithms the inner leg offers the node, most preferred first.
-    ///
-    /// The server presents the host key of the first algorithm on the client's list
-    /// that it has a key for (RFC 4253 §7.1), so a node with several host keys shows
-    /// the one this list puts first. The algorithms of the keys the node's anchors
-    /// name come first: the pinned keys, and with a usable host-CA anchor, the keys
-    /// its host certificates certify (the node presents the plain key, which
-    /// [`verify`](Self::verify) binds to a certificate). The rest of russh's
-    /// defaults follow in their own order, so a node that has none of the anchored
-    /// key types still completes key exchange and is refused here, as an unverified
-    /// host, not as a failed handshake. OpenSSH's client orders its list the same
-    /// way from `known_hosts`.
-    ///
-    /// The order only chooses which of an honest node's keys is presented. It
-    /// trusts nothing: whatever key arrives still has to pass [`verify`](Self::verify).
+    /// The host-key algorithms the inner leg offers the node, most preferred first. The server
+    /// presents the key of the first algorithm on the client's list that it has (RFC 4253 §7.1),
+    /// so the order picks which of a node's host keys is shown. Anchored algorithms come first:
+    /// the pinned keys and, with a usable host-CA anchor, the keys its certificates certify (the
+    /// node presents the plain key, which [`verify`](Self::verify) binds to a certificate).
+    /// Russh's defaults follow, so a node with none of the anchored types still completes key
+    /// exchange and is refused here as unverified, not as a failed handshake (OpenSSH orders from
+    /// `known_hosts` the same way). The order trusts nothing: whatever key arrives must still pass
+    /// [`verify`](Self::verify).
     pub fn host_key_algorithms(&self) -> Vec<Algorithm> {
         let anchored: Vec<Algorithm> = self
             .trust
@@ -423,14 +417,12 @@ mod tests {
         blob
     }
 
-    /// A node's host key reaches russh's `parse_public_key` at key exchange, before
-    /// `verify` sees it, and client public keys reach the same ssh-key decoder before
-    /// authentication. The Gateway builds ssh-key from `third_party/ssh-key`, which
-    /// refuses a certificate whose CA key is a certificate; the release candidate on
-    /// crates.io decoded such a chain one stack frame per level, so a peer could
-    /// overflow a worker's stack and abort the process. Decoding on a 256 KiB stack
-    /// aborts this test, rather than failing it, if the Gateway ever links an ssh-key
-    /// without the check, for instance if its `[patch.crates-io]` entry is dropped.
+    /// Host keys reach russh's `parse_public_key` at key exchange, before `verify`, and client
+    /// public keys reach the same decoder before authentication. `third_party/ssh-key` refuses a
+    /// certificate whose CA key is a certificate; the crates.io release candidate decoded such a
+    /// chain one stack frame per level, so a peer could overflow a worker's stack and abort the
+    /// process. Decoding on a 256 KiB stack aborts (rather than fails) this test if the Gateway
+    /// ever links an ssh-key without the check, e.g. if its `[patch.crates-io]` entry is dropped.
     #[test]
     fn a_host_key_nesting_certificates_is_refused_not_recursed_into() {
         use russh::keys::ssh_key::certificate::Field;

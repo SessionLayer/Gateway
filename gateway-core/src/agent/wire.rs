@@ -115,11 +115,10 @@ pub fn encode_error(ver: u8, code: WireErrorCode, message: &str) -> Vec<u8> {
     )
 }
 
-/// Decode one frame, enforcing `max_frame_bytes` and the negotiated `expect_ver`.
-///
-/// The oversize guard here is the *second* line of defence: the WebSocket layer is
-/// configured with the same bound (see [`ws_config`](super::ws_config)), so an
-/// oversized frame is refused at its length header and never buffered.
+/// Decode one frame, enforcing `max_frame_bytes` and the negotiated `expect_ver`. The oversize
+/// guard is the second line of defence: the WebSocket layer has the same bound
+/// ([`ws_config`](super::ws_config)), so an oversized frame is refused at its length header and
+/// never buffered.
 pub fn decode(bytes: Bytes, max_frame_bytes: usize, expect_ver: u8) -> Result<Frame, FrameError> {
     if bytes.len() < HEADER_LEN {
         return Err(FrameError::Short);

@@ -3,10 +3,9 @@
 //! retried with identical bytes, the RFC 8937 hedge, timer flushes inside the
 //! frame-count bound, and spool capacity granted before every frame is sealed.
 //!
-//! The writer is independent of where its bytes go. A [`Sink`] may confirm each append
-//! before `submit` returns (the in-memory sink of the tests and vectors), or later, from
-//! a background thread (the spool). Either way a frame counts only once the sink has
-//! confirmed it in full (W5, W11).
+//! The writer does not care where its bytes go: a [`Sink`] confirms each append before `submit`
+//! returns (the in-memory sink) or later from a background thread (the spool). Either way a frame
+//! counts only once the sink has confirmed it in full (W5, W11).
 
 use std::collections::VecDeque;
 
@@ -294,7 +293,6 @@ impl<S: Sink, G: Grants> Writer<S, G> {
         &mut self.sink
     }
 
-    /// Plaintext buffered but not yet sealed.
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
@@ -762,9 +760,9 @@ mod tests {
         assert_eq!(r.stop, None);
     }
 
-    /// The SLREC1 writer advanced its frame index before the append, so one failed
-    /// write made every later frame undecryptable. Here a failure at any append, of
-    /// any length, leaves a readable object that authenticates against its record.
+    /// A failure at any append, of any length, leaves a readable object that authenticates against
+    /// its record (SLREC1 advanced its frame index before the append, making every later frame
+    /// undecryptable).
     #[test]
     fn a_failed_append_at_any_position_leaves_an_anchored_prefix() {
         for mode in [FailureMode::Refused, FailureMode::Partial] {

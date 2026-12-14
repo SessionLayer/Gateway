@@ -23,10 +23,9 @@ pub trait RecorderTap: Send + Sync {
 
     fn resize(&self, _channel: ChannelId, _cols: u16, _rows: u16) {}
 
-    /// Whether a strict-mode recording failure has torn (or is tearing) the session
-    /// down. The output pump stops forwarding node output the moment recording
-    /// fails, so no un-recorded bytes reach the client during the async disconnect
-    /// (fail closed, mirrors the input path).
+    /// Whether a strict-mode recording failure has torn (or is tearing) the session down. The
+    /// output pump stops forwarding the moment recording fails, so no unrecorded bytes reach the
+    /// client during the async disconnect (fail closed, like the input path).
     fn should_abort(&self) -> bool {
         false
     }

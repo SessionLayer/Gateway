@@ -96,13 +96,10 @@ fn run(config_path: Option<PathBuf>) -> anyhow::Result<()> {
 
     hardening::disable_coredumps(&cfg.hardening)?;
 
-    // With `hardening.run_as_user` set the Gateway starts as root, and root does only
-    // what needs root: it takes the listening sockets (the SSH port may be
-    // privileged) and hands the data directory to run_as_user. It drops before the
-    // runtime starts, so the identity, the recording spool, the keys and every
-    // Control Plane call are handled as run_as_user from the first start on. The
-    // drop happens before anything is served: a client that connects early waits in
-    // the backlog until the servers are built.
+    // With `hardening.run_as_user` set the Gateway starts as root, which only takes the listening
+    // sockets (the SSH port may be privileged) and hands the data directory to run_as_user. It
+    // drops before the runtime starts, so everything else runs as that user from the first start;
+    // a client connecting early waits in the backlog until the servers are built.
     let mut sockets = PreboundSockets::default();
     let dropped = match hardening::PrivilegeDrop::configured(&cfg.hardening)? {
         None => None,

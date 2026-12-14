@@ -112,7 +112,7 @@ impl RelaySigner {
         (jti, token)
     }
 
-    /// Verify-then-decode. Returns the decoded payload.
+    /// Verify-then-decode.
     pub fn verify(
         &self,
         token: &str,

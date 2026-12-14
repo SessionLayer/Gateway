@@ -30,12 +30,11 @@ pub const HEARTBEAT_INTERVAL_SECS_RANGE: std::ops::RangeInclusive<u64> = 1..=300
 /// max packet with headroom, and bound per-connection memory.
 pub const MAX_FRAME_BYTES_RANGE: std::ops::RangeInclusive<usize> = 4096..=1_048_576;
 
-/// The Agent <-> Gateway **wire** protocol range, `(major, minor)`. This is a DISTINCT
-/// protocol from the CP <-> Gateway gRPC plane (`crate::version::PROTOCOL_*`): it reuses the
-/// `ProtocolVersion`/`ComponentInfo` concept and the N-1 resolver, but it has its own version
-/// line, and the Control Plane is not a party to it. Do NOT couple it to the gRPC version,
-/// which is already at 1.1: advertising the gRPC max here would offer Agents a wire minor
-/// that does not exist.
+/// The Agent <-> Gateway wire protocol range, `(major, minor)`. A distinct protocol from the CP
+/// <-> Gateway gRPC plane (`crate::version::PROTOCOL_*`): it reuses the
+/// `ProtocolVersion`/`ComponentInfo` concept and the N-1 resolver but has its own version line,
+/// and the CP is not a party. Do not couple it to the gRPC version (already 1.1): that would offer
+/// Agents a wire minor that does not exist.
 pub const WIRE_PROTOCOL_MIN: (u32, u32) = (1, 0);
 
 pub const WIRE_PROTOCOL_MAX: (u32, u32) = (1, 0);
@@ -49,17 +48,15 @@ pub fn wire_component_info() -> crate::pb::ComponentInfo {
     }
 }
 
-/// The URI SAN scheme the CP stamps into an agent's identity certificate. A GATEWAY
-/// identity cert instead carries `sessionlayer://gateway/<uuid>` + a dNSName = its name;
-/// the HA peer identity is the NAME (the dNSName), so the gateway-vs-agent distinction on
-/// the peer-relay path is "has no agent URI SAN".
+/// URI SAN scheme the CP stamps into an agent's identity certificate. A gateway's certificate
+/// instead carries `sessionlayer://gateway/<uuid>` plus a dNSName (its name, the HA peer
+/// identity), so on the peer-relay path "no agent URI SAN" is the gateway-vs-agent distinction.
 const AGENT_URI_PREFIX: &str = "sessionlayer://agent/";
 
-/// The URI SAN scheme the CP stamps into a GATEWAY identity certificate
-/// (`sessionlayer://gateway/<uuid>`). Its PRESENCE is the positive gateway check on the
-/// peer-relay path: a CA never issues this SAN to a non-gateway, so requiring it - not merely
-/// the ABSENCE of an agent URI SAN - closes the residual where a leaf carrying only a
-/// gateway-named dNSName could be mistaken for a gateway.
+/// URI SAN scheme the CP stamps into a gateway certificate. Its presence is the positive gateway
+/// check on the peer-relay path: a CA never issues it to a non-gateway, so requiring it, not
+/// merely the absence of an agent SAN, stops a leaf with only a gateway-named dNSName passing as a
+/// gateway.
 const GATEWAY_URI_PREFIX: &str = "sessionlayer://gateway/";
 
 /// The peer an agent connection resolves to, taken **only** from its mTLS client
@@ -122,14 +119,12 @@ pub fn peer_identity(cert_der: &[u8]) -> Result<AgentPeer, PeerError> {
     })
 }
 
-/// Resolve a peer **gateway** NAME from its mTLS client certificate, for the peer-relay path.
-///
-/// The HA routing key is the gateway NAME (`gateway_identity.name`), which the CP stamps as
-/// the **dNSName SAN** alongside a `sessionlayer://gateway/<uuid>` URI SAN. A gateway peer must
-/// therefore satisfy BOTH: exactly one dNSName SAN (the name we return) AND a present gateway
-/// URI SAN (the positive check). A certificate carrying an *agent* URI SAN is an agent -
-/// refused on this gateway-only path. The relay token binding (`owner_gateway_id == this
-/// name`) is the second, decisive check at the call site.
+/// Resolve a peer gateway NAME from its mTLS client certificate, for the peer-relay path. The HA
+/// routing key is the name, which the CP stamps as the dNSName SAN beside a
+/// `sessionlayer://gateway/<uuid>` URI SAN, so a peer must have both: exactly one dNSName
+/// (returned) and a gateway URI SAN (the positive check). A certificate with an agent URI SAN is
+/// an agent and is refused here. The relay token binding (`owner_gateway_id == this name`) is the
+/// second, decisive check at the call site.
 pub fn gateway_peer_identity(cert_der: &[u8]) -> Result<String, PeerError> {
     let (_, cert) = X509Certificate::from_der(cert_der).map_err(|_| PeerError::Parse)?;
 
@@ -166,10 +161,10 @@ pub fn gateway_peer_identity(cert_der: &[u8]) -> Result<String, PeerError> {
     Ok(name.clone())
 }
 
-/// `max_message_size`/`max_frame_size` are the DoS guard: an oversized frame is refused at
-/// its **length header**, so it is never buffered. `write_buffer_size = 0` makes every message
-/// an eager socket write, and the bounded `max_write_buffer_size` is what turns a blocked
-/// socket into `poll_ready` ⇒ `Pending` - the backpressure the byte stream relies on.
+/// `max_message_size`/`max_frame_size` are the DoS guard: an oversized frame is refused at its
+/// length header, never buffered. `write_buffer_size = 0` makes every message an eager socket
+/// write, and the bounded `max_write_buffer_size` turns a blocked socket into `poll_ready` ⇒
+/// `Pending`, the backpressure the byte stream relies on.
 pub fn ws_config(max_frame_bytes: usize) -> WebSocketConfig {
     let max_message = max_frame_bytes.saturating_add(HEADER_LEN);
     WebSocketConfig::default()

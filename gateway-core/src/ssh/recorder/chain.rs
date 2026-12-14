@@ -53,7 +53,6 @@ impl ChainState {
         self.head
     }
 
-    /// The number of complete records absorbed.
     pub fn count(&self) -> u64 {
         self.count
     }
@@ -64,7 +63,6 @@ impl ChainState {
     }
 }
 
-/// `chain(P)` for a whole payload: `(head, count)`.
 pub fn chain_of(payload: &[u8]) -> ([u8; 32], u64) {
     let mut c = ChainState::new();
     c.absorb(payload);

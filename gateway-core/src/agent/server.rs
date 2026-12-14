@@ -104,13 +104,11 @@ impl BoundAgentTransport {
         let inner = self.inner;
         tokio::pin!(shutdown);
 
-        // Readiness gate: do NOT begin serving agents until the lock feed
-        // has delivered its first snapshot. This makes the boot race structurally
-        // impossible rather than merely denied - a locked agent that reconnects during boot
-        // is not even handshaked until we can evaluate the deny-set. A feed that never
-        // connects means we serve no agent nodes (they are "offline") - the correct
-        // deny-wins trade. `refuse_if_locked` then keeps failing closed if the feed later
-        // drops mid-life.
+        // Readiness gate: serve no agents until the lock feed has delivered its first snapshot, so
+        // a locked agent reconnecting during boot is not even handshaked before the deny-set can
+        // be evaluated. A feed that never connects means no agent nodes are served (they read as
+        // offline), the deny-wins trade. `refuse_if_locked` keeps failing closed if the feed drops
+        // later.
         tokio::select! {
             biased;
             _ = &mut shutdown => {
@@ -498,17 +496,12 @@ async fn handshake(
     Ok((ws, peer, role, ver))
 }
 
-/// The agent-surface Lock gate. Used at registration, on every heartbeat tick, and at
-/// dial-back redemption.
-///
-/// **Deny fails closed.** An unhealthy deny-feed - before the first snapshot at boot, or
-/// after the CP stream drops - cannot confirm the ABSENCE of a lock, and an empty
-/// `LockSet` is indistinguishable from "no lock applies". So an unconfirmable deny-set is
-/// treated as a deny, exactly as the session path does (`handler.rs` local_recheck). The
-/// availability cost is deliberate: while the feed is down this Gateway serves NO agent
-/// nodes - they are simply "offline", the correct deny-wins trade. In practice the cost is
-/// small: a down lock stream usually means the CP is down, and `Authorize` already fails
-/// closed, so few new sessions were possible anyway.
+/// The agent-surface Lock gate, used at registration, on every heartbeat tick and at dial-back
+/// redemption. Deny fails closed: an unhealthy feed (before the first snapshot, or after the CP
+/// stream drops) cannot confirm the absence of a lock, and an empty `LockSet` looks the same as
+/// "no lock applies", so it is treated as a deny, as on the session path (`handler.rs`
+/// local_recheck). While the feed is down no agent nodes are served; the cost is small since a
+/// down lock stream usually means the CP is down and `Authorize` fails closed anyway.
 fn refuse_if_locked(inner: &Inner, peer: &AgentPeer) -> Result<(), ConnError> {
     if !inner.deps.lock_set.healthy() {
         tracing::warn!(
@@ -705,12 +698,11 @@ where
                             Err(e) => break protocol_error(&mut ws, ver, e.into()).await,
                         };
                         if !result.accepted {
-                            // Fast-fail: drop the pending entry now rather than making the
-                            // session wait out the dial-back deadline. Scoped to THIS peer's
-                            // own node/agent: an agent must not be able to
-                            // cancel another session's dial-back by naming its request_id.
-                            // Render the error as its typed enum (a closed set), never the
-                            // raw wire value - no peer text transits this line.
+                            // Fast-fail: drop the pending entry now instead of making the session
+                            // wait out the dial-back deadline. Scoped to THIS peer's node/agent,
+                            // so an agent cannot cancel another session's dial-back by naming its
+                            // request_id. The error is rendered as its typed enum, never the raw
+                            // wire value.
                             let code = crate::pbagent::DialBackErrorCode::try_from(result.error)
                                 .unwrap_or(crate::pbagent::DialBackErrorCode::Unspecified);
                             tracing::info!(node = %sanitize(&peer.node_name), error = ?code, "agent refused a dial-back (fast-fail)");
@@ -1042,16 +1034,11 @@ where
     ws.send(Message::Binary(WsBytes::from(payload))).await
 }
 
-/// Strip characters that could forge or corrupt an operator log line from untrusted
-/// peer-supplied text.
-///
-/// `char::is_control()` covers only category **Cc** (C0/C1 + DEL) - it misses the four
-/// classes that actually enable log/terminal attacks, so we strip them too:
-/// line/paragraph separators (Zl/Zp - new-line forging in JSON/log pipelines), bidi
-/// controls (reorder the rendered line to read as something else), zero-width/format
-/// characters (defeat grep and alerting), and the BOM. The inputs on this surface are
-/// short cert-derived identifiers and diagnostic strings, so dropping the (rare,
-/// non-load-bearing) format characters is harmless.
+/// Strip characters that could forge or corrupt an operator log line from untrusted peer text.
+/// `char::is_control()` covers only category Cc, so also strip the other classes that enable
+/// log/terminal attacks: line/paragraph separators (Zl/Zp, line forging in JSON pipelines), bidi
+/// controls (reorder the rendered line), zero-width/format characters (defeat grep and alerting)
+/// and the BOM. Inputs here are short identifiers, so dropping rare format characters is harmless.
 fn sanitize(s: &str) -> String {
     s.chars()
         .filter(|&c| !is_log_unsafe(c))

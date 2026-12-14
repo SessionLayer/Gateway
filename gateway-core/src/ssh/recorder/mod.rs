@@ -199,9 +199,9 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
                     },
                 );
                 if let Some(cmd) = command {
-                    // Record the exec command line as an input event (ALWAYS - even
-                    // for a legacy scp-over-exec, whose content is ALSO captured). The
-                    // command may itself be sensitive, so the transient copy scrubs.
+                    // Record the exec command line as an input event, even for a legacy scp-over-
+                    // exec (whose content is also captured). The command may be sensitive, so the
+                    // transient copy scrubs.
                     let text = Zeroizing::new(String::from_utf8_lossy(&cmd).into_owned());
                     let line = asciicast::event_line(self.elapsed(), EventCode::Input, &text);
                     self.push_asciicast(&line);
@@ -217,9 +217,8 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
                 target,
                 counters,
             } => {
-                // Metadata-only: emit a `<family>.opened` marker into the
-                // sealed stream - target, direction, capability, correlation id - but
-                // NEVER the forwarded bytes (arbitrary/binary, no universal decode).
+                // Metadata only: a `<family>.opened` marker (target, direction, capability,
+                // correlation id) goes into the sealed stream, never the forwarded bytes.
                 self.ensure_header(0, 0);
                 let label = tunnel_marker_open(direction, &target);
                 let line = asciicast::event_line(self.elapsed(), EventCode::Marker, &label);
@@ -381,9 +380,8 @@ impl<K: Eq + std::hash::Hash + Copy> Capture<K> {
     }
 }
 
-/// The canonical marker label for a file-transfer audit (an asciicast `m` event
-/// payload). A replay verifier reconstructs the file-transfer records from these,
-/// and the hash-chain (over the sealed stream) commits to them.
+/// Canonical marker label for a file-transfer audit (asciicast `m` event). A replay verifier
+/// rebuilds the file-transfer records from these, and the hash chain commits to them.
 fn audit_marker_label(a: &FileTransferAudit) -> Zeroizing<String> {
     Zeroizing::new(
         serde_json::to_string(&serde_json::json!({
@@ -427,7 +425,6 @@ fn tunnel_marker_close(
     .expect("tunnel marker serializes")
 }
 
-/// Counts one occurrence of an operator alert on its own counter.
 fn count_alert(
     cell: &'static std::sync::OnceLock<opentelemetry::metrics::Counter<u64>>,
     name: &'static str,
@@ -491,11 +488,9 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Bounded retry with backoff on FinalizeRecordingRequest, matching upload_with_retry's
-    /// shape. By this point the object is already durably uploaded (or the failure is
-    /// recorded some other way); the only remaining risk is losing the metadata commit to a
-    /// CP blip at exactly the wrong moment, which -- unlike NotifySessionEnd -- has no
-    /// CP-side reaper to self-heal it, so it's worth retrying past a single attempt.
+    /// Bounded retry with backoff, like upload_with_retry. The object is already uploaded; the
+    /// remaining risk is losing the metadata commit to a CP blip, and unlike NotifySessionEnd
+    /// there is no CP-side reaper to self-heal it.
     async fn finalize_recording_with_retry(
         &self,
         req: FinalizeRecordingRequest,
@@ -702,9 +697,9 @@ impl SessionRecorder for Recorder {
                 }
             };
 
-            // Upload with a FRESH short-lived credential fetched now (at session end) -
-            // a session-long begin-time credential would expire before a long session's
-            // PUT. Bounded retry with backoff. Bytes never traverse the CP.
+            // Upload with a fresh short-lived credential fetched at session end: a begin-time one
+            // would expire before a long session's PUT. Bounded retry; bytes never traverse the
+            // CP.
             let (status, outcome, req) = match finished {
                 Finished::Object(obj) => {
                     let byte_len = obj.byte_len();
@@ -812,10 +807,10 @@ pub struct RecorderFactoryImpl {
 }
 
 impl RecorderFactoryImpl {
-    /// Runs at startup, so a store the Gateway could never upload to fails the start instead
-    /// of every recording at session end. There is no implicit root store: an https store is
-    /// trusted only through `upload_ca_pem_path`. The spool limits are checked here too
-    /// (spec 9.8), and spool files a previous process left behind are removed.
+    /// Runs at startup so a store the Gateway could never upload to fails the start, not every
+    /// recording at session end. There is no implicit root store: https is trusted only through
+    /// `upload_ca_pem_path`. Spool limits are checked here too (spec 9.8), and leftover spool
+    /// files from a previous process are quarantined.
     pub fn new(cpauth: Arc<CpAuthClient>, config: RecorderConfig) -> io::Result<Self> {
         config
             .validate()
@@ -853,10 +848,9 @@ impl RecorderFactoryImpl {
             config.require_https,
             tls,
         ));
-        // Spool files a previous process left are kept, in quarantine: each is a
-        // readable INCOMPLETE recording. Only a configured spool directory is looked at:
-        // the fallback is the shared temporary directory, where other processes' files
-        // may live.
+        // Spool files a previous process left are kept in quarantine (each is a readable
+        // INCOMPLETE recording). Only a configured spool directory is scanned: the fallback is the
+        // shared temp dir, where other processes' files may live.
         let spool_dir = config.spool_dir.clone().unwrap_or_else(std::env::temp_dir);
         let mut quarantine_now = 0;
         if let Some(dir) = &config.spool_dir {
@@ -952,7 +946,6 @@ impl RecorderFactoryImpl {
         self
     }
 
-    /// The spool capacity shared by every recording this factory begins.
     pub fn spool_pool(&self) -> &Arc<SpoolPool> {
         &self.pool
     }

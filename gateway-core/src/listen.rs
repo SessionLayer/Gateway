@@ -1,11 +1,9 @@
 //! Listening sockets taken ahead of the server that serves them.
 //!
-//! A Gateway that drops privileges takes its sockets as root, since the SSH port may
-//! be privileged, and builds its servers only after the drop. The socket listens from
-//! the start, so no other process can take the port in between, as it could take a
-//! port bound with `SO_REUSEADDR` but not yet listening. A client that connects
-//! before the server is built waits in the backlog; nothing reads from it until the
-//! Gateway serves.
+//! A Gateway that drops privileges takes its sockets as root (the SSH port may be privileged) and
+//! builds its servers after the drop. The socket listens from the start, so no other process can
+//! take the port in between, as it could one bound with `SO_REUSEADDR` but not yet listening. A
+//! client connecting before the server is built waits in the backlog.
 
 use std::io;
 use std::net::ToSocketAddrs;

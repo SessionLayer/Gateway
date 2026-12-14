@@ -24,7 +24,6 @@ pub fn tag1_signature(keypair: &Ed25519Keypair, gateway_id: &str) -> io::Result<
     Ok(sign(keypair, &tag1)?.as_bytes().to_vec())
 }
 
-/// `hedge_secret` for `gateway_id` under `keypair`.
 pub fn hedge_secret(keypair: &Ed25519Keypair, gateway_id: &str) -> io::Result<HedgeSecret> {
     Ok(HedgeSecret::from_signature(&tag1_signature(
         keypair, gateway_id,

@@ -216,14 +216,12 @@ async fn run_ssh_connection(
     }
 }
 
-/// Holds an unauthenticated connection to its deadlines, measured from accept: the key
-/// exchange by the handshake timeout, authentication by the login grace (the longer device-flow
-/// grace once a device flow has started). Progress only ever moves a deadline later, so the
-/// state is read afresh each time one passes and nothing has to wake this task early.
-///
-/// Expiry cuts the socket. russh does not service a disconnect request during key exchange,
-/// and after sending one it waits for the peer to close, so a deadline that leaned on either
-/// could be held open by the very client it exists to remove.
+/// Holds an unauthenticated connection to its deadlines, measured from accept: key exchange by the
+/// handshake timeout, authentication by the login grace (the longer device-flow grace once a flow
+/// starts). Progress only moves a deadline later, so the state is re-read as each passes and
+/// nothing needs to wake this task early. Expiry cuts the socket: russh does not service a
+/// disconnect during key exchange and, after sending one, waits for the peer to close, so a
+/// deadline leaning on either could be held open by the client it exists to remove.
 async fn enforce_pre_auth_deadlines(
     inner: Arc<ServerInner>,
     conn: Arc<ConnState>,
@@ -343,12 +341,11 @@ pub async fn bind_on(
     })
 }
 
-/// The transport-level inactivity bound of an outer connection: the static idle bound plus the
-/// same backstop slack the inner leg uses, or none when it is 0 (no Gateway-side bound; the
-/// per-identity value from the Control Plane is enforced per session by the handler's idle
-/// watchdog). At exactly the static bound this timer raced the watchdog, and when it won the
-/// session ended as CLOSED instead of IDLE_TIMEOUT: the watchdog is the only path that
-/// attributes the idle teardown and runs it cleanly.
+/// Transport-level inactivity bound of an outer connection: the static idle bound plus the inner
+/// leg's backstop slack, or none when 0 (the per-identity CP value is enforced per session by the
+/// handler's idle watchdog). At exactly the static bound this timer raced the watchdog and,
+/// winning, ended the session as CLOSED instead of IDLE_TIMEOUT; only the watchdog attributes and
+/// runs the idle teardown cleanly.
 pub(crate) fn static_idle_timeout(max_session_idle_secs: u64) -> Option<Duration> {
     (max_session_idle_secs != 0).then(|| {
         Duration::from_secs(max_session_idle_secs.saturating_add(handler::IDLE_BACKSTOP_SLACK_SECS))
@@ -756,9 +753,9 @@ mod tests {
             Err(SshServerError::Config(_))
         ));
 
-        // Bounds on the two values HELLO_ACK proposes. The Agent enforces the SAME
-        // range, so a Gateway outside it would boot healthy and then be refused by
-        // every Agent in the fleet - reject it at startup, loudly.
+        // Bounds on the two values HELLO_ACK proposes. The Agent enforces the same range, so a
+        // Gateway outside it would boot healthy and be refused by every Agent: reject at startup,
+        // loudly.
         for outside in [
             AgentTransportConfig {
                 max_frame_bytes: 2 * 1024 * 1024,

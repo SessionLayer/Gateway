@@ -1,7 +1,6 @@
 //! The two audit lists a `FinalizeRecordingRequest` carries, each bounded so the request stays
-//! well inside the Control Plane's inbound limit (`recording.proto`, SIZE). Without a bound, a
-//! long SFTP session produced a finalize the Control Plane refused for its size, and the
-//! recording was never committed.
+//! well inside the Control Plane's inbound limit (`recording.proto`, SIZE). Unbounded, a long SFTP
+//! session made a finalize the CP refused for size and the recording was never committed.
 
 /// `FinalizeRecordingRequest.sftp_audit`.
 pub(crate) const SFTP_AUDIT_FIELD: u32 = 6;

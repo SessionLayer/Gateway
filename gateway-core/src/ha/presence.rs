@@ -530,11 +530,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_large_fleet_refreshes_concurrently_within_the_ttl_budget() {
-        // A Gateway holding many nodes must refresh them within the staleness TTL. With a
-        // per-RPC delay a SERIAL loop would take node_count * delay (well past any TTL); the
-        // bounded fan-out completes in ~ceil(node_count / K) * delay. 100 nodes @ 20ms serial is
-        // 2s; concurrent (~16-wide) is ~140ms - assert we are comfortably under a 1s budget AND
-        // that every node was actually heartbeated.
+        // Many nodes must refresh within the staleness TTL. With a per-RPC delay a serial loop
+        // takes node_count * delay (100 nodes @ 20ms = 2s, past any TTL); the bounded fan-out
+        // (~16-wide) takes ~140ms. Assert well under 1s and that every node was heartbeated.
         let store = FakeStore::with_delay(true, Duration::from_millis(20));
         let names: Vec<String> = (0..100).map(|i| format!("node-{i}")).collect();
         let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();

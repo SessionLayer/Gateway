@@ -11,11 +11,9 @@ pub enum ControlOut {
     Superseded,
 }
 
-/// Hand-written so the dial-back **token cannot transit `Debug`**: it must never be logged,
-/// persisted or echoed. `DialBackRequest` is prost-generated and would otherwise derive
-/// `Debug` including its `token` field, so a single future `debug!(?out)` in the control loop
-/// would dump a live single-use capability. Mirrors the `SessionGrant` redaction in
-/// `ssh/connector.rs`.
+/// Hand-written so the dial-back token cannot transit `Debug`: prost would derive it including
+/// `token`, and one future `debug!(?out)` would dump a live single-use capability. Mirrors the
+/// `SessionGrant` redaction in `ssh/connector.rs`.
 impl std::fmt::Debug for ControlOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -40,14 +38,11 @@ pub struct ControlHandle {
 
 impl ControlHandle {
     /// Signal the Agent to dial back, waiting up to `queue_timeout` for room in the control
-    /// channel's outbound queue.
-    ///
-    /// A **bounded `send`, not `try_send`**: a momentary burst of
-    /// concurrent sessions to a healthy agent queues and drains rather than shedding the
-    /// 17th onto the "node offline" path. Only a queue that stays full for the whole bound -
-    /// a genuinely saturated or wedged control channel - sheds, and it sheds as the distinct
-    /// [`RegistryError::Busy`], never conflated with [`RegistryError::ChannelGone`] (the
-    /// agent actually disconnected). Fail-closed either way; the two just log differently.
+    /// channel's outbound queue. A bounded `send`, not `try_send`: a burst of concurrent sessions
+    /// to a healthy agent queues and drains instead of shedding the 17th onto the "node offline"
+    /// path. Only a queue full for the whole bound (saturated or wedged channel) sheds, as
+    /// [`RegistryError::Busy`], distinct from [`RegistryError::ChannelGone`] (agent disconnected).
+    /// Fail-closed either way; they just log differently.
     pub async fn send_dial_back(
         &self,
         req: DialBackRequest,
