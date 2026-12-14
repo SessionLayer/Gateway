@@ -184,9 +184,8 @@ async fn mid_session_expiry_modes_and_lock_override() -> anyhow::Result<()> {
     cp.set_node_connection(NODE_ID, &format!("127.0.0.1:{node_port}"), trust);
     let client = client_container(&pin).await;
 
-    // grant_expiry is set AFTER the gateway is up (enroll + lock-feed sync are slow
-    // on the 2-core box), right before the session, so a small skew margin can't
-    // race the setup latency and expire the grant before the first channel opens.
+    // Set AFTER the gateway is up (enroll and lock-feed sync are slow on the 2-core box) so the
+    // setup latency cannot expire the grant before the first channel opens.
     const EXP: i64 = 10;
 
     let (gw, sd, _live) =
@@ -256,13 +255,11 @@ async fn mid_session_expiry_modes_and_lock_override() -> anyhow::Result<()> {
     let (gw, sd, live) =
         start_gateway(&cp, Arc::new(gw_config(MidSessionExpiryMode::RunToTtl, 0))).await;
     cp.set_grant_expiry(now_epoch() + 3600);
-    // Anchored to real state rather than a fixed delay, so slow container start under load
-    // cannot land the lock before the session exists. `live` alone is too early, though:
-    // `ensure_registered` fires when the Gateway commits to the SESSION, which precedes the
-    // shell channel actually opening -- firing on it produced an open-refusal (empty stdout)
-    // instead of the live teardown this test exists to prove. So require the session to have
-    // stayed live across several polls, and have the shell emit its marker repeatedly, so the
-    // assertion does not depend on hitting one exact instant.
+    // Anchored to real state, not a fixed delay. `live` alone is too early: `ensure_registered`
+    // fires when the Gateway commits to the SESSION, before the shell channel opens, and locking
+    // then produced an open-refusal (empty stdout) instead of the live teardown under test. So
+    // require the session to stay live across several polls, and have the shell emit its marker
+    // repeatedly.
     let mut live_polls = 0;
     cp.push_lock_when(
         gateway_core::pb::Lock {

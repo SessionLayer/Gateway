@@ -296,11 +296,10 @@ async fn hung_peer_is_bounded_by_timeout() {
     assert_connect_or_timeout(err);
 }
 
-/// The mock CP listens on `https://127.0.0.1:<port>` with a certificate that names only
-/// `cp.internal`: the shape of a CP reached by address or through a load balancer. Enrolment and
-/// the runtime channel the session RPCs ride both take their parameters from
-/// [`GatewayConfig::cp_channel_params`], as the daemon does, so `bootstrap.server_name` must
-/// reach both. Verifying the runtime channel against the endpoint host instead fails every SSH
+/// The mock CP listens on `https://127.0.0.1:<port>` with a certificate naming only `cp.internal`:
+/// a CP reached by address or through a load balancer. Enrolment and the runtime channel both take
+/// their parameters from [`GatewayConfig::cp_channel_params`], so `bootstrap.server_name` must
+/// reach both. Verifying the runtime channel against the endpoint host would fail every SSH
 /// session while enrolment still looks healthy.
 #[tokio::test]
 async fn bootstrap_server_name_reaches_enrolment_and_session_rpcs() {

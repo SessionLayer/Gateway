@@ -20,27 +20,24 @@ const CLIENT_IMAGE: &str = "sessionlayer-gw-sshclient:test";
 const NODE_IMAGE: &str = "sessionlayer-gw-testnode:test";
 const NODE_ID: &str = "node-idle";
 
-// The Gateway's idle clock works in whole seconds: activity is stamped with the current second,
-// rounded down, and the watchdog sleeps whole seconds. A bound of B therefore ends a session
-// between B-1 and B+1 seconds after its last forwarded byte, and every timing below is derived
-// from that, not from what a quiet machine happens to do.
-//
-// The clock also starts at admission, before the inner leg is dialled and the command started,
-// so the tightened bound has to cover that window on a loaded runner as well as the gaps
-// between output lines.
+// The idle clock works in whole seconds: activity is stamped with the current second, rounded
+// down, and the watchdog sleeps whole seconds. A bound of B therefore ends a session between B-1
+// and B+1 seconds after its last forwarded byte, and every timing below derives from that.
+// The clock also starts at admission, before the inner leg is dialled, so the tightened bound has
+// to cover that window on a loaded runner as well as the gaps between output lines.
 const TIGHT_IDLE_SECS: u64 = 10;
 // One line a second leaves the active session TIGHT_IDLE_SECS - 2 seconds of slack per gap
 // against the bound's earliest firing, and it runs 1.5x the bound, so only output keeps it up.
 const ACTIVE_LINES: u64 = 15;
-// The static bound the loosening scenario must stay at. Far enough above TIGHT_IDLE_SECS that
-// "torn down at the static bound" and "torn down by a stale tightened bound" cannot overlap
-// even with the second of rounding and a slow start on each.
+// The static bound the loosening scenario must stay at, far enough above TIGHT_IDLE_SECS that a
+// teardown at the static bound and one by a stale tightened bound cannot overlap, even with the
+// second of rounding and a slow start on each.
 const STATIC_IDLE_SECS: u64 = 20;
 // SSH keepalives every 2 s: protocol traffic that forwards no bytes, so it must not count as
-// activity. It also keeps the outer transport busy. That transport has an inactivity timer of
-// its own, set to the same static `inner.max_session_idle_secs`; when the static bound is the
-// effective one, a silent client lets that timer race the Gateway's idle watchdog and end the
-// session as CLOSED. Only the watchdog attributes IDLE_TIMEOUT, which is what this test checks.
+// activity. They also keep the outer transport busy: that transport has an inactivity timer of its
+// own, equal to the static `inner.max_session_idle_secs`, so a silent client lets it race the idle
+// watchdog and end the session as CLOSED. Only the watchdog attributes IDLE_TIMEOUT, which is what
+// this test checks.
 const CLIENT_KEEPALIVE_SECS: u64 = 2;
 
 struct KeyMat {
@@ -326,11 +323,11 @@ async fn per_identity_idle_timeout_tightens_and_never_loosens() -> anyhow::Resul
     Ok(())
 }
 
-/// The static bound with a client that sends no SSH keepalives, so nothing but the bound itself
-/// ends the session. The outer transport's own inactivity timer must sit past the bound, or it
-/// races the idle watchdog and the session is recorded as CLOSED. Which one wins a given race
-/// turns on sub-second timing, so several silent sessions run at once: each is an independent
-/// draw, and every one must come back IDLE_TIMEOUT.
+/// The static bound with a client that sends no SSH keepalives, so only the bound ends the
+/// session. The outer transport's own inactivity timer must sit past the bound, or it races the
+/// idle watchdog and the session is recorded as CLOSED. The race turns on sub-second timing, so
+/// several silent sessions run at once: each is an independent draw and every one must come back
+/// IDLE_TIMEOUT.
 #[tokio::test]
 async fn silent_clients_at_the_static_bound_are_recorded_as_idle_timeout() -> anyhow::Result<()> {
     const SILENT_IDLE_SECS: u64 = 11;

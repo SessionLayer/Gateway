@@ -82,16 +82,13 @@ metadata:
   name: sessionlayer-gateway
   labels: { app.kubernetes.io/name: sessionlayer-gateway }
 spec:
-  # One Deployment is one Gateway. A second replica would read the same config
-  # and data dir: with the claim below one identity used twice reads to the
-  # Control Plane as a clone, which auto-locks it, and without it both pods
-  # enroll with the same single-use token. Run a second Gateway as a second
-  # Deployment with its own name, token and claim, and set
-  # `ha.coordination.backend` so the two can signal each other.
+  # One Deployment is one Gateway: a second replica shares the config and data dir, so an
+  # identity used twice reads as a clone and is auto-locked (without the claim below, both pods
+  # enroll with the same single-use token). Run a second Gateway as its own Deployment with its
+  # own name, token and claim, and set `ha.coordination.backend` so the two can signal each other.
   replicas: 1
-  # The old pod goes before the new one starts. The identity store takes an
-  # exclusive lock on the data dir, so a surge pod beside the old one could
-  # never start and a rolling update would never finish.
+  # The identity store's exclusive data-dir lock means a surge pod could never start and a
+  # rolling update never finish: the old pod goes first.
   strategy:
     type: Recreate
   selector:
@@ -101,23 +98,19 @@ spec:
       labels: { app.kubernetes.io/name: sessionlayer-gateway }
     spec:
       automountServiceAccountToken: false
-      # The worst-case drain is ha.drain.pre_drain_grace_secs (5) + deadline_secs (30)
-      # + 5s to settle sessions torn down at the deadline + ssh.recorder.upload_timeout_secs
-      # (30) + 10s to finalize their recordings = 80s. During it the Gateway stops
-      # advertising ready, lets live sessions finish and finalizes their recordings.
-      # Kubernetes' 30s default SIGKILLs before the session deadline, so the promise that
-      # recordings are finalized on a clean drain would be broken by the platform rather
-      # than by the code. Raise this with any of those values.
+      # Worst-case drain: ha.drain.pre_drain_grace_secs (5) + deadline_secs (30) + 5s to settle
+      # sessions torn down at the deadline + ssh.recorder.upload_timeout_secs (30) + 10s to
+      # finalize recordings = 80s. Kubernetes' 30s default would SIGKILL before the session
+      # deadline and break the finalize-on-clean-drain promise. Raise this with any of those values.
       terminationGracePeriodSeconds: 90
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
-        # Hand the data volume to fsGroup once, when it is new. The default, Always,
-        # adds group read and write to every file and directory on each mount, which
-        # would loosen the keys kept there to 0660 and leave the recording spool
-        # group-writable; the Gateway refuses to start on either.
+        # Hand the volume to fsGroup once, when new. The default, Always, adds group read/write on
+        # each mount, loosening keys to 0660 and the spool to group-writable; the Gateway refuses
+        # to start on either.
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
@@ -147,9 +140,8 @@ spec:
             httpGet: { path: /readyz, port: 8081 }
             periodSeconds: 2
             failureThreshold: 2
-          # Liveness and startup use the readiness port, not SSH: the kubelet
-          # probes from the node's address, which the SSH source allowlist
-          # leaves out, so a probe on 2222 is refused and logged every time.
+          # Liveness and startup use the readiness port: kubelet probes come from an address the
+          # SSH allowlist excludes, so a probe on 2222 is refused and logged every time.
           livenessProbe:
             tcpSocket: { port: 8081 }
             periodSeconds: 15
@@ -159,8 +151,7 @@ spec:
             periodSeconds: 5
             failureThreshold: 30
       volumes:
-        # The enrolled identity and its generation. An emptyDir loses them on
-        # every restart, and re-enrolling needs a fresh single-use token.
+        # The enrolled identity and its generation: an emptyDir loses them on restart, and re-enrolling needs a fresh token.
         - name: data
           persistentVolumeClaim:
             claimName: sessionlayer-gateway-data

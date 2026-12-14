@@ -287,10 +287,10 @@ async fn the_transport_does_not_serve_agents_until_the_lock_feed_is_ready() {
 
 #[tokio::test]
 async fn a_dropped_lock_feed_refuses_new_registration_and_dial_back_redemption() {
-    // The feed WAS healthy (so the transport is serving), then the CP stream drops mid-life:
-    // a lock raised at the CP during the outage never arrives, so an empty set is not
-    // evidence the agent is unlocked. Both a new registration and a dial-back redemption of
-    // a token issued while healthy must fail closed.
+    // The feed WAS healthy (so the transport is serving), then the CP stream drops mid-life: a
+    // lock raised at the CP during the outage never arrives, so an empty set is no evidence the
+    // agent is unlocked. A new registration and a dial-back redemption of a token issued while
+    // healthy must both fail closed.
     let h = Harness::start().await;
     let client = h.agent(AGENT, NODE);
 

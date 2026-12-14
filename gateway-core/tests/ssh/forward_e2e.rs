@@ -25,11 +25,10 @@ const NODE_IMAGE: &str = "sessionlayer-gw-testnode";
 const NODE_TAG: &str = "test";
 const NODE_ID: &str = "node-e2e";
 
-// The client containers run on the host network, so a `-L` port here is a port on the runner
-// itself, shared with every test nextest runs alongside this one: two tests on one port turn
-// into "Address already in use" for whichever binds second. Each test owns its ports, kept
-// distinct by `host_listener_ports_are_distinct`. (The `-R` ports bind inside the node
-// container's own network namespace and cannot collide.)
+// The client containers run on the host network, so a `-L` port here is a port on the runner,
+// shared with every test nextest runs alongside: two tests on one port give "Address already in
+// use" for whichever binds second. Each test owns its ports, kept distinct by
+// `host_listener_ports_are_distinct`. (`-R` ports bind inside the node container's namespace.)
 const GRANTED_FORWARD_PORT: u16 = 15122;
 const RECORDED_FORWARD_PORT: u16 = 15322;
 const LOCKED_FORWARD_PORT: u16 = 15422;
@@ -58,11 +57,10 @@ fn host_listener_ports_are_distinct() {
 }
 
 /// `probe <port>` connects to a local forward's listener and prints `PROBE=connected` followed
-/// by the first 15 bytes the far end sends - the node's SSH banner when the channel was
-/// admitted, nothing (EOF) when it was refused. It retries only while nothing is listening yet,
-/// up to 20 s, then prints `PROBE=not-listening`; a read that never ends prints
-/// `PROBE=read-failed:<rc>`. Every outcome is printed, so a caller can tell a refused channel
-/// from a forward that never came up instead of reading both as "no banner".
+/// by the first 15 bytes the far end sends: the node's SSH banner when the channel was admitted,
+/// nothing (EOF) when refused. It retries only while nothing is listening, up to 20 s, then
+/// prints `PROBE=not-listening`; a read that never ends prints `PROBE=read-failed:<rc>`, so a
+/// refused channel is told from a forward that never came up.
 const PROBE_FN: &str = r#"probe() {
   local port=$1 end=$((SECONDS + 20)) rc
   while :; do
@@ -614,10 +612,9 @@ async fn x11_request_relayed_to_node_only_when_granted() -> anyhow::Result<()> {
     .await;
     let _ = node_port;
 
-    // `ssh -Y` (TRUSTED X11) uses the local xauth cookie directly - unlike `-X`
-    // (untrusted), which runs `xauth generate` against a live X server (absent
-    // here). We set a dummy DISPLAY + cookie so the client actually SENDS the
-    // x11-req; the `x11` capability is identical for -X/-Y.
+    // `ssh -Y` (trusted X11) uses the local xauth cookie directly, unlike `-X`, which runs
+    // `xauth generate` against a live X server (absent here). A dummy DISPLAY and cookie make the
+    // client send the x11-req; the `x11` capability is the same for -X/-Y.
     let x11_script = |gw_port: u16| -> Vec<String> {
         let opts = ssh_opts(gw_port);
         vec![
@@ -656,19 +653,15 @@ async fn x11_request_relayed_to_node_only_when_granted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The on-node half of the X11 round trip: a real X11 client connection-setup
-/// packet (X Window System Protocol §8) built from the node's OWN fake cookie
-/// (the one the node's real sshd installed for the forwarded display, read back
-/// via `xauth list`), so the client ssh's cookie-substitution relay accepts and
-/// forwards it rather than closing the connection as an unauthenticated peer. A
-/// marker appended after the fixed-size packet rides through unmodified -- only
-/// the 16-byte auth-data field is ever rewritten in place. No X server or X
-/// client library involved on either side.
+/// The on-node half of the X11 round trip: a real X11 connection-setup packet (X Window System
+/// Protocol §8) built from the node's own fake cookie (read back via `xauth list`), so the client
+/// ssh's cookie-substitution relay forwards it instead of closing the connection as
+/// unauthenticated. A marker after the fixed-size packet rides through unmodified; only the
+/// 16-byte auth-data field is rewritten in place.
 ///
-/// The two length fields must be exact, because OpenSSH's `x11_open_helper`
-/// rejects on `proto_len != strlen("MIT-MAGIC-COOKIE-1")` and then reads the
-/// auth data at `12 + ((proto_len + 3) & ~3)`: 18 (`\x12`), and the name padded
-/// to the 4-byte boundary, putting the cookie at offset 32.
+/// The two length fields must be exact: OpenSSH's `x11_open_helper` rejects
+/// `proto_len != strlen("MIT-MAGIC-COOKIE-1")` and reads the auth data at
+/// `12 + ((proto_len + 3) & ~3)`: 18 (`\x12`), name padded to 4 bytes, cookie at offset 32.
 const X11_MARKER: &str = "X11_ROUNDTRIP_MARKER_9f2a3";
 
 async fn write_x11_probe_script(node: &ContainerAsync<GenericImage>) {
@@ -705,11 +698,9 @@ echo NODE_SENT_OK
     assert_eq!(code, Some(0), "writing the node-side x11 probe failed: {e}");
 }
 
-/// Client side: a raw listener stands in for the local X server the real x11
-/// forward would relay to (`DISPLAY=127.0.0.1:99` -- an explicit host, so ssh's
-/// local x11 forwarding dials out over TCP to 127.0.0.1:6099 instead of a unix
-/// socket). Captures whatever the node-side probe sends through the reverse
-/// channel.
+/// Client side: a raw listener stands in for the local X server (`DISPLAY=127.0.0.1:99`, an
+/// explicit host, so ssh dials 127.0.0.1:6099 over TCP instead of a unix socket) and captures
+/// whatever the node-side probe sends through the reverse channel.
 fn x11_roundtrip_script(gw_port: u16) -> Vec<String> {
     let opts = ssh_opts(gw_port);
     vec![
@@ -727,10 +718,9 @@ fn x11_roundtrip_script(gw_port: u16) -> Vec<String> {
     ]
 }
 
-/// The Gateway's relay here is pure pass-through (no cookie rewriting), so a red run
-/// is more likely the probe than the relay: this failed once on the probe's own setup
-/// packet, and reproduced identically against the node's sshd with no Gateway in the
-/// path. Run it that way before suspecting the relay.
+/// The Gateway's relay here is pure pass-through, so a red run is more likely the probe than the
+/// relay: this failed once on the probe's own setup packet, identically against the node's sshd
+/// with no Gateway in the path. Run it that way before suspecting the relay.
 #[tokio::test]
 async fn x11_reverse_channel_carries_real_bytes_end_to_end() -> anyhow::Result<()> {
     build_images().await?;
@@ -1086,12 +1076,11 @@ fn second_local_forward_via_master(gw_port: u16, lport: u16, target: &str) -> Ve
     ]
 }
 
-/// Nothing pushes a lock or a new decision to the Gateway when a node is relabeled --
-/// the node's inventory labels just change in the CP. The lock here targets the label
-/// the node moves TO, so it cannot match the ORIGINAL `Authorized.bindings` captured at
-/// connect; only a fresh per-channel re-authorize (`local_recheck_value`, forced every
-/// time here via `decision_ttl=0`) observes the new label. The refusal must land on the
-/// LIVE, already-open connection at its next channel-open, not merely on a new session.
+/// Nothing pushes a lock or a new decision when a node is relabeled; the labels just change in
+/// the CP. The lock targets the label the node moves TO, so it cannot match the
+/// `Authorized.bindings` captured at connect; only a fresh per-channel re-authorize
+/// (`local_recheck_value`, forced by `decision_ttl=0`) sees the new label. The refusal must land
+/// on the LIVE connection at its next channel-open, not merely on a new session.
 #[tokio::test]
 async fn relabeling_a_node_mid_session_is_caught_at_the_next_recheck() -> anyhow::Result<()> {
     build_images().await?;

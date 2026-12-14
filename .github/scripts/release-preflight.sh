@@ -49,7 +49,6 @@ is_prerelease() {
   [[ $1 =~ $VERSION_RE ]] && [ -n "${BASH_REMATCH[4]}" ]
 }
 
-# A top-level scalar of Chart.yaml, unquoted.
 chart_field() {
   sed -n "s/^$1:[[:space:]]*//p" "$CHART_DIR/Chart.yaml" | head -1 | tr -d "\"'" | sed 's/[[:space:]]*$//'
 }

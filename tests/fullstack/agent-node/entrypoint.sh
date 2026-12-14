@@ -2,25 +2,22 @@
 # The agent binary + bootstrap CA are docker-cp'd into /agent by run.sh; the join material
 # and endpoints come from env.
 #
-# The agent runs as `deploy` (non-root): it therefore CANNOT read the node host key, so
-# host identity is anchored out-of-band (run.sh generates the key, places it in the
-# container before start, and registers it as the pinned host anchor). It dials OUT and
-# splices each dial-back to AGENT_SPLICE_ADDR - an address it reads from its OWN config,
-# never from the wire. The default is this container's own :22; run.sh overrides it with
-# the port it started this node's sshd on, so the splice target is one the harness
-# created rather than whatever happens to answer on 22.
+# The agent runs as non-root `deploy` and so cannot read the node host key: host identity is
+# anchored out-of-band (run.sh generates the key, places it in the container before start and
+# registers it as the pinned anchor). It dials OUT and splices each dial-back to
+# AGENT_SPLICE_ADDR, read from its own config, never the wire. Default is this container's :22;
+# run.sh overrides it with the port it started this node's sshd on, so the target is one the
+# harness created, not whatever answers on 22.
 #
-# AGENT_JOIN_METHOD picks the join: `token` (AGENT_JOIN_TOKEN), `oidc` (a workload token
-# at /agent/join/oidc.jwt) or `mtls` (an operator certificate and key at
-# /agent/join/operator.{pem,key}). Without AGENT_GATEWAY_ENDPOINT the agent runs
-# identity-only. Its exit status lands in /agent/agent.exit, because the exit code is what
-# the agent uses to say "terminal, do not restart into this" (3: locked as a clone).
+# AGENT_JOIN_METHOD picks the join: `token` (AGENT_JOIN_TOKEN), `oidc` (a workload token at
+# /agent/join/oidc.jwt) or `mtls` (operator certificate and key at /agent/join/operator.{pem,key}).
+# Without AGENT_GATEWAY_ENDPOINT the agent runs identity-only. Its exit status lands in
+# /agent/agent.exit: the code is how it says "terminal, do not restart" (3: locked as a clone).
 set -eu
 
 if [ -n "${AGENT_NODE_NAME:-}" ] && [ -x /agent/sessionlayer-agent ]; then
-	# The data-dir must exist BEFORE the agent starts: Tier-0 hardening opens it to build
-	# the Landlock ruleset, and a missing directory aborts the agent at startup rather
-	# than being created on demand.
+	# The data-dir must exist BEFORE the agent starts: Tier-0 hardening opens it to build the
+	# Landlock ruleset, and a missing directory aborts startup.
 	mkdir -p /agent/data
 	chown -R deploy /agent 2>/dev/null || true
 	rm -f /agent/agent.exit

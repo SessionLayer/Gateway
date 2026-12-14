@@ -15,10 +15,8 @@ on:
       fs_hardening:
         description: "off | log | seccomp | full (the real-data-path under the Tier-0 profile)"
         default: full
-  # Run the hardened profile on PRs that touch the data plane / hardening / harness,
-  # so the seccomp/Landlock allow-list is verified against the REAL data path (russh,
-  # rustls-ring, tonic mTLS, hyper WORM, splice) continuously - not only in the
-  # subprocess canary. Repo-relative paths (CI checks this repo out into Gateway/).
+  # PRs touching the data plane, hardening or harness run the hardened profile, so the
+  # seccomp/Landlock allow-list is checked against the real data path, not only the canary.
   pull_request:
     paths:
       - "gateway/**"
@@ -32,8 +30,7 @@ on:
 permissions:
   contents: read
 
-# The nightly run gets its own group so it never cancels, or is cancelled by, a
-# push run on main.
+# Nightly gets its own group so it never cancels, or is cancelled by, a push run on main.
 concurrency:
   group: fullstack-e2e-${{ github.event_name == 'schedule' && 'nightly-' || '' }}${{ github.ref }}-${{ github.event.inputs.topology || 'matrix' }}
   cancel-in-progress: true
@@ -66,9 +63,7 @@ jobs:
           ref: ${{ github.event.inputs.agent_ref || 'main' }}
           path: Agent
 
-      # The cache restores the CP's local Maven repository, keyed on its pom.xml.
-      # From an empty repository the build fetches every plugin and dependency
-      # from Maven Central, which answers bursts with 429.
+      # Caches the CP's Maven repository (keyed on pom.xml): from empty, Maven Central answers bursts with 429.
       - name: Set up JDK 25 (CP jar)
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -94,10 +89,8 @@ jobs:
         with:
           tool: protoc
 
-      # mvnw makes one download attempt for the Maven distribution, so a single
-      # failed fetch from Maven Central failed this job. Restore the distribution
-      # from the cache, keyed on the CP's wrapper properties, and on a miss fetch it
-      # with retries before the build.
+      # mvnw tries the Maven distribution download once, so a single failed fetch failed the job:
+      # restore it from cache, or on a miss fetch it with retries.
       - name: Cache the Maven distribution
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -119,11 +112,8 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # A CP ref that has .github/ci-maven-settings.xml resolves through Google's
-      # mirror of Maven Central, which serves the same files: Central answers
-      # runner IPs with 429 for minutes at a time, and a pom.xml change misses
-      # the cache above. An older cp_ref has no such file and resolves from
-      # Central.
+      # A CP ref with .github/ci-maven-settings.xml resolves through Google's Maven Central mirror
+      # (Central 429s runner IPs for minutes); an older ref has none and uses Central.
       - name: Build the real CP boot jar
         working-directory: ControlPlane
         run: |
@@ -143,10 +133,8 @@ jobs:
         working-directory: Gateway
         env:
           TOPOLOGY: ${{ matrix.topology }}
-          # The load-bearing hardening gate: the real session runs UNDER
-          # seccomp=enforce + Landlock. Non-dispatch runs (PR/nightly) default to full.
-          # The agent topology does not take a hardening profile - its Gateway config has
-          # no hardening block - so the hardened data path is proven by the core leg.
+          # The hardening gate: the real session runs under seccomp=enforce + Landlock (default
+          # full outside dispatch). The agent topology has no hardening block; the core leg proves it.
           FS_HARDENING: ${{ github.event.inputs.fs_hardening || 'full' }}
         run: |
           set -euo pipefail
@@ -162,9 +150,8 @@ jobs:
           echo "GATEWAY_BIN=$GATEWAY_BIN"
           bash tests/fullstack/run.sh
 
-  # A failed nightly run on main opens one tracking issue labelled
-  # nightly-failure, or comments on the one already open, so a red night is seen
-  # the next morning. 1.0 needs seven green nights in a row before rc.1 (EC-7).
+  # A failed nightly on main opens (or comments on) one nightly-failure issue. 1.0 needs seven
+  # green nights in a row before rc.1 (EC-7).
   nightly-failure:
     needs: [fullstack-e2e]
     if: failure() && github.event_name == 'schedule'

@@ -43,8 +43,6 @@ fn seed(label: &str) -> [u8; 32] {
     Sha256::digest(format!("SessionLayer/recording/SLREC2/vectors/{label}")).into()
 }
 
-// ---------------------------------------------------------------- payload records
-
 fn header_record(rid: &str) -> Vec<u8> {
     let mut s = serde_json::to_string(&json!({
         "version": 2, "width": 80, "height": 24, "timestamp": 1_700_000_000u64,
@@ -115,8 +113,6 @@ fn basic_records(rid: &str) -> Vec<Vec<u8>> {
     unreachable!("a pad of 0..7 puts a multi-byte character across offset 4096")
 }
 
-// ---------------------------------------------------------------- keys
-
 struct Keys {
     a: p256::SecretKey,
     b: p256::SecretKey,
@@ -164,8 +160,6 @@ fn keys() -> Keys {
         json,
     }
 }
-
-// ---------------------------------------------------------------- writer runs
 
 #[derive(Clone)]
 struct Inputs {
@@ -256,8 +250,6 @@ fn build(k: &Keys, i: &Inputs) -> Built {
     }
 }
 
-// ---------------------------------------------------------------- object surgery
-
 /// `(offset, type, ct_len)` of every frame.
 fn frames(o: &[u8]) -> Vec<(usize, u8, usize)> {
     let mut out = Vec::new();
@@ -342,8 +334,6 @@ fn manual(base: &Built, sizes: &[usize]) -> Vec<u8> {
     o.extend_from_slice(&sealer.seal(sizes.len() as u64, TYPE_FINAL, &t.encode()));
     o
 }
-
-// ---------------------------------------------------------------- GCM over two keys
 
 const R: u128 = 0xE1 << 120;
 
@@ -522,8 +512,6 @@ fn dual_wrap(k: &Keys) -> Vec<u8> {
     o
 }
 
-// ---------------------------------------------------------------- the manifest
-
 struct Gen {
     keys: Keys,
     vectors: Vec<Value>,
@@ -674,7 +662,6 @@ fn main() -> anyhow::Result<()> {
         files: Vec::new(),
     };
 
-    // ---- positive
     let basic_in = Inputs::basic();
     let base = build(&k, &basic_in);
     let o = base.object.clone();
@@ -924,7 +911,6 @@ fn main() -> anyhow::Result<()> {
         want("complete", "anchored"),
     );
 
-    // ---- HPKE
     let ikm_e = unhex("a90d3417c3da9cb6c6ae19b4b5dd6cc9529a4cc24efb7ae0ace1f31887a8cd6c");
     let info = unhex("4f6465206f6e2061204772656369616e2055726e");
     let pt = unhex("4265617574792069732074727574682c20747275746820626561757479");
@@ -942,7 +928,6 @@ fn main() -> anyhow::Result<()> {
         json!({"key": "hpke-rfc", "enc_hex": hex(&enc_rfc), "ct_hex": hex(&ct), "info_hex": hex(&info), "pt_hex": hex(&pt),
             "shared_secret_hex": hex(&ctx.shared_secret[..]), "key_hex": hex(&ctx.key[..]), "base_nonce_hex": hex(&ctx.base_nonce)}));
 
-    // ---- header
     let hd = |g: &mut Gen, name: &str, desc: &str, obj: &[u8], code: &'static str| {
         g.object(
             name,
@@ -1083,7 +1068,6 @@ fn main() -> anyhow::Result<()> {
         "malformed_header",
     );
 
-    // ---- key
     let kid_b = slrec2::kid(&k.b.public_key());
     g.object(
         "kid-unknown",
@@ -1172,7 +1156,6 @@ fn main() -> anyhow::Result<()> {
         &splice(&o, 46, 65, &[&unc[..33], &neg_y[..]].concat()),
     );
 
-    // ---- frame
     let (p0, _, l0) = f[0];
     let (p1, _, l1) = f[1];
     let (pf, _, _) = f[f.len() - 1];
@@ -1372,7 +1355,6 @@ fn main() -> anyhow::Result<()> {
         want("complete", "unanchored"),
     );
 
-    // ---- incomplete
     g.object(
         "missing-final",
         "incomplete",
@@ -1552,7 +1534,6 @@ fn main() -> anyhow::Result<()> {
         "chain_mismatch",
     );
 
-    // ---- anchor
     let mut ai = Inputs::basic();
     ai.rng = [9u8; 32];
     ai.records = basic_in
@@ -1796,7 +1777,6 @@ fn main() -> anyhow::Result<()> {
         json!({"gateway_id": "gw-test", "sk_hedge_seed_hex": hex(&sk_seed), "tag1_hex": hex(&slrec2::hedge_tag1("gw-test")?),
             "signature_hex": hex(&sig), "hedge_secret_hex": hex(hs.as_bytes())}));
 
-    // ---- encoding
     g.other(
         "kid-compressed-spki",
         "encoding",

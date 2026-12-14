@@ -109,15 +109,12 @@ async fn sk_ecdsa_publickey_resolves_to_break_glass() {
     );
 }
 
-/// A registered break-glass key and an unregistered one must cost the SAME number of CP
-/// round-trips. Resolving the pin only after a break-glass miss made the registered case
-/// answer in one RPC and the unregistered case in two, so anyone holding a security key's
-/// private material could learn by latency alone whether it is provisioned for emergency
-/// access -- without tripping the alert path that makes break-glass probing visible.
-///
-/// Asserts the RPC COUNT, not the auth outcome: the outcomes already differ (that is the
-/// point of authentication), so a test that only checked accept-vs-reject would pass
-/// against the leaking implementation.
+/// A registered break-glass key and an unregistered one must cost the SAME number of CP round-
+/// trips. Resolving the pin only after a break-glass miss answered the registered case in one RPC
+/// and the unregistered in two, so anyone holding a security key could learn by latency alone
+/// whether it is provisioned for emergency access, without tripping the alert path. Asserts the
+/// RPC COUNT, not the auth outcome: the outcomes differ anyway, so an accept-vs-reject check would
+/// pass against the leaking implementation.
 #[tokio::test]
 async fn break_glass_probe_costs_the_same_rpcs_whether_or_not_the_key_is_registered() {
     async fn rpcs_for(registered: bool) -> (usize, usize) {
@@ -181,11 +178,10 @@ async fn sk_ecdsa_non_breakglass_key_falls_through_to_pin() {
     );
 }
 
-/// FR-ACC-6 / Q-8=a: a registered break-glass key whose verified signature does not
-/// assert both user presence and user verification is no break-glass login, even when
-/// the Control Plane answers with a token (MockCp mints for any registered key, as a
-/// Control Plane older than the flags rule would). The Control Plane is still asked,
-/// once, with the signature's flags, so it can audit and alert on a registered key
+/// FR-ACC-6 / Q-8=a: a registered break-glass key whose verified signature does not assert both
+/// user presence and user verification is no break-glass login, even when the CP answers with a
+/// token (MockCp mints for any registered key, as a CP older than the flags rule would). The CP is
+/// still asked, once, with the signature's flags, so it can audit and alert on a registered key
 /// used without its PIN or touch.
 #[tokio::test]
 async fn break_glass_without_user_presence_and_verification_is_refused_and_reported() {
@@ -688,15 +684,13 @@ async fn await_finalized(cp: &MockCp) -> gateway_core::pb::FinalizeRecordingRequ
     panic!("the recording was never finalized");
 }
 
-//
-// The client image bakes OpenSSH's `sk-dummy.so` - a virtual FIDO2 authenticator
-// - so a genuine `ecdsa-sk` key is enrolled and the stock `ssh` client produces a
-// REAL FIDO possession signature. russh verifies that signature server-side, then
-// hands the handler its FIDO flags, and the key resolves as a break-glass
-// credential only if they assert user presence AND user verification. sk-dummy
-// signs with exactly the flags the key was enrolled with (sk-dummy.c:
-// `response->flags = flags`) and never asks for a PIN, so each enrolment option is
-// a deterministic flag set. This is the primary break-glass auth path end-to-end.
+// The client image bakes OpenSSH's `sk-dummy.so`, a virtual FIDO2 authenticator, so a genuine
+// `ecdsa-sk` key is enrolled and the stock `ssh` client produces a REAL FIDO possession signature.
+// russh verifies it server-side and hands the handler its FIDO flags; the key resolves as a break-
+// glass credential only if they assert user presence AND user verification. sk-dummy signs with
+// exactly the flags the key was enrolled with (`response->flags = flags`) and never asks for a
+// PIN, so each enrolment option is a deterministic flag set. This is the primary break-glass auth
+// path end-to-end.
 
 const SK_PROVIDER: &str = "/usr/local/lib/sk-dummy.so";
 
@@ -725,9 +719,8 @@ async fn sk_ecdsa_fido2_break_glass_session_e2e() -> anyhow::Result<()> {
     let (gw_port, _sd) = start_gateway(&cp, Arc::new(gw_config(recorder))).await;
     let client = client_container().await;
 
-    // Enroll a REAL FIDO2 ecdsa-sk key with the virtual authenticator, as a
-    // break-glass key must be: `-O verify-required`, touch-required (no
-    // `-O no-touch-required`). Its signatures assert UP and UV (flags 0x05).
+    // Enroll a REAL FIDO2 ecdsa-sk key on the virtual authenticator, as a break-glass key must be:
+    // `-O verify-required`, touch-required. Its signatures assert UP and UV (flags 0x05).
     let (code, _out, stderr) = ssh_exec(
         &client,
         vec![
@@ -767,11 +760,10 @@ async fn sk_ecdsa_fido2_break_glass_session_e2e() -> anyhow::Result<()> {
     );
     cp.register_break_glass_key(sk_pub.to_bytes()?, "breakglass-admin", &["deploy"]);
 
-    // NEGATIVE: the registered break-glass PUBLIC key is listable, so possession
-    // of the FIDO private key must be REQUIRED. Offer the same key but with a BROKEN
-    // provider so the client cannot produce a FIDO assertion → russh never receives a
-    // valid signature → auth fails → NO break-glass session, NO activation. (Possession
-    // is enforced by russh before auth_publickey; see the handler comment.)
+    // NEGATIVE: the registered break-glass PUBLIC key is listable, so possession of the FIDO
+    // private key must be REQUIRED. Offer the same key with a BROKEN provider: the client cannot
+    // produce a FIDO assertion, russh never receives a valid signature, auth fails, and there is
+    // NO break-glass session and NO activation (russh enforces possession before auth_publickey).
     let (neg_code, neg_out, _neg_err) = ssh_exec(
         &client,
         vec![
@@ -929,14 +921,12 @@ fn sk_ssh(port: u16, key_path: &str, command: &str) -> Vec<String> {
     .collect()
 }
 
-/// FR-ACC-6 / Q-8=a with a real OpenSSH client and sk-dummy: a break-glass
-/// signature must assert user presence AND user verification. A touch-only key
-/// (sk-dummy's default enrolment, flags 0x01) and a no-touch key enrolled with
-/// `verify-required` (0x04) are refused at the Gateway: the Control Plane is never
-/// asked to resolve them and nothing is activated. A pinned no-touch key (0x00) is
-/// refused too, as sshd refuses every security key without a touch. An
-/// `ed25519-sk` key enrolled with `verify-required` (0x05) opens a break-glass
-/// session.
+/// FR-ACC-6 / Q-8=a with a real OpenSSH client and sk-dummy: a break-glass signature must assert
+/// user presence AND user verification. A touch-only key (sk-dummy's default enrolment, flags
+/// 0x01) and a no-touch key enrolled with `verify-required` (0x04) are refused at the Gateway: the
+/// CP is never asked to resolve them and nothing is activated. A pinned no-touch key (0x00) is
+/// refused too, as sshd refuses every security key without a touch. An `ed25519-sk` key enrolled
+/// with `verify-required` (0x05) opens a break-glass session.
 /// (`sk_ecdsa_fido2_break_glass_session_e2e` is the `ecdsa-sk` 0x05 case.)
 #[tokio::test]
 async fn sk_break_glass_requires_user_presence_and_verification_e2e() -> anyhow::Result<()> {
@@ -986,9 +976,9 @@ async fn sk_break_glass_requires_user_presence_and_verification_e2e() -> anyhow:
             "{case}: a break-glass key without UP and UV is refused"
         );
         assert!(!stdout.contains("SHOULD_NOT_RUN"), "{case}: no session");
-        // Refused at the Gateway even though MockCp would mint for a registered key;
-        // the Control Plane is told, with the flags sk-dummy signed with, so that it
-        // can audit and alert. The client may offer the key more than once.
+        // Refused at the Gateway even though MockCp would mint for a registered key; the CP is
+        // told the flags sk-dummy signed with, so it can audit and alert. The client may offer the
+        // key more than once.
         let reports = cp.breakglass_sk_flags_seen();
         assert!(reports.len() > reports_before, "{case}: the CP is told");
         assert!(
@@ -1165,11 +1155,11 @@ async fn break_glass_serves_channels_when_decision_ttl_zero() -> anyhow::Result<
         customer_keypair(),
         KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
     );
-    // Force per-channel re-validate. A break-glass session is authorized once by its
-    // single-use token and must NOT re-authorize on the healthy feed: without that
-    // posture the FIRST channel would re-authorize (elapsed >= 0), replay the consumed
-    // token, and be refused. With it, the healthy LockFeed serves the channel from the
-    // cached context (grant_expiry + pushed lock-set still enforced).
+    // Force per-channel re-validate. A break-glass session is authorized once by its single-use
+    // token and must NOT re-authorize on the healthy feed: otherwise the FIRST channel would re-
+    // authorize, replay the consumed token and be refused. With the posture, the healthy LockFeed
+    // serves the channel from the cached context (grant_expiry and the pushed lock set still
+    // enforced).
     cp.set_decision_ttl(0);
     cp.register_offline_code("bg-ttl0", "breakglass-admin", &["deploy"]);
     cp.register_node(NODE_ID);
@@ -1209,8 +1199,8 @@ async fn break_glass_serves_channels_when_decision_ttl_zero() -> anyhow::Result<
 async fn break_glass_forces_strict_refused_when_recording_unavailable() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    // Deliberately NO customer key ⇒ recording setup fails. With config strict=false
-    // a STANDING session would run unrecorded; a break-glass session must be REFUSED.
+    // No customer key, so recording setup fails: with strict=false a STANDING session would run
+    // unrecorded, but a break-glass session must be REFUSED.
     cp.register_offline_code("bg-nokey", "breakglass-admin", &["deploy"]);
     cp.register_node(NODE_ID);
 
@@ -1254,11 +1244,10 @@ async fn break_glass_forces_strict_refused_when_recording_unavailable() -> anyho
 async fn gw_enforces_signed_access_model_not_unsigned_context() -> anyhow::Result<()> {
     build_images().await?;
     let cp = MockCp::start().await;
-    // A STANDING pin auth (the LOCAL break-glass flag is FALSE, isolating the signed-
-    // context path), but the CP SIGNS access_model=BREAKGLASS while shipping a
-    // DOWNGRADED unsigned context (STANDING). NO customer key + recorder strict=false:
-    // reading the SIGNED access_model forces strict → the session is REFUSED; reading
-    // the unsigned copy (STANDING) would run it unrecorded. It MUST be refused.
+    // A STANDING pin auth (the LOCAL break-glass flag is FALSE, isolating the signed-context
+    // path), but the CP SIGNS access_model=BREAKGLASS while shipping a DOWNGRADED unsigned context
+    // (STANDING). With no customer key and recorder strict=false, reading the SIGNED model forces
+    // strict and the session is REFUSED; reading the unsigned copy would run it unrecorded.
     cp.set_force_signed_breakglass(true);
     let pin = gen_key(Algorithm::Ed25519);
     cp.register_pin(&pin.fingerprint, "alice", &["deploy"]);
@@ -1306,9 +1295,9 @@ async fn break_glass_without_grant_expiry_is_refused() -> anyhow::Result<()> {
         customer_keypair(),
         KeySealAlgorithm::EciesP256HkdfSha256Aes256gcm,
     );
-    // The CP signs a break-glass ALLOW with grant_expiry==0 (a contract violation).
-    // The GW must fail closed - an always-available override MUST be time-boxed. A REAL
-    // node is wired so that WITHOUT the fix the session would run (echo SHOULD_NOT_RUN).
+    // The CP signs a break-glass ALLOW with grant_expiry==0 (a contract violation): the Gateway
+    // must fail closed, since an always-available override must be time-boxed. A REAL node is
+    // wired so that without the fix the session would run (echo SHOULD_NOT_RUN).
     cp.set_grant_expiry(0);
     cp.register_offline_code("bg-noexp", "breakglass-admin", &["deploy"]);
 
@@ -1523,12 +1512,11 @@ fn bindings_of(identity: &str) -> LockBindings {
     })
 }
 
-/// FR-LOCK-2 under CP loss. A lock the Gateway already holds outlives both the feed that
-/// delivered it and the datastore behind it: the feed is cut and the CP forgets the lock, so the
-/// CP itself now allows the locked identity, yet the Gateway's retained lock refuses that
-/// standing session while an unlocked identity on the same node still gets through. Break-glass,
-/// which never re-authorizes, refuses new channels outright while the feed cannot confirm that
-/// no lock applies. With Authorize down as well, standing access fails closed too.
+/// FR-LOCK-2 under CP loss. A lock the Gateway holds outlives both the feed that delivered it and
+/// the datastore behind it: with the feed cut and the CP having forgotten the lock, the retained
+/// lock still refuses that standing session while an unlocked identity gets through. Break-glass,
+/// which never re-authorizes, refuses new channels outright while the feed cannot confirm that no
+/// lock applies. With Authorize down too, standing access fails closed as well.
 #[tokio::test]
 async fn lock_set_survives_cp_loss_and_new_channels_are_refused() -> anyhow::Result<()> {
     build_images().await?;
@@ -1712,13 +1700,12 @@ fn sk_then_ki_ssh(port: u16, key_path: &str, command: &str) -> Vec<String> {
     .collect()
 }
 
-/// FR-AUTH-10 meets FR-ACC-6 (decision b). A touch-only security key (user presence, no
-/// user verification: the usual FIDO2 setup) is proven like any other key, so an OTP login
-/// on the same connection pins it, and the next connection gets in on the key alone. The
-/// Gateway cannot tell from the flags whether such a key is a registered break-glass
-/// credential, so it offers that one too: the Control Plane refuses to pin it (here the
-/// mock, which mirrors the real CP's `fingerprint_is_breakglass_credential` refusal), and
-/// the login stands. A key signed without a touch is never offered.
+/// FR-AUTH-10 meets FR-ACC-6 (decision b). A touch-only security key (user presence, no user
+/// verification: the usual FIDO2 setup) is proven like any other key, so an OTP login pins it and
+/// the next connection gets in on the key alone. The Gateway cannot tell from the flags whether
+/// the key is a registered break-glass credential, so it offers that one too: the Control Plane
+/// refuses to pin it (the mock mirrors the real CP's `fingerprint_is_breakglass_credential`
+/// refusal) and the login stands. A key signed without a touch is never offered.
 #[tokio::test]
 async fn a_touch_only_security_key_is_auto_pinned_unless_it_is_a_break_glass_credential(
 ) -> anyhow::Result<()> {

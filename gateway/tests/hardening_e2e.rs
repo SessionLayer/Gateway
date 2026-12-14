@@ -133,13 +133,11 @@ fn forced_crash_produces_no_core_with_secret() {
     );
     let leak_detectable = core_dir_contains(neg_dir.path(), SECRET);
 
-    // The assertion below is a negative control: it only proves anything if a crash
-    // WITHOUT the protection (just above) is known to leave a local, readable core
-    // file here. On a host whose core_pattern pipes elsewhere (systemd-coredump,
-    // apport, ...) that negative control never fires, and the "no core" assertion
-    // would then pass identically whether RLIMIT_CORE=0/PR_SET_DUMPABLE=0 ran or
-    // were deleted entirely -- a silently vacuous pass, not evidence. Refuse to
-    // claim a proof this environment cannot produce instead of quietly passing.
+    // The assertion below is a negative control: it proves anything only if a crash WITHOUT the
+    // protection (just above) is known to leave a readable core file here. Where core_pattern
+    // pipes elsewhere (systemd-coredump, apport), the control never fires and the "no core"
+    // assertion would pass identically with RLIMIT_CORE=0/PR_SET_DUMPABLE=0 deleted, a vacuous
+    // pass. Refuse to claim a proof this environment cannot produce.
     assert!(
         leak_detectable,
         "cannot exercise this guard on this host: core_pattern is {:?}, which does not \

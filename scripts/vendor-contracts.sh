@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 #
 # Vendor the frozen CP <-> Gateway proto (+ wire-conformance golden frames) from
-# SessionLayer/Contracts, pinned by contracts.lock. A sibling-checkout-path sync would be
-# a silent no-op in CI, which checks out one repo at a time, so a sibling path never
-# exists there; this does a REAL clone of the pinned tag and verifies the resolved commit
-# SHA before copying anything, so a moved or re-pushed tag cannot silently swap content.
+# SessionLayer/Contracts, pinned by contracts.lock. CI checks out one repo at a time, so a
+# sibling-path sync would silently do nothing: this clones the pinned tag and verifies the
+# commit SHA before copying, so a moved or re-pushed tag cannot swap content.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -51,10 +50,8 @@ PAIRS=(
 )
 
 
-# Shared Rust sources from the Contracts repo (rust/, a sibling of contracts/).
-# mtls.rs/tls.rs/secret.rs were duplicated byte-for-byte here and in the other Rust
-# consumer; a fix to the pinned-cert verifier in one did not reach the other. Vendored
-# as plain source, so nothing enters [dependencies] or the SBOM.
+# Shared Rust sources from the Contracts repo (rust/, a sibling of contracts/), vendored as
+# plain source so nothing enters [dependencies] or the SBOM.
 EXTRAS=(
   "$tmp/src/rust/mtls.rs|gateway-core/src/mtls.rs"
   "$tmp/src/rust/tls.rs|gateway-core/src/tls.rs"
@@ -124,11 +121,9 @@ for pair in "${EXTRAS[@]}"; do
   sync_abs "${pair%%|*}" "${pair##*|}"
 done
 
-# Per-file diffing only sees files we already know about, so a file ADDED to the
-# vendored tree is invisible to it -- the gate would pass while shipping proto the
-# pinned tag never contained. ControlPlane is immune because it diffs the whole
-# subtree, but it also vendors the whole subtree; we vendor a curated subset, so the
-# equivalent check is "nothing here that is not on the list".
+# Per-file diffing cannot see a file ADDED to the vendored tree, so the gate would pass while
+# shipping proto the pinned tag never contained. We vendor a curated subset, so check that
+# nothing here is off the list.
 expected=$(for pair in "${PAIRS[@]}"; do echo "${pair##*|}"; done | sort -u)
 actual=$(find proto -type f \( -name '*.proto' -o -name '*.json' -o -name '*.slrec' \) | sort)
 if extra=$(comm -13 <(echo "$expected") <(echo "$actual")) && [ -n "$extra" ]; then
