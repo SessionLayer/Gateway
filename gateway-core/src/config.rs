@@ -482,11 +482,8 @@ impl Default for RecorderConfig {
             upload_max_attempts: 4,
             require_https: true,
             upload_ca_pem_path: None,
-            // By the time this call runs, the object is already durably in WORM storage
-            // (the upload itself already retried) -- only the metadata commit is
-            // missing, and unlike NotifySessionEnd there is no CP-side reaper to
-            // self-heal a lost one, so it's worth retrying harder than a one-shot
-            // best-effort signal.
+            // Retried harder than a one-shot signal: the object is already in WORM storage, only
+            // the metadata commit is missing, and no CP reaper self-heals a lost one.
             finalize_max_attempts: 5,
         }
     }
@@ -873,9 +870,8 @@ mod tests {
         assert_eq!(cfg.ssh.device_flow.heartbeat_interval_secs, 10);
     }
 
-    /// The pre-auth envelope ships on: a version exchange and key exchange bounded at 10 s from
-    /// accept, 120 s to authenticate (300 s once a device flow starts), a per-source cap, and a
-    /// global cap on unauthenticated connections below the connection cap.
+    /// Pre-auth envelope on by default: 10 s to key exchange, 120 s to authenticate (300 s with a
+    /// device flow), per-source and global caps below the connection cap.
     #[test]
     fn pre_auth_envelope_is_on_by_default() {
         let ssh = SshServerConfig::default();

@@ -72,12 +72,11 @@ impl Drop for TelemetryGuard {
     }
 }
 
-/// Whether the log carries ANSI colour. Colour is for a person at a terminal:
-/// under journald, a container runtime, a file or a log shipper the escapes land
-/// in the stored text and split every field name from its `=`, so a search for
-/// `semver=` finds nothing. Colour therefore follows whether stdout, where the
-/// log is written, is a terminal. `NO_COLOR` (any non-empty value) turns it off,
-/// and `CLICOLOR_FORCE` (any non-empty value but `0`) turns it on, over both.
+/// Whether the log carries ANSI colour. Colour is for a terminal: under journald, a container
+/// runtime, a file or a shipper the escapes land in the stored text and split every field name
+/// from its `=`, so a search for `semver=` finds nothing. So colour follows whether stdout is a
+/// terminal; `NO_COLOR` (any non-empty value) turns it off and `CLICOLOR_FORCE` (non-empty, not
+/// `0`) turns it on, over both.
 pub fn log_ansi() -> bool {
     use std::io::IsTerminal;
     log_ansi_with(
@@ -304,10 +303,9 @@ mod tests {
         }
     }
 
-    /// The fail-closed / error path MUST set the span **status to
-    /// error**, or the span-metrics RED error-rate is blind to denials (recording
-    /// only `sessionlayer.outcome` leaves the status Unset). Read the exported span
-    /// back and assert the status the `spanmetrics` connector reads.
+    /// The fail-closed path must set the span status to error, or the span-metrics RED error rate
+    /// is blind to denials (`sessionlayer.outcome` alone leaves the status Unset). Reads the
+    /// exported span back and asserts the status the `spanmetrics` connector reads.
     #[test]
     fn fail_closed_path_sets_span_status_error() {
         use opentelemetry::trace::{Status, TracerProvider as _};
@@ -351,11 +349,9 @@ mod tests {
         );
     }
 
-    /// A CP outage at the AUTH phase (`note_cp_down`, before any channel) is a
-    /// genuine fail-closed fault and MUST error the span so a CP-down storm shows in
-    /// the RED error-rate; an ordinary auth rejection (`AuthFailed`, never passed to
-    /// `record_span_fail_closed`) must NOT error the span, or the rate pegs on
-    /// internet noise and the SLO signal is lost.
+    /// A CP outage at the AUTH phase (`note_cp_down`) is a real fail-closed fault and must error
+    /// the span so a CP-down storm shows in the RED rate; an ordinary auth rejection
+    /// (`AuthFailed`) must not, or the rate pegs on internet noise and the SLO signal is lost.
     #[test]
     fn cp_down_at_auth_errors_the_span_but_auth_noise_does_not() {
         use opentelemetry::trace::{Status, TracerProvider as _};

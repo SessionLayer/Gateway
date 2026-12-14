@@ -1,14 +1,11 @@
-//! The recording spool (spec 9.7): capacity accounting with a per-identity cap and an
-//! aggregate cap, a small shared pool of writer threads draining per-recording queues,
-//! the spool file itself, and the start-up quarantine of files a previous process left.
-//!
-//! A recording starts in a small memory buffer and moves to its spool file once the
-//! buffer passes `spool_memory_threshold_bytes` or at its first timer flush, whichever
-//! comes first. The file is created before the session starts, so nothing on the byte
-//! path ever opens a file. Its writes happen on a spool thread, so nothing on the byte
-//! path waits for the disk: a recording whose queue outruns the disk makes only its
-//! own data path wait ([`Capacity`]), instead of growing memory or blocking a runtime
-//! worker.
+//! The recording spool (spec 9.7): capacity accounting with a per-identity cap and an aggregate
+//! cap, a small pool of writer threads draining per-recording queues, the spool file, and the
+//! start-up quarantine of files a previous process left.
+//! A recording starts in a memory buffer and moves to its spool file once the buffer passes
+//! `spool_memory_threshold_bytes` or at its first timer flush. The file is created before the
+//! session starts and written on a spool thread, so nothing on the byte path opens a file or waits
+//! for the disk: a recording whose queue outruns the disk makes only its own data path wait
+//! ([`Capacity`]), instead of growing memory or blocking a runtime worker.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -779,10 +776,8 @@ enum Mode {
     },
 }
 
-/// A recording's spool: a small buffer in memory, then its file (the [`Sink`] the
-/// writer uses). It moves to the file once the buffer passes the threshold or at the
-/// first timer flush, whichever is first, so a recording's bytes live in the capped,
-/// durable spool rather than in memory.
+/// A recording's spool: a memory buffer, then its file (the [`Sink`] the writer uses), so its
+/// bytes live in the capped, durable spool rather than in memory.
 pub struct SpoolSink {
     file: Arc<SpoolFile>,
     threshold: usize,
@@ -1360,9 +1355,8 @@ mod tests {
         assert!(check_spool_dir(&file).is_err(), "not a directory");
     }
 
-    /// A crash of the Gateway costs at most one flush interval: the first timer flush
-    /// moves the recording to its file and makes it durable, and the leftover file is
-    /// quarantined at the next start as a readable INCOMPLETE object.
+    /// Crash costs at most one flush interval: the first timer flush moves the recording to its
+    /// file and makes it durable.
     #[test]
     fn a_crashed_recording_survives_its_first_flush_and_reads_incomplete_from_quarantine() {
         let dir = tempfile::tempdir().unwrap();
@@ -1466,9 +1460,6 @@ mod tests {
         assert_eq!(out.incomplete_prefix(), Some(&whole[..]));
     }
 
-    /// Recording bytes live in the capped spool, not in memory: many recordings of one
-    /// identity, each pushing megabytes and pacing on its own queue as the data path
-    /// does, hold a small, bounded amount of memory each.
     #[test]
     fn memory_stays_bounded_under_many_recordings_of_one_identity() {
         const RECORDINGS: usize = 40;
@@ -1557,9 +1548,6 @@ mod tests {
         Some(kb * 1024)
     }
 
-    /// One recording writing faster than its disk slows only itself: its own data
-    /// path waits on its queue, and the spool threads keep taking turns, so another
-    /// recording's writes go through.
     #[test]
     fn a_slow_recording_does_not_hold_up_another() {
         let writers = SpoolWriters::start(1).unwrap();

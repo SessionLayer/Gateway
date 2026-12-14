@@ -79,15 +79,10 @@ impl ConnState {
 }
 
 /// Auto-pin after an OTP or device-flow login (FR-AUTH-10, `AuthorizeRequest` fields 11-12).
-///
-/// `proven_key_fingerprint` is set only in `auth_publickey`, which russh calls after it has
-/// verified the client's signature over the session identifier (RFC 4252 §7). A key that was
-/// only offered (`auth_publickey_offered`, the query without a signature) never reaches it, so
-/// a key the client did not prove it holds is never sent: a public key is public. The first
-/// proven key is kept, because that is the one a reconnecting client tries first.
-///
-/// `pin_token` comes only from a successful OTP or device-flow resolution, so a connection
-/// that authenticated any other way has none and never asks for a pin. Both are taken by the
+/// `proven_key_fingerprint` is set only in `auth_publickey`, after russh has verified the client's
+/// signature (RFC 4252 §7); a merely offered key (`auth_publickey_offered`) never reaches it, since
+/// a public key is public. The first proven key is kept: a reconnecting client tries it first.
+/// `pin_token` comes only from a successful OTP or device-flow resolution. Both are taken by the
 /// connection's first Authorize, so a re-authorization never sends them again.
 #[derive(Default)]
 struct PinRequest {
@@ -785,8 +780,8 @@ impl SshHandler {
             tracing::info_span!(parent: &self.session_span, "gateway.bridge_setup").entered();
         let (read, write) = crate::ssh::innerleg::split_channel(inner_chan);
         self.writers.insert(channel, write);
-        // Drive node→client through the outer channel's WRITE half (backpressured);
-        // the read half is dropped (outer→inner flows via the `data` callback).
+        // Node→client runs through the outer channel's backpressured write half; outer→inner flows
+        // via `data`.
         let Some(outer_chan) = self.pending_channels.remove(&channel) else {
             let m = metrics::node_unreachable(UnreachableReason::OuterChannelLost);
             self.close_with(channel, session, SshOutcome::NodeUnreachable(m));
@@ -801,9 +796,8 @@ impl SshHandler {
             activity: self.activity.clone(),
         });
 
-        // Pass the shared session-abort flag DIRECTLY so the output pump observes a
-        // lock/expiry teardown even for the non-strict disabled recorder (whose
-        // should_abort() is always false) - symmetric with the input path.
+        // The shared abort flag goes straight to the pump so a lock/expiry teardown stops output
+        // even for the disabled recorder, whose `should_abort()` is always false.
         let abort = self
             .session_abort
             .clone()
@@ -827,12 +821,10 @@ impl SshHandler {
     ) -> Result<Arc<Authorized>, SshOutcome> {
         let grant_expiry_skew_secs = self.deps.config.reeval.grant_expiry_skew_secs;
 
-        // A BREAK-GLASS session is authorized ONCE by its single-use token and does NOT
-        // re-authorize - a re-auth would replay the consumed token (fail-closed replay-DENY).
-        // Its deny-side safety comes from the pushed LockFeed + conservative
-        // grant_expiry, enforced in (b)/(d). When the feed is UNHEALTHY it cannot confirm the
-        // absence of a lock, so it refuses NEW privileged channel-opens (fail closed);
-        // existing channels run to grant_expiry.
+        // Break-glass is authorized once by its single-use token and never re-authorizes (that
+        // would replay the consumed token). Its deny-side safety is the pushed lock feed plus
+        // grant_expiry, checked in (b)/(d). With the feed unhealthy it cannot confirm no lock
+        // applies, so NEW privileged channels are refused; existing ones run to grant_expiry.
         if self.session_is_break_glass() {
             if !self.deps.lock_set.healthy() {
                 tracing::info!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "policy_denied", reason = "breakglass_lock_feed_unhealthy", "break-glass: lock feed unhealthy; refusing new channel (fail closed)");
@@ -876,11 +868,10 @@ impl SshHandler {
             }
         }
 
-        // (b) grant_expiry vs the Gateway clock (conservative/early): once expired, NO new
-        // privileged channel-open is admitted in any mode. For a BREAK-GLASS session a
-        // missing grant_expiry (==0) is FAIL-CLOSED: an always-available override MUST be
-        // time-boxed. A standing/JIT session with ge==0 is bounded by decision_ttl re-auth
-        // + the pushed lock-set, so 0 remains "no fixed expiry" there.
+        // (b) grant_expiry against the Gateway clock, conservatively early: once expired no new
+        // privileged channel opens in any mode. Break-glass with grant_expiry==0 fails closed (an
+        // always-available override must be time-boxed); standing/JIT with 0 means no fixed
+        // expiry, bounded by decision_ttl re-auth and the lock set.
         let now = now_epoch_secs();
         let ge = authz.context.grant_expiry_epoch_seconds;
         if ge == 0 {
@@ -1035,10 +1026,10 @@ impl SshHandler {
         if let Some(o) = self.inner_failed {
             return Err(o);
         }
-        // Fail-closed per direction: relay a node-initiated reverse channel ONLY for a
-        // capability actually granted, so even a compromised node cannot push an
-        // unsolicited forwarded-tcpip/x11 at the client. When NEITHER is granted, hand the
-        // inner leg no reverse sink at all (it then REJECTS reverse opens at the source).
+        // Relay a node-initiated reverse channel only for a capability actually granted, so a
+        // compromised node cannot push an unsolicited forwarded-tcpip/x11 at the client. With
+        // neither granted the inner leg gets no reverse sink and rejects reverse opens at the
+        // source.
         self.refresh_reverse_caps(authz);
         let allow_remote = self.allow_remote.load(Ordering::SeqCst);
         let allow_x11 = self.allow_x11.load(Ordering::SeqCst);
@@ -1109,9 +1100,8 @@ impl SshHandler {
         if let Some(task) = self.expiry_task.take() {
             task.abort();
         }
-        // Defense in depth: a break-glass session MUST be time-boxed. A missing
-        // grant_expiry is a contract violation - tear it down rather than run unbounded.
-        // (local_recheck (b) already refuses the channel; this is the backstop.)
+        // Backstop for local_recheck (b): a break-glass session without grant_expiry is a contract
+        // violation, torn down rather than left unbounded.
         if grant_expiry == 0 && self.session_is_break_glass() {
             if let Some(control) = self.session_control.clone() {
                 tracing::warn!(session_id = %self.session_id, break_glass = true, outcome = "grant_expired", "break-glass session without a grant_expiry; tearing down (must be time-boxed)");
@@ -1217,13 +1207,11 @@ impl SshHandler {
         )));
     }
 
-    /// Asks the Control Plane whether this connection's identity may reach the node a
-    /// ProxyJump client dialed, before the Gateway asks for any host certificate. The
-    /// client verifies that certificate during the inner hop's key exchange, before it
-    /// sends the login it wants, so this decision is for the node alone: no login, no
-    /// session, no lease. The node is named as dialed (any configured DNS suffix
-    /// stripped); the Control Plane resolves it to a registered node, and everything
-    /// returned is read from the verified signed context.
+    /// Asks the CP whether this identity may reach the node a ProxyJump client dialed, before any
+    /// host certificate is requested. The client verifies that certificate before it sends its
+    /// login, so the decision is for the node alone: no login, session or lease. The node is named
+    /// as dialed (DNS suffix stripped); everything returned is read from the verified signed
+    /// context.
     async fn authorize_proxy_jump_hop(
         &self,
         host_to_connect: &str,
@@ -1348,12 +1336,11 @@ impl SshHandler {
         }
         match resp {
             resp if resp.decision == Decision::Allow as i32 && !resp.session_token.is_empty() => {
-                // Trust the decision context only because its signature verifies (chain to
-                // the pinned internal mTLS CA + signer marker + codeSigning EKU +
-                // ECDSA-P256/SHA-256). Fail closed on any doubt. EVERY security field the
-                // Gateway acts on is read from THIS decoded-from-`signed_context` struct; the
-                // response's redundant UNSIGNED `resp.context` is deliberately NEVER read, so
-                // stripping/downgrading it cannot weaken enforcement.
+                // The context is trusted only because its signature verifies (pinned internal mTLS
+                // CA, signer marker, codeSigning EKU, ECDSA-P256/SHA-256); any doubt fails closed.
+                // Every security field comes from this decoded `signed_context`; the redundant
+                // unsigned `resp.context` is never read, so stripping it cannot weaken
+                // enforcement.
                 let context = match decisionctx::verify_decision_context(
                     &resp.signed_context,
                     &resp.signature,
@@ -1381,20 +1368,19 @@ impl SshHandler {
                         return Err(o);
                     }
                 };
-                // Credential-principal reducer, backstop half: sending the scope to the CP
-                // is what makes the refusal auditable, but re-checking it here is what makes
-                // it unforgeable - a CP older than the contract field, or one that ignores
-                // it, still cannot hand this Gateway an out-of-scope allow. Checked against
-                // the SIGNED principal, the login everything downstream actually runs as.
-                // Its own reason: a CP allow the Gateway then refuses is an anomaly, not the
+                // Credential-principal backstop: sending the scope to the CP makes the refusal
+                // auditable, re-checking here makes it unforgeable (an older CP, or one ignoring
+                // the field, cannot hand out an out-of-scope allow). Checked against the SIGNED
+                // principal, which is what everything downstream runs as. Own reason: a CP allow
+                // the Gateway refuses is an anomaly, not an ordinary deny.
                 // ordinary deny.
                 if !credential_scope_permits(&auth.principals, &principal) {
                     tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "policy_denied", reason = "credential_principal_scope_backstop", "authorized login is outside the credential's scope; refusing (generic denial)");
                     return Err(SshOutcome::PolicyDenied);
                 }
-                // Reachability is decided AFTER the signed context: a session policy refuses
-                // must be refused as such, not reported as an offline node, and the anomaly
-                // above has to reach the operator log even when the node is unreachable.
+                // Reachability is decided after the signed context, so a policy refusal is
+                // reported as such rather than as an offline node, and the anomaly above reaches
+                // the log.
                 let Some(nc) = resp.node_connection else {
                     let m = metrics::node_unreachable(UnreachableReason::NoNodeConnection);
                     tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, node_id = %sanitize(&node_id), outcome = m.outcome(), reason = m.reason(), "authorized but the CP returned no node connection; failing closed");
@@ -1407,9 +1393,8 @@ impl SshHandler {
                     tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, node_id = %sanitize(&node_id), outcome = m.outcome(), reason = m.reason(), "aborting: node has no host-verification anchor (never TOFU)");
                     return Err(SshOutcome::NodeUnreachable(m));
                 }
-                // Per-node connector selection. An OUTBOUND_AGENT node is joined
-                // to its Agent by the CP-stamped enrollment NAME; without one there is no
-                // join key, so fail closed to node-offline rather than dial anything.
+                // An OUTBOUND_AGENT node joins its Agent by the CP-stamped enrollment name;
+                // without one there is no join key, so fail closed rather than dial anything.
                 if nc.connector_kind == ConnectorKind::OutboundAgent as i32
                     && nc.node_name.is_empty()
                 {
@@ -1431,10 +1416,10 @@ impl SshHandler {
                     session_id = %self.session_id,
                     "authorized; establishing inner leg"
                 );
-                // Downstream keys on the CP-RESOLVED node id from the SIGNED context, NOT the
-                // parsed name. The session token is bound to the resolved id, so the inner-leg
-                // SignContext.node_id MUST be context.node_id or SignSessionCertificate fails
-                // closed. The parsed `node_id` local remains only for pre-verification logging.
+                // Downstream keys on the CP-resolved node id from the SIGNED context, not the
+                // parsed name: the session token is bound to it, so the inner-leg
+                // SignContext.node_id must equal context.node_id or SignSessionCertificate fails
+                // closed. The parsed `node_id` is only for pre-verification logging.
                 Ok(Authorized {
                     node: NodeTarget {
                         node_id: context.node_id.clone(),
@@ -1590,10 +1575,9 @@ impl SshHandler {
 
     fn inner_leg_config(&self, context_idle_secs: i64) -> InnerLegConfig {
         let inner = &self.deps.config.inner;
-        // Transport-level backstop for the per-session idle bound: the effective
-        // idle plus a small slack so the watchdog - which attributes IDLE_TIMEOUT and runs the
-        // clean teardown - is ALWAYS the enforcer. Clamping the backstop to exactly `static`
-        // let russh race the watchdog and report CLOSED.
+        // Transport backstop for the idle bound: effective idle plus slack, so the watchdog (which
+        // attributes IDLE_TIMEOUT and tears down cleanly) always enforces. Exactly `static` let
+        // russh race it and report CLOSED.
         let idle = match effective_idle_secs(inner.max_session_idle_secs, context_idle_secs) {
             0 => None,
             idle => Some(Duration::from_secs(
@@ -1651,10 +1635,9 @@ impl Drop for SshHandler {
         if let Some(rec) = self.recorder.take() {
             self.deps.finalize_tracker.spawn(rec.finalize());
         }
-        // Release the concurrency lease on EVERY teardown path - including the
-        // degraded ones where FinalizeRecording never fires. Drop is the one funnel every
-        // path ends in, so this single send site is the exactly-once guard. Best-effort -
-        // the CP-side lease expiry/reaper self-heals a lost signal.
+        // Release the concurrency lease on every teardown path, including degraded ones where
+        // FinalizeRecording never fires. Drop is the one funnel, so this single send is the
+        // exactly-once guard; the CP reaper self-heals a lost signal.
         if self.lease_expected.load(Ordering::SeqCst) {
             self.deps.finalize_tracker.spawn(Box::pin(send_session_end(
                 self.deps.cpauth.clone(),
@@ -1703,32 +1686,24 @@ impl Handler for SshHandler {
             }
             return Ok(self.reject_and_degrade());
         }
-        // Break-glass FIDO2: an sk-ecdsa or sk-ed25519 security key is the PRIMARY
-        // break-glass path. The registered key is PUBLIC/listable, so its security rests
-        // on what the signature proves. russh has verified it before this callback:
-        // POSSESSION of the authenticator. Its FIDO flags, covered by that signature, must
-        // also assert user PRESENCE (a touch, required of every security key above) and
-        // user VERIFICATION (a PIN or biometric): without UV, a stolen authenticator alone
-        // would open a break-glass session (FR-ACC-6, Q-8=a; the rule sshd applies for
-        // `verify-required`). A signature without UV is refused here whatever the Control
-        // Plane answers, and the key goes on to the pin path like any other. The Control
-        // Plane is still asked, with the flags, so that it audits and alerts on a
-        // registered key used without its PIN; it mints no token for one. The calls are
-        // the ones a verified break-glass key costs, so neither their number nor their
-        // latency tells the client whether the key is registered.
+        // Break-glass FIDO2 (sk-ecdsa/sk-ed25519) is the primary break-glass path. The registered
+        // key is public, so security rests on what the signature proves: possession (russh
+        // verified it), plus FIDO flags asserting user presence and user verification
+        // (PIN/biometric), else a stolen authenticator alone would open a session (FR-ACC-6,
+        // Q-8=a; sshd `verify-required`). Without UV the signature is refused for break-glass
+        // whatever the Control Plane answers, and the key goes on to the pin path. The CP is still
+        // asked, with the flags, so it can audit and alert on a registered key used without its
+        // PIN; it mints no token for one. Call counts and latency must not reveal whether the key
+        // is registered.
         let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
-        // Resolved eagerly alongside the break-glass lookup below so BOTH outcomes cost the
-        // same number of CP round-trips. Resolving the pin only after a break-glass miss
-        // made a registered emergency key answer in one RPC and an unregistered one in two,
-        // which let anyone holding a security key's private material learn by latency alone
-        // whether it is provisioned for break-glass -- without tripping the alert path that
-        // makes break-glass probing visible. The OTP path already keeps this uniform.
+        // Resolved eagerly so both outcomes cost the same number of CP round-trips. Resolving the
+        // pin only after a break-glass miss let a holder of a security key's private material
+        // learn by latency alone whether it is provisioned for break-glass, without tripping the
+        // alert path. The OTP path is already uniform.
         let mut pin = None;
-        // Without user verification a security key never opens a break-glass session. The
-        // Control Plane is still told, with the flags, so that it audits and alerts on a
-        // registered key used without its PIN, and any token it returns is ignored. Most
-        // such keys are ordinary touch-only FIDO2 keys, not break-glass credentials, so the
-        // Gateway logs this at info, not as a refused break-glass attempt.
+        // Without UV a security key never opens a break-glass session; the CP is still told, and
+        // any token it returns is ignored. Most such keys are ordinary touch-only FIDO2 keys, so
+        // this logs at info, not as a refused break-glass attempt.
         let break_glass_ineligible =
             break_glass_key && !break_glass_assertion_accepted(sk_assertion);
         // Decided from what this signature proved: see `auto_pin_candidate`.
@@ -1874,8 +1849,8 @@ impl Handler for SshHandler {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // Tier-0 per-connection channel cap (bounds pump tasks + node channels +
-        // buffers; russh enforces none). Over the cap → reject (drop the reply).
+        // Per-connection channel cap (russh enforces none): bounds pump tasks, node channels and
+        // buffers. Over the cap the reply is dropped, which rejects.
         if !self.reserve_channel(channel.id()) {
             tracing::warn!(source_ip = %self.source_ip, session_id = %self.session_id, outcome = "channel_cap", "per-connection channel cap exceeded; refusing channel open");
             return Ok(());
@@ -1952,10 +1927,10 @@ impl Handler for SshHandler {
         data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // A lock or strict-mode teardown flips the shared abort flag; stop forwarding client
-        // bytes to the node AT ONCE - before the async disconnect lands - so no
-        // keystroke/command reaches the node after a lock. Covers both the strict recorder
-        // (torn) and the non-strict/disabled recorder (which shares only session_abort).
+        // A lock or strict-mode teardown flips the shared abort flag; stop forwarding client bytes
+        // at once, before the async disconnect lands, so nothing reaches the node after a lock.
+        // Covers the strict recorder and the non-strict/disabled one, which shares only
+        // session_abort.
         if self
             .session_abort
             .as_ref()
@@ -2255,11 +2230,10 @@ impl Handler for SshHandler {
     }
 }
 
-/// The SSH capabilities that admit a channel kind - allowed if ANY is granted.
-/// Legacy `scp` is `exec` of the `scp` binary with attacker-controlled argv (`scp -S <prog>`,
-/// shell metacharacters), so it can never be a safe standalone capability: it requires EXEC.
-/// Modern scp runs over the SFTP subsystem. An unknown subsystem has NO acceptable
-/// capability → always refused (fail closed).
+/// Capabilities that admit a channel kind; any one suffices. Legacy `scp` is `exec` of the scp
+/// binary with attacker-controlled argv (`scp -S <prog>`, metacharacters), so it is never a safe
+/// standalone capability and requires EXEC. Modern scp runs over SFTP. An unknown subsystem has no
+/// acceptable capability and is refused.
 fn required_capabilities(kind: &ChannelKind) -> &'static [Capability] {
     match kind {
         ChannelKind::Shell => &[Capability::Shell],
@@ -2312,30 +2286,23 @@ fn is_break_glass_algorithm(alg: Algorithm) -> bool {
     is_security_key_algorithm(&alg)
 }
 
-/// sshd's default for every security key, plain or certified, on every path: the
-/// signature must assert user presence (a touch). Without it, malware on the user's
-/// machine could use an authenticator left plugged in. A security key with no
-/// assertion at all (`None`, which the patched russh never produces for one) never
-/// qualifies. Other keys carry no FIDO flags and are not affected.
+/// sshd's default for every security key, plain or certified: the signature must assert user
+/// presence (a touch), else malware could use an authenticator left plugged in. No assertion at
+/// all (`None`, never produced by the patched russh for a security key) never qualifies; other
+/// keys carry no FIDO flags.
 fn security_key_presence_ok(alg: Algorithm, sk_assertion: Option<SkAssertion>) -> bool {
     !is_security_key_algorithm(&alg) || sk_assertion.is_some_and(|a| a.user_present())
 }
 
-/// Whether a key whose signature russh verified, and which resolved no pin, may be offered
-/// for auto-pin after an OTP or device-flow login on the same connection (FR-AUTH-10).
-///
-/// A plain key qualifies: its signature proves possession. A security key qualifies only if
-/// its signature asserted user presence (a touch, `security_key_presence_ok`); without that,
-/// the "proof" is a stolen authenticator answering on its own. The hook already refuses such
-/// a signature before this is asked; the check stays here so a pin never depends on that
-/// ordering.
-///
-/// User verification is not required: a touch-only key, the usual FIDO2 setup, qualifies
-/// like any other key the user proved they hold. Whether a key is a registered break-glass
-/// credential is not in its flags, and the Control Plane's break-glass answer never
-/// discloses it, so the Gateway cannot tell and does not try. The Control Plane refuses to
-/// pin any fingerprint registered as a break-glass credential: pinned, a key that needs
-/// user verification for break-glass would get in with a touch alone.
+/// May a verified key that resolved no pin be offered for auto-pin after an OTP or device-flow
+/// login (FR-AUTH-10)? A plain key qualifies (the signature proves possession). A security key
+/// needs user presence (`security_key_presence_ok`), else the "proof" is a stolen authenticator;
+/// the hook already refuses such a signature, but the check stays so a pin never depends on that
+/// ordering. User verification is not required: a touch-only key, the usual FIDO2 setup,
+/// qualifies. Whether a key is a registered break-glass credential is not in its flags and the
+/// CP's answer never discloses it, so the Gateway cannot tell. The CP refuses to pin any
+/// fingerprint registered for break-glass: pinned, a key needing user verification there would get
+/// in with a touch alone.
 fn auto_pin_candidate(algorithm: Algorithm, sk_assertion: Option<SkAssertion>) -> bool {
     security_key_presence_ok(algorithm, sk_assertion)
 }
@@ -2362,11 +2329,9 @@ fn granted_capabilities(context: Option<&DecisionContext>) -> Vec<i32> {
     }
 }
 
-/// The Linux login the inner leg runs as: the one the CP SIGNED, never the one the
-/// client asked for. The two agree only because the CP echoes the request back into
-/// the context, which is the CP's property and not this component's - so a context
-/// naming a different login is a mis-bound decision and fails closed here rather than
-/// silently authenticating to the node as somebody else.
+/// Granted capabilities from the decision context, defaulting to shell+exec when it declares none.
+/// Returned as granted; agent forwarding is refused unconditionally in `agent_request`, not
+/// filtered here.
 fn inner_leg_principal(context: &DecisionContext, requested: &str) -> Result<String, SshOutcome> {
     if context.principal != requested {
         return Err(SshOutcome::PolicyDenied);
@@ -2458,11 +2423,9 @@ pub(crate) fn now_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Whether a grant with a fixed expiry is expired against the local clock, CONSERVATIVELY -
-/// early, never late. With a non-negative `skew_secs` the grant is
-/// treated as expired that many seconds BEFORE `grant_expiry`, so a fast local clock never
-/// serves a new privileged channel past the real expiry. `grant_expiry == 0` means "no fixed
-/// expiry" and is handled by the caller, never expired here.
+/// Conservative expiry check: with a non-negative `skew_secs` the grant counts as expired that
+/// many seconds before `grant_expiry`, so a fast local clock never serves a new privileged channel
+/// past the real expiry. `grant_expiry == 0` means no fixed expiry and is the caller's to handle.
 pub(crate) fn grant_is_expired(now_epoch: i64, grant_expiry: i64, skew_secs: i64) -> bool {
     grant_expiry != 0 && now_epoch.saturating_add(skew_secs) >= grant_expiry
 }
@@ -2488,16 +2451,12 @@ fn earliest_deadline(current: i64, from_context: i64) -> i64 {
     }
 }
 
-/// Apply a `cancel-tcpip-forward` round-trip to the per-connection listener-count
-/// bookkeeping. An explicit node ack releases the slot (existing behavior). A
-/// TIMEOUT also releases it: RFC 4254 gives no way to retract the request
-/// once sent, so a stalling node must not be able to pin this slot for the rest of
-/// the connection no matter how many times the operator asks. An explicit
-/// rejection is left alone - unlike a stalling node, this one is demonstrably
-/// still there and answering. This bounds only the per-connection listener
-/// *count*; the actual forwarded traffic remains independently gated by
-/// `allow_remote`/the lock set in the `ReverseDispatcher`, so releasing early on a
-/// timeout is availability-only.
+/// Applies a `cancel-tcpip-forward` round-trip to the per-connection listener-count bookkeeping. A
+/// node ack releases the slot, and so does a TIMEOUT: RFC 4254 cannot retract the request, so a
+/// stalling node must not pin the slot for the rest of the connection. An explicit rejection is
+/// left alone (the node is demonstrably answering). Only the listener count is bounded; forwarded
+/// traffic stays gated by `allow_remote` and the lock set in `ReverseDispatcher`, so releasing
+/// early is availability-only.
 fn apply_cancel_forward_outcome(
     remote_forwards: &mut std::collections::HashSet<(String, u32)>,
     address: &str,
@@ -2561,11 +2520,10 @@ fn classify_lease_failure(e: &CpError) -> LeaseRefusal {
     }
 }
 
-/// Keep a live session's CP concurrency lease stamped (exact accounting): the first
-/// extension fires a lead ahead of `grant_expiry`, then re-extends at half the returned
-/// window. Accounting, never authorization: only a definitive "the lease is gone" verdict
-/// stops the keeper - quietly for an N-1 CP, LOUDLY for a lost live lease. The session itself
-/// is never touched.
+/// Keeps a live session's CP concurrency lease stamped: the first extension fires a lead ahead of
+/// `grant_expiry`, then re-extends at half the returned window. Accounting, never authorization:
+/// only a definitive "lease gone" verdict stops the keeper (quietly for an N-1 CP, loudly for a
+/// lost live lease), and the session is never touched.
 async fn keep_lease_stamped(cpauth: Arc<CpAuthClient>, session_id: String, grant_expiry: i64) {
     let mut next_at = if grant_expiry > 0 {
         grant_expiry - LEASE_EXTEND_LEAD_SECS

@@ -37,11 +37,10 @@ pub(crate) struct ReverseAllowed {
     remote_ports: Mutex<HashMap<u32, u32>>,
     x11: AtomicBool,
     x11_single_connection: AtomicBool,
-    // `single_connection` (RFC 4254 §6.3.2) is relayed to the node in the x11-req, but
-    // the node is the least-trusted party here, same as every other reverse-open check
-    // in this file -- trusting it to police its own single-use promise would let a
-    // compromised node ride the forwarded cookie past its first use. Claimed
-    // exactly once via `compare_exchange` so two near-simultaneous opens can't both win.
+    // `single_connection` (RFC 4254 §6.3.2) is relayed to the node in the x11-req, but the node is
+    // the least-trusted party: trusting it to police its own single-use promise would let a
+    // compromised node reuse the forwarded cookie. Claimed once via `compare_exchange` so two
+    // near-simultaneous opens cannot both win.
     x11_consumed: AtomicBool,
 }
 
@@ -204,15 +203,11 @@ impl InnerClient {
             Ok(r) => r.map_err(|e| InnerLegError::Handshake(e.to_string())),
             Err(_) => Err(InnerLegError::HandshakeTimeout),
         };
-        // Drop the inner private key the instant the handshake no longer needs it,
-        // minimizing its residency. This is the last `Arc` ref (the auth future's
-        // clone is already released), so the drop runs
-        // `ssh_key::EcdsaPrivateKey`'s zeroizing `Drop`, scrubbing the P-256
-        // scalar; the source PEM is `Zeroizing`. The residual - un-scrubbed
-        // transient encode/decode scratch across the ssh_key 0.6↔0.7 PEM hand-off -
-        // is library-internal, reachable only via a coredump/swap, and covered by
-        // the process hardening (PR_SET_DUMPABLE=0 + RLIMIT_CORE=0,
-        // `hardening::coredump`).
+        // Drop the inner private key as soon as the handshake is done. This is the last `Arc` ref,
+        // so the zeroizing `Drop` of `ssh_key::EcdsaPrivateKey` scrubs the P-256 scalar (the
+        // source PEM is `Zeroizing`). The residual, un-scrubbed encode/decode scratch across the
+        // ssh_key 0.6↔0.7 PEM hand-off, is library-internal, reachable only via coredump/swap, and
+        // covered by `hardening::coredump` (PR_SET_DUMPABLE=0, RLIMIT_CORE=0).
         drop(key);
         if !auth?.success() {
             return Err(InnerLegError::AuthRejected);
@@ -323,14 +318,10 @@ impl InnerClient {
         }
     }
 
-    /// Cancel a remote-forward listener on the node. `Err`'s `bool` is `true` when
-    /// the node never answered (timed out) rather than explicitly rejecting the
-    /// request -- RFC 4254 has no way to retract an in-flight global request once
-    /// sent, so a stalling node would otherwise let the caller's per-connection
-    /// listener-count bookkeeping hold this slot for the rest of the connection no
-    /// matter how many times the operator asks to cancel it. The caller uses
-    /// this to release that bookkeeping on timeout specifically, without treating an
-    /// explicit node rejection the same way.
+    /// Cancel a remote-forward listener on the node. `Err`'s `bool` is `true` when the node never
+    /// answered (timed out) rather than explicitly rejecting: RFC 4254 cannot retract an in-flight
+    /// global request, so the caller releases its per-connection listener-count slot on timeout
+    /// specifically, or a stalling node would pin it for the rest of the connection.
     pub async fn cancel_remote_forward(
         &self,
         address: &str,
@@ -436,12 +427,11 @@ impl client::Handler for InnerHandler {
         Ok(())
     }
 
-    // russh's client-role defaults for the channel types below `reply.accept()`
-    // unconditionally, unlike its server-role defaults which reject by dropping
-    // `reply`. The node is the least-trusted party here, so inheriting an
-    // accepting default would let it open channels we never asked for. We open
-    // every legitimate inner-leg channel ourselves; nothing the node initiates
-    // beyond the two gated types above is ever wanted. Dropping `reply` rejects.
+    // Russh's client-role defaults for the channel types below call `reply.accept()`
+    // unconditionally (its server-role defaults reject by dropping `reply`). The node is the
+    // least-trusted party, so an accepting default would let it open channels we never asked for.
+    // We open every legitimate inner-leg channel ourselves, so nothing beyond the two gated types
+    // above is wanted; dropping `reply` rejects.
     async fn server_channel_open_session(
         &mut self,
         _channel: Channel<Msg>,

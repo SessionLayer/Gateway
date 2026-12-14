@@ -114,13 +114,10 @@ impl DialBackSigner {
         (jti, token)
     }
 
-    /// Verify a presented token's envelope, signature, signer, gateway and validity
-    /// window, and return the decoded payload.
-    ///
-    /// The signature is verified over the **transmitted bytes** first; only then are
-    /// they decoded. The signer-fingerprint equality that follows is defense in
-    /// depth - a token from another key already fails the signature check, since
-    /// this process holds exactly one key and never trusts one from the wire.
+    /// Verify a presented token's envelope, signature, signer, gateway and validity window,
+    /// returning the decoded payload. The signature is checked over the transmitted bytes before
+    /// anything is decoded. The signer-fingerprint check after it is defense in depth: a token
+    /// from another key already fails the signature, since this process holds exactly one key.
     pub fn verify(
         &self,
         token: &str,
@@ -271,11 +268,10 @@ impl PendingDialBacks {
         }
     }
 
-    /// Abandon a fast-failed dial-back **only if it belongs to the reporting agent**:
-    /// the `request_id` is peer-supplied, and `by_request` spans the whole
-    /// pending map, so an agent that learned another session's `request_id` could otherwise
-    /// cancel it. The pending entry's signed binding names the owning `{agent_id, node_name}`;
-    /// a mismatch is ignored (and logged by the caller only for its own).
+    /// Abandon a fast-failed dial-back only if it belongs to the reporting agent: `request_id` is
+    /// peer-supplied and `by_request` spans the whole pending map, so an agent that learned
+    /// another session's id could cancel it. The entry's signed binding names the owning
+    /// `{agent_id, node_name}`; a mismatch is ignored.
     pub fn fail_request_for(&self, request_id: &str, agent_id: &str, node_name: &str) {
         let mut inner = self.inner.lock().unwrap();
         let Some(jti) = inner.by_request.get(request_id).cloned() else {

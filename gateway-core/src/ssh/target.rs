@@ -49,12 +49,10 @@ pub fn strip_dns_suffix(node: &str, suffixes: &[String]) -> String {
 /// shows anything longer as unknown, so it is not worth sending.
 pub const MAX_DISPLAY_TARGET_BYTES: usize = 255;
 
-/// The `(login, node)` a device-flow confirmation page shows, as known before
-/// authentication. `login%node` gives both, the node with any configured DNS
-/// suffix stripped, exactly as Authorize will name it. A user name without the
-/// separator (a ProxyJump connection, whose node arrives later with the
-/// forwarding request) gives the login alone. Display-only: the Control Plane
-/// never authorizes by these, and a value too long to show is sent empty.
+/// The `(login, node)` a device-flow confirmation page shows, known before authentication:
+/// `login%node` gives both (node with any DNS suffix stripped, as Authorize names it); without the
+/// separator (a ProxyJump connection, whose node arrives later) the login alone. Display only: the
+/// CP never authorizes by these, and a value too long to show is sent empty.
 pub fn display_target(username: &str, separator: char, suffixes: &[String]) -> (String, String) {
     let (login, node) = match parse_username(username, separator) {
         Ok(target) => (target.login, strip_dns_suffix(&target.node, suffixes)),
